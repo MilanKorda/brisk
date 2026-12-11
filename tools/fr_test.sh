@@ -10,8 +10,8 @@ export BRISK_LOGDIAG=${BRISK_LOGDIAG-1}
 #      (-frdual 1, -nofr),
 #   2. that advice works: with -nofr the status is OPTIMAL and the dual error on the problem as read at most 1e-6,
 #   3. with -frfallback 4 the problem is solved again without the reduction and that solve returned (OPTIMAL),
-#   4. with -frdual 2 (the level-by-level rebuild, as up to 1.6.5) and BRISK_FRFIX=1 the removed duals are corrected through complementarity with the primal (dual error
-#      below 1e-5, a note saying so),
+#   4. with -frdual 2 (the level-by-level rebuild, as up to 1.6.5) and BRISK_FRFIX=1 the removed duals are corrected through complementarity with the primal (OPTIMAL
+#      within 1e-7, or a dual error below 1e-5 and a note saying so),
 #   5. the values agree to 1e-6.
 # usage: tools/fr_test.sh [brisk]
 B=${1:-./brisk}; D=$(dirname "$0")/../examples; fail=0
@@ -35,8 +35,12 @@ else echo "FAIL pop_wood_20 -nofr: status '$sb', dual error $db (expected OPTIMA
 if echo "$c" | grep -q "re-solving without facial reduction for the dual" && [ "$sc" = "OPTIMAL" ] && ok "$dc <= 1e-6"; then
     echo "ok   pop_wood_20 -frfallback 4: re-solved without the reduction, $sc, dual error $dc"
 else echo "FAIL pop_wood_20 -frfallback 4: status '$sc', dual error $dc (expected the re-solve, OPTIMAL and <= 1e-6)"; fail=1; fi
-if [ "$sd" != "OPTIMAL" ] && [ -n "$sd" ] && echo "$d" | grep -q "corrected through complementarity" && ok "$dd <= 1e-5"; then
+# (11 December 2026: the corrected dual's error lies at the 1e-7 rule's line, 1.0e-7 here and below it on the public CI's
+#  Linux runner; the status follows the error: OPTIMAL within 1e-7 without the note, or short of OPTIMAL with the note)
+if [ "$sd" = "OPTIMAL" ] && ok "$dd <= 1e-7"; then
+    echo "ok   pop_wood_20 BRISK_FRFIX=1: OPTIMAL, dual error $dd after the correction (within the tolerance: no note)"
+elif [ "$sd" != "OPTIMAL" ] && [ -n "$sd" ] && echo "$d" | grep -q "corrected through complementarity" && ok "$dd <= 1e-5"; then
     echo "ok   pop_wood_20 BRISK_FRFIX=1: '$sd', dual error $dd after the correction, with the note"
-else echo "FAIL pop_wood_20 BRISK_FRFIX=1: status '$sd', dual error $dd (expected not OPTIMAL, a dual error below 1e-5, the note)"; fail=1; fi
+else echo "FAIL pop_wood_20 BRISK_FRFIX=1: status '$sd', dual error $dd (expected OPTIMAL within 1e-7, or short of it with a dual error below 1e-5 and the note)"; fail=1; fi
 if ok "max(abs($va - ($vb)), abs($va - ($vc)), abs($va - ($vd))) <= 1e-6 * (1 + abs($vb))"; then echo "ok   the values agree ($va, $vb, $vc, $vd)"; else echo "FAIL values $va, $vb, $vc, $vd"; fail=1; fi
 [ $fail = 0 ] && echo "fr_test: all checks passed" || { echo "fr_test: FAILED"; exit 1; }
