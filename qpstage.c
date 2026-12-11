@@ -36,6 +36,7 @@
 #include <string.h>
 #include <math.h>
 #include "qpstage.h"
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library; the try variants of an allocation) */
 #ifdef _OPENMP
 #include <omp.h>
 #else
@@ -105,6 +106,16 @@ static inline void sk_sub4(int m, double *a, const double *c0, const double *c1,
     }
 }
 /* a += c0 t0 (sk_add1) and a -= c0 t0 (sk_sub1) */
+/* a := (((a + c0 t0) + c1 t1) + c2 t2) + c3 t3, each a fused multiply-add as in sk_add1: the bits of four sk_add1 in turn */
+static inline void sk_add4(int m, double *a, const double *c0, const double *c1, const double *c2, const double *c3, double t0, double t1, double t2, double t3) {
+    const __m512d v0 = _mm512_set1_pd(t0), v1 = _mm512_set1_pd(t1), v2 = _mm512_set1_pd(t2), v3 = _mm512_set1_pd(t3); int i = 0;
+    for (; i + 8 <= m; i += 8) { __m512d x = _mm512_loadu_pd(a + i);
+        x = _mm512_fmadd_pd(_mm512_loadu_pd(c0 + i), v0, x); x = _mm512_fmadd_pd(_mm512_loadu_pd(c1 + i), v1, x);
+        x = _mm512_fmadd_pd(_mm512_loadu_pd(c2 + i), v2, x); x = _mm512_fmadd_pd(_mm512_loadu_pd(c3 + i), v3, x); _mm512_storeu_pd(a + i, x); }
+    if (i < m) { const __mmask8 k = (__mmask8)((1u << (m - i)) - 1u); __m512d x = _mm512_maskz_loadu_pd(k, a + i);
+        x = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(k, c0 + i), v0, x); x = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(k, c1 + i), v1, x);
+        x = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(k, c2 + i), v2, x); x = _mm512_fmadd_pd(_mm512_maskz_loadu_pd(k, c3 + i), v3, x); _mm512_mask_storeu_pd(a + i, k, x); }
+}
 static inline void sk_add1(int m, double *a, const double *c0, double t0) {
     const __m512d v0 = _mm512_set1_pd(t0); int i = 0;
     for (; i + 8 <= m; i += 8) _mm512_storeu_pd(a + i, _mm512_fmadd_pd(_mm512_loadu_pd(c0 + i), v0, _mm512_loadu_pd(a + i)));
@@ -113,6 +124,11 @@ static inline void sk_add1(int m, double *a, const double *c0, double t0) {
     if (i < m) _mm_store_sd(a + i, _mm_fmadd_sd(_mm_load_sd(c0 + i), _mm512_castpd512_pd128(v0), _mm_load_sd(a + i)));
 }
 static inline void sk_sub1(int m, double *a, const double *c0, double t0) { sk_add1(m, a, c0, -t0); }
+static inline void sk_add1abs(int m, double *a, const double *c0, double t0) {       /* a += |c0| t0, as sk_add1 */
+    const __m512d v0 = _mm512_set1_pd(t0); int i = 0;
+    for (; i + 8 <= m; i += 8) _mm512_storeu_pd(a + i, _mm512_fmadd_pd(_mm512_abs_pd(_mm512_loadu_pd(c0 + i)), v0, _mm512_loadu_pd(a + i)));
+    for (; i < m; i++) _mm_store_sd(a + i, _mm_fmadd_sd(_mm_set_sd(fabs(c0[i])), _mm512_castpd512_pd128(v0), _mm_load_sd(a + i)));
+}
 /* the sum of a_i b_i over m entries */
 static inline double sk_dot(int m, const double *a, const double *b) {
     __m512d s = _mm512_setzero_pd(); int i = 0;
@@ -144,6 +160,11 @@ static inline void sk_sub4(int m, double *restrict a, const double *restrict c0,
 }
 static inline void sk_sub1(int m, double *restrict a, const double *restrict c0, double t0) { for (int i = 0; i < m; i++) a[i] -= c0[i] * t0; }
 static inline void sk_add1(int m, double *restrict a, const double *restrict c0, double t0) { for (int i = 0; i < m; i++) a[i] += c0[i] * t0; }
+static inline void sk_add4(int m, double *restrict a, const double *restrict c0, const double *restrict c1, const double *restrict c2, const double *restrict c3,
+                           double t0, double t1, double t2, double t3) {
+    for (int i = 0; i < m; i++) { double x = a[i]; x += c0[i] * t0; x += c1[i] * t1; x += c2[i] * t2; x += c3[i] * t3; a[i] = x; }
+}
+static inline void sk_add1abs(int m, double *restrict a, const double *restrict c0, double t0) { for (int i = 0; i < m; i++) a[i] += fabs(c0[i]) * t0; }
 static inline double sk_dot(int m, const double *a, const double *b) { double s = 0; for (int i = 0; i < m; i++) s += a[i] * b[i]; return s; }
 static inline void sk_dot4(int m, const double *c0, const double *c1, const double *c2, const double *c3, const double *x, double *d) {
     double s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -231,6 +252,188 @@ static void sk_syrk_ln(int n, int k, double alpha, const double *A, int lda, dou
     for (; p < k; p++) { const double *ap = A + (size_t)p * lda;
         for (int j = 0; j < n; j++) sk_add1(n - j, C + (size_t)j * ldc + j, ap + j, alpha * ap[j]); }
 }
+#if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) && !defined(BRISK_QPSTAGE_NOSIMD)
+#include <immintrin.h>
+#define QK 1
+/* (27 November 2026) Register-blocked kernels for the levels' blocks below ST_PAR rows. A tile of the result of up to
+ * QR = 3 QV rows and QV columns (QV doubles a vector register: 8 with AVX-512, 24 x 8 tiles in 24 registers; 4 with
+ * AVX2, 12 x 4 tiles in 12 of its 16 registers) is kept in the registers over the whole inner sum: each step of the sum
+ * loads three vectors of a column of the left factor and broadcasts QV entries of a column of the right one for 3 QV
+ * fused multiply-adds, so the result is read and written once (the loops above read and write each column of it once
+ * every four steps, and the library's calls at these sizes pay their packing). BLASFEO's kernels are built the same way
+ * on its own panel storage; these work on the column-major blocks as they are. A coupling block's band (lb: its entries
+ * (i, p) with i > p + lb are zero) shortens the sums. Each entry's sum runs over p in increasing order whatever the
+ * tile's shape, so the two instruction sets give the same bits. BRISK_QPSTK=0: the loops above. */
+#if defined(__AVX512F__)
+#define QV 8
+typedef __m512d qv_t; typedef __mmask8 qm_t;
+static inline qm_t qm_lanes(int lo, int hi) {         /* the lanes l with lo <= l < hi */
+    const unsigned a = hi >= 8 ? 0xFFu : hi <= 0 ? 0u : (1u << hi) - 1u, b = lo <= 0 ? 0xFFu : (0xFFu << lo) & 0xFFu; return (qm_t)(a & b); }
+#define QLOADM(m, p) _mm512_maskz_loadu_pd(m, p)
+#define QSTOREM(p, m, v) _mm512_mask_storeu_pd(p, m, v)
+#define QLOAD(p) _mm512_loadu_pd(p)
+#define QSTORE(p, v) _mm512_storeu_pd(p, v)
+#define QSET1(x) _mm512_set1_pd(x)
+#define QZERO() _mm512_setzero_pd()
+#define QFMA(a, b, c) _mm512_fmadd_pd(a, b, c)
+#define QFNMA(a, b, c) _mm512_fnmadd_pd(a, b, c)
+#define QMUL(a, b) _mm512_mul_pd(a, b)
+#define QLANE(v, c) _mm512_permutexvar_pd(_mm512_set1_epi64(c), v)            /* lane c in every lane */
+#define QPUT(v, c, x) _mm512_mask_blend_pd((__mmask8)(1u << (c)), v, _mm512_set1_pd(x))   /* lane c := x */
+static inline double qv_first(qv_t v) { return _mm512_cvtsd_f64(v); }
+#else
+#define QV 4
+typedef __m256d qv_t; typedef __m256i qm_t;
+static inline qm_t qm_lanes(int lo, int hi) {
+    return _mm256_setr_epi64x(lo <= 0 && 0 < hi ? -1 : 0, lo <= 1 && 1 < hi ? -1 : 0, lo <= 2 && 2 < hi ? -1 : 0, lo <= 3 && 3 < hi ? -1 : 0); }
+#define QLOADM(m, p) _mm256_maskload_pd(p, m)
+#define QSTOREM(p, m, v) _mm256_maskstore_pd(p, m, v)
+#define QLOAD(p) _mm256_loadu_pd(p)
+#define QSTORE(p, v) _mm256_storeu_pd(p, v)
+#define QSET1(x) _mm256_set1_pd(x)
+#define QZERO() _mm256_setzero_pd()
+#define QFMA(a, b, c) _mm256_fmadd_pd(a, b, c)
+#define QFNMA(a, b, c) _mm256_fnmadd_pd(a, b, c)
+#define QMUL(a, b) _mm256_mul_pd(a, b)
+/* (lane c in every lane by a permute of the 32-bit halves, and lane c := x by a blend: in the registers, no store) */
+static inline qv_t qv_lane(qv_t v, int c) { const __m256i ix = _mm256_setr_epi32(2 * c, 2 * c + 1, 2 * c, 2 * c + 1, 2 * c, 2 * c + 1, 2 * c, 2 * c + 1);
+    return _mm256_castps_pd(_mm256_permutevar8x32_ps(_mm256_castpd_ps(v), ix)); }
+static inline qv_t qv_put(qv_t v, int c, double x) { return _mm256_blendv_pd(v, _mm256_set1_pd(x), _mm256_castsi256_pd(qm_lanes(c, c + 1))); }
+#define QLANE(v, c) qv_lane(v, c)
+#define QPUT(v, c, x) qv_put(v, c, x)
+static inline double qv_first(qv_t v) { return _mm256_cvtsd_f64(v); }
+#endif
+#ifndef QNV
+#define QNV (QV == 8 ? 3 : 2)        /* (the tile's vectors: 24 x 8 with AVX-512; 8 x 4 with AVX2, whose 16 registers a 12 x 4 tile fills) */
+#endif
+#define QR (QNV * QV)
+static int qk_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("BRISK_QPSTK"); on = !(e && atoi(e) == 0); } return on; }
+/* C[0:rows, 0:nc] (ld ldc) := C - X[0:rows, p0:p1] Y[0:nc, p0:p1]' (sub; else +), X and Y by columns (ld ldx, ldy);
+ * diag: C's tile starts on its diagonal and only its lower part is read and written; T (ld ldt, not NULL): then the
+ * tile := tile T^-T with T the nc x nc lower triangle (the diagonal block of a solve B := B L^-T); pd0 (diag): then the
+ * tile's first nc columns are factored in the registers */
+static inline __attribute__((always_inline)) void qk_tile(const int NV, int rows, const int nc, int p0, int p1,
+        const double *X, int ldx, const double *Y, int ldy, double *C, int ldc, int diag, const int sub, const double *T, int ldt,
+        const double *pd0) {
+    qv_t acc[3][QV];
+    const int rl = rows - QV * (NV - 1), full = rl == QV;          /* the last vector's rows */
+    const qm_t ml = qm_lanes(0, rl);
+    #pragma GCC unroll 8
+    for (int c = 0; c < QV; c++) {
+        #pragma GCC unroll 3
+        for (int v = 0; v < NV; v++) {
+            if (!(c < nc)) { acc[v][c] = QZERO(); continue; }
+            const int lo = v == 0 && diag ? c : 0, hi = v == NV - 1 ? rl : QV;
+            acc[v][c] = lo == 0 && hi == QV ? QLOAD(C + (size_t)c * ldc + QV * v) : QLOADM(qm_lanes(lo, hi), C + (size_t)c * ldc + QV * v);
+        }
+    }
+    for (int p = p0; p < p1; p++) {
+        qv_t x[3]; const double *xp = X + (size_t)p * ldx, *yp = Y + (size_t)p * ldy;
+        #pragma GCC unroll 3
+        for (int v = 0; v < NV; v++) x[v] = v == NV - 1 && !full ? QLOADM(ml, xp + QV * v) : QLOAD(xp + QV * v);
+        #pragma GCC unroll 8
+        for (int c = 0; c < QV; c++) if (c < nc) {
+            const qv_t b = QSET1(yp[c]);
+            #pragma GCC unroll 3
+            for (int v = 0; v < NV; v++) acc[v][c] = sub ? QFNMA(x[v], b, acc[v][c]) : QFMA(x[v], b, acc[v][c]);
+        }
+    }
+    if (pd0) {
+        /* (diag) column c's pivot (the tiny-pivot rule against pd0[c]), its square root on the diagonal, the entries below
+         * it times the reciprocal, then the later columns updated by it in their order; the entries above the diagonal
+         * are never stored */
+        #pragma GCC unroll 8
+        for (int c = 0; c < QV; c++) if (c < nc) {
+            const double dd = qv_first(QLANE(acc[0][c], c)), d = (!(dd > 1e-16 * pd0[c]) || !(dd < HUGE_VAL)) ? 1e128 : dd;
+            const double l = sqrt(d), il = 1.0 / l; const qv_t iv = QSET1(il);
+            #pragma GCC unroll 3
+            for (int v = 0; v < NV; v++) acc[v][c] = QMUL(acc[v][c], iv);
+            acc[0][c] = QPUT(acc[0][c], c, l);
+            #pragma GCC unroll 8
+            for (int q = 0; q < QV; q++) if (q > c && q < nc) {
+                const qv_t b = QLANE(acc[0][c], q);
+                #pragma GCC unroll 3
+                for (int v = 0; v < NV; v++) acc[v][q] = QFNMA(acc[v][c], b, acc[v][q]);
+            }
+        }
+    }
+    if (T) {
+        #pragma GCC unroll 8
+        for (int c = 0; c < QV; c++) if (c < nc) {
+            #pragma GCC unroll 8
+            for (int q = 0; q < QV; q++) if (q < c) {
+                const qv_t b = QSET1(T[(size_t)q * ldt + c]);
+                #pragma GCC unroll 3
+                for (int v = 0; v < NV; v++) acc[v][c] = QFNMA(acc[v][q], b, acc[v][c]);
+            }
+            const qv_t d = QSET1(1.0 / T[(size_t)c * ldt + c]);
+            #pragma GCC unroll 3
+            for (int v = 0; v < NV; v++) acc[v][c] = QMUL(acc[v][c], d);
+        }
+    }
+    #pragma GCC unroll 8
+    for (int c = 0; c < QV; c++) if (c < nc) {
+        #pragma GCC unroll 3
+        for (int v = 0; v < NV; v++) {
+            const int lo = v == 0 && diag ? c : 0, hi = v == NV - 1 ? rl : QV;
+            if (lo == 0 && hi == QV) QSTORE(C + (size_t)c * ldc + QV * v, acc[v][c]);
+            else QSTOREM(C + (size_t)c * ldc + QV * v, qm_lanes(lo, hi), acc[v][c]);
+        }
+    }
+}
+/* the tile's row count chosen at run time, its full width (QV columns) as a constant */
+static void qk_tile_any(int rows, int nc, int p0, int p1, const double *X, int ldx, const double *Y, int ldy, double *C, int ldc,
+                        int diag, int sub, const double *T, int ldt, const double *pd0) {
+    const int nv = (rows + QV - 1) / QV;
+#define QK_CALL(NV_, NC_, SUB_) qk_tile(NV_, rows, NC_, p0, p1, X, ldx, Y, ldy, C, ldc, diag, SUB_, T, ldt, pd0)
+#define QK_NV(NC_, SUB_) do { if (QNV >= 3 && nv >= 3) QK_CALL(QNV >= 3 ? 3 : 2, NC_, SUB_); else if (nv == 2) QK_CALL(2, NC_, SUB_); else QK_CALL(1, NC_, SUB_); } while (0)
+    if (sub) { if (nc == QV) QK_NV(QV, 1); else QK_NV(nc, 1); }
+    else { if (nc == QV) QK_NV(QV, 0); else QK_NV(nc, 0); }
+#undef QK_NV
+#undef QK_CALL
+}
+/* C (n x n, lower) := C - A A' (sub; else +), A (n x k, ld lda) with A's entries (i, p), i > p + lb, zero */
+static void qk_syrk(int n, int k, const double *A, int lda, double *C, int ldc, int lb, int sub) {
+    for (int j0 = 0; j0 < n; j0 += QV) {
+        const int nc = n - j0 < QV ? n - j0 : QV;
+        for (int i0 = j0; i0 < n; i0 += QR) {
+            const int rows = n - i0 < QR ? n - i0 : QR;
+            int p0 = lb < n ? i0 - lb : 0; if (p0 < 0) p0 = 0; if (p0 >= k) continue;      /* (the rows' entries before p0 are zero) */
+            qk_tile_any(rows, nc, p0, k, A + i0, lda, A + j0, lda, C + (size_t)j0 * ldc + i0, ldc, i0 == j0, sub, NULL, 0, NULL);
+        }
+    }
+}
+/* B (m x n) := B L^-T, L (n x n) lower, B's entries (i, j), i > j + lb, zero (and so they stay: their tiles are skipped) */
+static void qk_trsm(int m, int n, const double *L, int ldl, double *B, int ldb, int lb) {
+    for (int j0 = 0; j0 < n; j0 += QV) {
+        const int nb = n - j0 < QV ? n - j0 : QV;
+        for (int i0 = 0; i0 < m; i0 += QR) {
+            const int rows = m - i0 < QR ? m - i0 : QR;
+            if (lb < m && j0 + nb <= i0 - lb) continue;
+            int p0 = lb < m ? i0 - lb : 0; if (p0 < 0) p0 = 0; if (p0 > j0) p0 = j0;
+            qk_tile_any(rows, nb, p0, j0, B + i0, ldb, L + j0, ldl, B + (size_t)j0 * ldb + i0, ldb, 0, 1, L + (size_t)j0 * ldl + j0, ldl, NULL);
+        }
+    }
+}
+/* the Cholesky factorization of the lower triangle in place, by panels of QV columns: the panel's first QR rows updated
+ * by the columns before it and factored in the registers (qk_tile with pd0), its rows below updated and solved with the
+ * panel's diagonal block (qk_tile with T); d0: the tiny-pivot rule as sk_potrf_blk's (needed here) */
+static int qk_potrf(int n, double *A, int ld, const double *d0) {
+    if (!d0) return sk_potrf_blk(n, A, ld, NULL);
+    for (int j0 = 0; j0 < n; j0 += QV) {
+        const int nb = n - j0 < QV ? n - j0 : QV;
+        for (int i0 = j0; i0 < n; i0 += QR) {
+            const int rows = n - i0 < QR ? n - i0 : QR;
+            if (i0 == j0) qk_tile_any(rows, nb, 0, j0, A + i0, ld, A + j0, ld, A + (size_t)j0 * ld + i0, ld, 1, 1, NULL, 0, d0 + j0);
+            else qk_tile_any(rows, nb, 0, j0, A + i0, ld, A + j0, ld, A + (size_t)j0 * ld + i0, ld, 0, 1, A + (size_t)j0 * ld + j0, ld, NULL);
+        }
+    }
+    return 0;
+}
+#else
+#define QK 0
+static inline int qk_on(void) { return 0; }
+#endif
 /* The two level-3 steps of a wide level on the threads (ST_PAR rows or more): B := B L^-T by fixed chunks of B's rows,
  * C -= B B' by fixed blocks of C's columns (a block's diagonal tile by dsyrk, its rows below by dgemm). The chunks do not
  * depend on the number of threads and each is computed by one library call on one thread, so the bits are the same at
@@ -248,7 +451,11 @@ static void st_ch_init(void) { if (g_st_ch[0]) return; int a = 48, b = 64, c = 9
 static void sk_trsm_rlt_par(int m, int n, const double *Lm, int ldl, double *B, int ldb, int lb) {
     st_ch_init();
     const int ch = g_st_ch[0], nch = (m + ch - 1) / ch;
-    if (n < ST_PAR || nch < 2) { sk_trsm_rlt(m, n, Lm, ldl, B, ldb); return; }
+    if (n < ST_PAR || nch < 2) {
+#if QK
+        if (n < ST_PAR && m < ST_PAR && qk_on()) { qk_trsm(m, n, Lm, ldl, B, ldb, lb); return; }
+#endif
+        sk_trsm_rlt(m, n, Lm, ldl, B, ldb); return; }
     if (omp_in_parallel()) {        /* (one end of the chain inside the two ends' region: the chunks as tasks for the idle threads) */
         for (int t = 0; t < nch; t++) {
             #pragma omp task firstprivate(t) shared(Lm, B)
@@ -280,7 +487,11 @@ static void sk_syrk_blk(int t, int ch, int n, int k, const double *A, int lda, d
 static void sk_syrk_ln_sub_par(int n, int k, const double *A, int lda, double *C, int ldc, int lb) {      /* C -= A A' */
     st_ch_init();
     const int ch = g_st_ch[1], nch = (n + ch - 1) / ch;
-    if (k < ST_PAR || nch < 2) { sk_syrk_ln(n, k, -1.0, A, lda, 1.0, C, ldc); return; }
+    if (k < ST_PAR || nch < 2) {
+#if QK
+        if (k < ST_PAR && n < ST_PAR && qk_on()) { qk_syrk(n, k, A, lda, C, ldc, lb, 1); return; }
+#endif
+        sk_syrk_ln(n, k, -1.0, A, lda, 1.0, C, ldc); return; }
     if (omp_in_parallel()) {
         for (int t = 0; t < nch; t++) {
             #pragma omp task firstprivate(t) shared(A, C)
@@ -415,6 +626,11 @@ double qp_vscale_max(int m, double *a, double fj, const double *fr, double *rmax
 /* the vector kernels for the interior-point method's products with A over runs of neighbouring rows (qpipm.c) */
 double qp_vdot(int m, const double *a, const double *b) { return sk_dot(m, a, b); }
 void qp_vaxpy(int m, double *a, const double *c, double t) { sk_add1(m, a, c, t); }
+void qp_vaxpy_abs(int m, double *a, const double *c, double t) { sk_add1abs(m, a, c, t); }
+/* (28 November 2026) four columns against one run of rows: the vector read (and written) once for the four, each column's
+ * result the bits of qp_vdot / qp_vaxpy (qpipm.c, the column groups) */
+void qp_vdot4(int m, const double *c0, const double *c1, const double *c2, const double *c3, const double *x, double *d) { sk_dot4(m, c0, c1, c2, c3, x, d); }
+void qp_vaxpy4(int m, double *a, const double *c0, const double *c1, const double *c2, const double *c3, double t0, double t1, double t2, double t3) { sk_add4(m, a, c0, c1, c2, c3, t0, t1, t2, t3); }
 
 struct QpStage {
     int n, m, L;                /* variables, rows, levels */
@@ -433,7 +649,7 @@ struct QpStage {
     double wfact, wsolve; int wmax;
 };
 
-static void *st_alloc(size_t s) { return malloc(s ? s : 1); }
+static void *st_alloc(size_t s) { return brisk_try_malloc(s ? s : 1); }
 #include <time.h>
 static double st_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 
@@ -473,8 +689,8 @@ QpStage *qp_stage_build(int n, int m, const int *Hp, const int *Hi, const int *A
     QpStage *S = calloc(1, sizeof *S); if (!S) return NULL;
     S->n = n; S->m = m;
     const size_t na = (size_t)Ap[n], nh = Hp ? (size_t)Hp[n] : 0;
-    int *rp = calloc((size_t)m + 2, sizeof(int)), *rj = st_alloc(sizeof(int) * (na + 1)), *rq = st_alloc(sizeof(int) * (na + 1));
-    int *hp = calloc((size_t)n + 2, sizeof(int)), *hj = st_alloc(sizeof(int) * (2 * nh + 1));
+    int *rp = brisk_try_calloc((size_t)m + 2, sizeof(int)), *rj = st_alloc(sizeof(int) * (na + 1)), *rq = st_alloc(sizeof(int) * (na + 1));
+    int *hp = brisk_try_calloc((size_t)n + 2, sizeof(int)), *hj = st_alloc(sizeof(int) * (2 * nh + 1));
     int *q = st_alloc(sizeof(int) * ((size_t)n + 1)), *lv2 = st_alloc(sizeof(int) * ((size_t)n + 1));
     char *rseen = st_alloc((size_t)m + 1);
     S->lev = st_alloc(sizeof(int) * ((size_t)n + 1)); S->pos = st_alloc(sizeof(int) * ((size_t)n + 1)); S->vord = st_alloc(sizeof(int) * ((size_t)n + 1));
@@ -504,8 +720,8 @@ QpStage *qp_stage_build(int n, int m, const int *Hp, const int *Hi, const int *A
     }
     S->L = L;
     /* a row's block: the lowest level it touches; the equality rows by block */
-    S->vst = calloc((size_t)L + 2, sizeof(int)); S->rst = calloc((size_t)L + 2, sizeof(int)); S->cc = calloc((size_t)L + 1, sizeof(int)); S->psi = calloc((size_t)L + 1, 1);
-    cnt = calloc((size_t)L + 2, sizeof(int)); csup = calloc((size_t)n + 1, 1);
+    S->vst = brisk_try_calloc((size_t)L + 2, sizeof(int)); S->rst = brisk_try_calloc((size_t)L + 2, sizeof(int)); S->cc = brisk_try_calloc((size_t)L + 1, sizeof(int)); S->psi = brisk_try_calloc((size_t)L + 1, 1);
+    cnt = brisk_try_calloc((size_t)L + 2, sizeof(int)); csup = brisk_try_calloc((size_t)n + 1, 1);
     if (!S->vst || !S->rst || !S->cc || !S->psi || !cnt || !csup) goto fail;
     int ni = 0; size_t nie = 0;
     for (int i = 0; i < m; i++) {
@@ -687,6 +903,9 @@ struct QpStageNe {
     /* runs of columns with one dense group (sne_form): frun[j] the run's length at its first column, -1 inside it, 0
      * for a column of no run; frhi[j]: the dense group is the upper one; fpan: the panel of a product */
     int *frun; char *frhi; double *fpan;
+    /* (27 November 2026) A's values in the forming's order (fv[t] = Ax[fq[t]]), copied once a solve by qp_stagene_values
+     * (A does not change within a solve); fvok: the copy is that of the present solve's A */
+    double *fv; int fvok, fvoff, fvown;      /* (fvown: fv is a copy; otherwise A's own values, fq NULL) */
     /* the forming on the threads: the columns by their lower level (lcol, starts lst), and a work vector (fxn entries)
      * and a panel (fpn entries) for each of nth threads */
     int *lcol, *lst, nth; size_t fxn, fpn;
@@ -697,7 +916,7 @@ struct QpStageNe {
 void qp_stagene_free(QpStageNe *S) {
     if (!S) return;
     free(S->lev); free(S->pos); free(S->rst); free(S->rord); free(S->oD); free(S->oC); free(S->val); free(S->d0); free(S->ys); free(S->wk);
-    free(S->fq); free(S->fps); free(S->fsp); free(S->flo); free(S->fx); free(S->frun); free(S->frhi); free(S->fpan); free(S->lcol); free(S->lst); free(S->clb); free(S->cub);
+    free(S->fq); free(S->fps); free(S->fsp); free(S->flo); free(S->fx); free(S->frun); free(S->frhi); free(S->fpan); if (S->fvown) free(S->fv); free(S->lcol); free(S->lst); free(S->clb); free(S->cub);
     free(S);
 }
 int qp_stagene_levels(const QpStageNe *S) { return S->L; }
@@ -729,17 +948,18 @@ static int sne_ord_cmp(const void *a, const void *b) {
 }
 static void sne_order_levels(QpStageNe *S, int n, const int *Ap, const int *Ai, int c) {
     const int m = S->m, L = S->L;
-    int *clo = malloc(sizeof(int) * ((size_t)n + 1)), *cst = calloc((size_t)L + 2, sizeof(int)), *cl = malloc(sizeof(int) * ((size_t)n + 1));
-    int *dup = calloc((size_t)m + 1, sizeof(int)), *key = malloc(sizeof(int) * ((size_t)m + 1)); SneOrd *o = malloc(sizeof(SneOrd) * ((size_t)S->wmax + 1));
+    int *clo = brisk_try_malloc(sizeof(int) * ((size_t)n + 1)), *cst = brisk_try_calloc((size_t)L + 2, sizeof(int)), *cl = brisk_try_malloc(sizeof(int) * ((size_t)n + 1));
+    int *dup = brisk_try_calloc((size_t)m + 1, sizeof(int)), *key = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)); SneOrd *o = brisk_try_malloc(sizeof(SneOrd) * ((size_t)S->wmax + 1));
     if (!clo || !cst || !cl || !dup || !key || !o) { free(clo); free(cst); free(cl); free(dup); free(key); free(o); return; }
     for (int j = 0; j < n; j++) {
-        int lo = L, hi = -1; for (int p = Ap[j]; p < Ap[j + 1]; p++) { const int k = S->lev[Ai[p]]; if (k < lo) lo = k; if (k > hi) hi = k; }
+        int lo = L, hi = -1, c1 = 0;        /* (c1: the entries in the lowest level, counted in the same pass) */
+        for (int p = Ap[j]; p < Ap[j + 1]; p++) { const int k = S->lev[Ai[p]]; if (k < lo) { lo = k; c1 = 0; } c1 += k == lo; if (k > hi) hi = k; }
         clo[j] = hi > lo ? lo : -1;
-        if (hi > lo) { cst[lo + 1]++; int c2 = 0; for (int p = Ap[j]; p < Ap[j + 1]; p++) c2 += S->lev[Ai[p]] != lo;
+        if (hi > lo) { cst[lo + 1]++; const int c2 = Ap[j + 1] - Ap[j] - c1;
             for (int p = Ap[j]; p < Ap[j + 1]; p++) if (S->lev[Ai[p]] == lo) dup[Ai[p]] += c2; }
     }
     for (int k = 0; k < L; k++) cst[k + 1] += cst[k];
-    { int *nx = malloc(sizeof(int) * ((size_t)L + 1)); if (!nx) { free(clo); free(cst); free(cl); free(dup); free(key); free(o); return; }
+    { int *nx = brisk_try_malloc(sizeof(int) * ((size_t)L + 1)); if (!nx) { free(clo); free(cst); free(cl); free(dup); free(key); free(o); return; }
       memcpy(nx, cst, sizeof(int) * (size_t)L); for (int j = 0; j < n; j++) if (clo[j] >= 0) cl[nx[clo[j]]++] = j; free(nx); }
     #define SNE_DENSE_UP(i, k) ((k) + 1 < L && 2 * dup[i] > S->rst[(k) + 2] - S->rst[(k) + 1])
     for (int k = 0; k <= c && k < L; k++) {               /* upwards: the dense couplers last */
@@ -766,20 +986,22 @@ static void sne_order_levels(QpStageNe *S, int n, const int *Ap, const int *Ai, 
     free(clo); free(cst); free(cl); free(dup); free(key); free(o);
 }
 static void sne_form(QpStageNe *S, const int *Ap, const double *Ax, const double *w);
-QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t cap, double own, double *info) {
-    if (info) info[0] = info[1] = info[2] = info[3] = 0;
+static QpStageNe *sne_build(int n, int m, const int *Ap, const int *Ai, size_t cap, double own, double *info, int est) {
+    if (info) { info[0] = info[1] = info[2] = info[3] = 0; if (est) info[4] = 0; }
     if (m <= 0 || n <= 0) return NULL;
     QpStageNe *S = calloc(1, sizeof *S); if (!S) return NULL;
     S->n = n; S->m = m;
     const size_t na = (size_t)Ap[n];
-    int *rp = calloc((size_t)m + 2, sizeof(int)), *rj = st_alloc(sizeof(int) * (na + 1)), *zp = calloc((size_t)m + 2, sizeof(int));
+    int *rp = brisk_try_calloc((size_t)m + 2, sizeof(int)), *rj = st_alloc(sizeof(int) * (na + 1)), *zp = brisk_try_calloc((size_t)m + 2, sizeof(int));
     int *q = st_alloc(sizeof(int) * ((size_t)m + 1)), *lv2 = st_alloc(sizeof(int) * ((size_t)m + 1)), *cnt = NULL;
     char *cseen = st_alloc((size_t)n + 1);
     S->lev = st_alloc(sizeof(int) * ((size_t)m + 1)); S->pos = st_alloc(sizeof(int) * ((size_t)m + 1)); S->rord = st_alloc(sizeof(int) * ((size_t)m + 1));
     if (!rp || !rj || !zp || !q || !lv2 || !cseen || !S->lev || !S->pos || !S->rord) goto fail;
+    static int stp_ = -1; if (stp_ < 0) stp_ = getenv("BRISK_QPSTAMP") != NULL; double tb_ = stp_ ? st_now() : 0;
     for (int j = 0; j < n; j++) for (int p = Ap[j]; p < Ap[j + 1]; p++) rp[Ai[p] + 2]++;
     for (int i = 0; i < m; i++) rp[i + 2] += rp[i + 1];
     for (int j = 0; j < n; j++) for (int p = Ap[j]; p < Ap[j + 1]; p++) rj[rp[Ai[p] + 1]++] = j;
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: transpose %.4f s]\n", t_ - tb_); tb_ = t_; }
     /* the rows' levels: the sweep of the variables' levels with the rows and the columns exchanged */
     for (int i = 0; i < m; i++) S->lev[i] = lv2[i] = -1;
     memset(cseen, 0, (size_t)n);
@@ -792,8 +1014,13 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
         for (int t = 0; t < qn; t++) for (int p = rp[q[t]]; p < rp[q[t] + 1]; p++) cseen[rj[p]] = 0;
         L += st_bfs(e, L, rp, rj, Ap, Ai, zp, NULL, S->lev, cseen, q, &qn);
     }
+    /* (27 November 2026) the row lists and the sweeps' arrays are not used past the sweeps: freed here, so that the arrays
+     * below can take their memory (fewer pages touched for the first time on a cold solve); the rows' column lists, one
+     * int an entry of A, become the forming's order below (fq, the same size) */
+    free(rp); free(zp); free(q); free(lv2); free(cseen); rp = zp = q = lv2 = NULL; cseen = NULL;
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: sweeps %.4f s]\n", t_ - tb_); tb_ = t_; }
     S->L = L;
-    S->rst = calloc((size_t)L + 2, sizeof(int)); cnt = calloc((size_t)L + 2, sizeof(int));
+    S->rst = brisk_try_calloc((size_t)L + 2, sizeof(int)); cnt = brisk_try_calloc((size_t)L + 2, sizeof(int));
     S->oD = st_alloc(sizeof(size_t) * ((size_t)L + 1)); S->oC = st_alloc(sizeof(size_t) * ((size_t)L + 1));
     if (!S->rst || !cnt || !S->oD || !S->oC) goto fail;
     for (int i = 0; i < m; i++) S->rst[S->lev[i] + 1]++;
@@ -819,7 +1046,8 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
         for (int k = 0; k < L; k++) { const double r = S->rst[k + 1] - S->rst[k]; run += r * r * r; if (2 * run >= half) { S->mid = k; break; } }
     }
     {   static int ord = -1; if (ord < 0) { const char *e = getenv("BRISK_QPSTAGEBAND"); ord = !(e && atoi(e) == 0); }
-        if (ord) sne_order_levels(S, n, Ap, Ai, S->mid); }
+        if (ord && !est) sne_order_levels(S, n, Ap, Ai, S->mid); }
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: levels and their order %.4f s]\n", t_ - tb_); tb_ = t_; }
     { double r2 = 0; for (int k = 0; k < L; k++) { const double r = S->rst[k + 1] - S->rst[k]; r2 += r * r; } S->wbar = r2 > 0 ? S->wbar / r2 : 0; }
     /* The automatic rule's three conditions that the levels' sizes decide (own > 0: the entries of the augmented system
      * before any fill) are applied here, before anything is allocated or counted over the blocks: a QP whose levels are
@@ -829,9 +1057,10 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
     if (info) { info[0] = S->lnz; info[1] = S->wbar; info[2] = wf; info[3] = wform; }
     if (own > 0 && (S->lnz > 4.0 * own || S->wbar < 8.0 || wf < wform)) goto fail;
     if ((double)o > 0.9 * (double)cap || o > cap) goto fail;
+    if (est) { if (info) info[4] = ws; free(rp); free(rj); free(zp); free(q); free(lv2); free(cseen); free(cnt); return S; }      /* (qp_stagene_estimate: the levels' work only) */
     S->val = st_alloc(sizeof(double) * (o + 1)); S->d0 = st_alloc(sizeof(double) * ((size_t)m + 1)); S->ys = st_alloc(sizeof(double) * ((size_t)m + 1));
     S->wk = st_alloc(sizeof(double) * (2 * (size_t)wmax * (size_t)wmax + 1));        /* (a work block for each end of the chain) */
-    S->fq = st_alloc(sizeof(int) * (na + 1)); S->fps = st_alloc(sizeof(int) * (na + 1)); S->fsp = st_alloc(sizeof(int) * ((size_t)n + 1)); S->flo = st_alloc(sizeof(int) * ((size_t)n + 1));
+    S->fq = rj; rj = NULL; S->fps = st_alloc(sizeof(int) * (na + 1)); S->fsp = st_alloc(sizeof(int) * ((size_t)n + 1)); S->flo = st_alloc(sizeof(int) * ((size_t)n + 1));
     S->nth = 1;
 #ifdef _OPENMP
     S->nth = omp_get_max_threads(); if (S->nth < 1) S->nth = 1;
@@ -840,19 +1069,36 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
     if (!S->val || !S->d0 || !S->ys || !S->wk || !S->fq || !S->fps || !S->fsp || !S->flo || !S->fx) goto fail;
     /* (a column's rows lie in one level or in two neighbouring ones; within a level the places grow with the row index,
      * so each group is sorted as A's column is) */
+    /* (27 November 2026) two passes over each column: its lower level, then each entry put in its group (the lower level's
+     * rows first) with the test whether the places grow within each group and whether the order is A's own; the groups
+     * are sorted by place only where they do not grow (the rows' order within a level is not always that of their
+     * indices). The same arrays as the five passes before. */
+    int fqid = 1;           /* every entry in A's own place so far */
     for (int j = 0; j < n; j++) {
-        int lo = L; for (int p = Ap[j]; p < Ap[j + 1]; p++) if (S->lev[Ai[p]] < lo) lo = S->lev[Ai[p]];
-        int t = Ap[j];
-        for (int p = Ap[j]; p < Ap[j + 1]; p++) if (S->lev[Ai[p]] == lo) { S->fq[t] = p; S->fps[t] = S->pos[Ai[p]]; t++; }
-        S->fsp[j] = t - Ap[j]; S->flo[j] = lo;
-        for (int p = Ap[j]; p < Ap[j + 1]; p++) if (S->lev[Ai[p]] != lo) { S->fq[t] = p; S->fps[t] = S->pos[Ai[p]]; t++; }
-        /* (each group by place: the rows' order within a level is no longer that of their indices) */
-        for (int g = 0; g < 2; g++) { const int a0 = g ? Ap[j] + S->fsp[j] : Ap[j], a1 = g ? Ap[j + 1] : Ap[j] + S->fsp[j];
+        const int p0 = Ap[j], p1 = Ap[j + 1];
+        int lo = L, c1 = 0; for (int p = p0; p < p1; p++) { const int k = S->lev[Ai[p]]; if (k < lo) { lo = k; c1 = 0; } c1 += k == lo; }
+        int ta = p0, tb = p0 + c1, sa = 1, sb = 1;
+        for (int p = p0; p < p1; p++) {
+            const int i = Ai[p], ps = S->pos[i];
+            if (S->lev[i] == lo) { if (ta > p0 && S->fps[ta - 1] > ps) sa = 0; S->fq[ta] = p; S->fps[ta] = ps; fqid &= ta == p; ta++; }
+            else { if (tb > p0 + c1 && S->fps[tb - 1] > ps) sb = 0; S->fq[tb] = p; S->fps[tb] = ps; fqid &= tb == p; tb++; }
+        }
+        S->fsp[j] = c1; S->flo[j] = lo;
+        /* (each group by place where needed: the rows' order within a level is no longer that of their indices) */
+        for (int g = 0; g < 2; g++) { if (g ? sb : sa) continue;
+            fqid = 0;
+            const int a0 = g ? p0 + c1 : p0, a1 = g ? p1 : p0 + c1;
             for (int u = a0 + 1; u < a1; u++) { const int fp = S->fps[u], fqv = S->fq[u]; int w = u; while (w > a0 && S->fps[w - 1] > fp) { S->fps[w] = S->fps[w - 1]; S->fq[w] = S->fq[w - 1]; w--; } S->fps[w] = fp; S->fq[w] = fqv; } }
     }
+    /* (27 November 2026) where every column's entries are already in the forming's order (the rows of a level are
+     * consecutive and in the order of their places: an MPC QP's rows by stage), the forming reads A's own values and
+     * the index of their places is not kept (fq NULL): on an MPC QP of 6,448 variables 3.6 MB less memory a solve, 900
+     * page faults of new memory (about 1 ms of a 55 ms cold solve) and the copy of A's values */
+    if (fqid && !getenv("BRISK_QPSTFQ")) { free(S->fq); S->fq = NULL; }
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: forming order %.4f s]\n", t_ - tb_); tb_ = t_; }
     /* the runs of columns that share a dense group: the same level, the same first row and length, the rows neighbours
      * in the level (the larger group when both of a column's are dense) */
-    S->frun = calloc((size_t)n + 1, sizeof(int)); S->frhi = calloc((size_t)n + 1, 1);
+    S->frun = brisk_try_calloc((size_t)n + 1, sizeof(int)); S->frhi = brisk_try_calloc((size_t)n + 1, 1);
     if (!S->frun || !S->frhi) goto fail;
     {   int gmax = 0, j = 0;
         while (j < n) {
@@ -872,11 +1118,12 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
             if (q >= 4) { S->frun[j] = q; for (int t = 0; t < q; t++) { S->frhi[j + t] = (char)sig[1]; if (t) S->frun[j + t] = -1; } if (sig[3] > gmax) gmax = sig[3]; j += q; }
             else j += q > 0 ? q : 1;
         }
-        if (getenv("BRISK_QPSTAGEDBG")) { long nrun = 0, ncol = 0; for (int t = 0; t < n; t++) { nrun += S->frun[t] > 0; ncol += S->frun[t] != 0; } fprintf(stderr, "[stage forming: %ld runs over %ld of %d columns, the longest dense group %d]\n", nrun, ncol, n, gmax); }
+        if (getenv("BRISK_QPSTAGEDBG")) { long nrun = 0, ncol = 0; for (int t = 0; t < n; t++) { nrun += S->frun[t] > 0; ncol += S->frun[t] != 0; } fprintf(stderr, "[stage forming: %ld runs over %ld of %d columns, the longest dense group %d]\n", nrun, ncol, n, gmax);  }
         S->fpn = (size_t)gmax * SNE_PW + 8;
         S->fpan = st_alloc(sizeof(double) * S->fpn * (size_t)S->nth);
         if (!S->fpan) goto fail;
     }
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: runs of columns %.4f s]\n", t_ - tb_); tb_ = t_; }
     /* the coupling blocks' bandwidths, from the columns with entries in both of their levels (the entries' places are sorted
      * within a group): C_k's entry (b, a) for a place a in level k and b in level k + 1 */
     S->clb = st_alloc(sizeof(int) * ((size_t)L + 1)); S->cub = st_alloc(sizeof(int) * ((size_t)L + 1));
@@ -897,13 +1144,14 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
             if (nl + nu > 0 && L > 6) fprintf(stderr, "[  bandwidths (below, above) of the blocks 0..3: %d %d, %d %d, %d %d, %d %d; of the blocks at the meeting level: %d %d, %d %d]\n", S->clb[0], S->cub[0], S->clb[1], S->cub[1], S->clb[2], S->cub[2], S->clb[3], S->cub[3], S->clb[S->mid - 1], S->cub[S->mid - 1], S->clb[S->mid], S->cub[S->mid]); }
     }
     /* the columns by their lower level (a counting sort: within a level in the order of their indices, so a run stays whole) */
-    S->lcol = st_alloc(sizeof(int) * ((size_t)n + 1)); S->lst = calloc((size_t)L + 2, sizeof(int));
+    S->lcol = st_alloc(sizeof(int) * ((size_t)n + 1)); S->lst = brisk_try_calloc((size_t)L + 2, sizeof(int));
     if (!S->lcol || !S->lst) goto fail;
     for (int j = 0; j < n; j++) if (Ap[j + 1] > Ap[j]) S->lst[S->flo[j] + 1]++;
     for (int k = 0; k < L; k++) S->lst[k + 1] += S->lst[k];
     { int *nx = st_alloc(sizeof(int) * ((size_t)L + 1)); if (!nx) goto fail; memcpy(nx, S->lst, sizeof(int) * (size_t)L);
       for (int j = 0; j < n; j++) if (Ap[j + 1] > Ap[j]) S->lcol[nx[S->flo[j]]++] = j;
       free(nx); }
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: bandwidths and columns by level %.4f s]\n", t_ - tb_); tb_ = t_; }
     /* How dense the diagonal blocks are. A diagonal block that is full is a clique of M's graph, and the cliques of
      * different levels share no row: whatever the ordering, a Cholesky factorization of M does at least the work of
      * factoring each of them, r^3 / 3. The sum over the columns of the square of their entries below the diagonal inside
@@ -915,7 +1163,7 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
      * marked level by level in a block of bytes. A column whose rows in the level are the previous column's (the same
      * first row and number of neighbouring rows, as in a dense block of dynamics) marks nothing new and is skipped, so
      * the pass costs the square of a dense group once, not once a column. */
-    {   char *pat = malloc((size_t)wmax * (size_t)wmax + 1); if (!pat) goto fail;
+    {   char *pat = brisk_try_malloc((size_t)wmax * (size_t)wmax + 1); if (!pat) goto fail;
         double ws_ = 0, wd_ = 0;
         for (int k = 0; k < L; k++) {
             const int r = S->rst[k + 1] - S->rst[k];
@@ -944,6 +1192,7 @@ QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t c
         free(pat);
         S->dense = wd_ > 0 ? ws_ / wd_ : 1.0;
     }
+    if (stp_) { const double t_ = st_now(); fprintf(stderr, "[qp stamp: build: density %.4f s]\n", t_ - tb_); tb_ = t_; }
     free(rp); free(rj); free(zp); free(q); free(lv2); free(cseen); free(cnt);
     return S;
 fail:
@@ -952,61 +1201,204 @@ fail:
     return NULL;
 }
 
+QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t cap, double own, double *info) { return sne_build(n, m, Ap, Ai, cap, own, info, 0); }
+/* (27 November 2026) the stage-wise path's work from the levels alone, for the persistent model's choice of method
+ * (qp.c, qp_as_stream): the row lists and the two breadth-first sweeps, nothing allocated over the blocks. 1 when the
+ * three conditions of the automatic rule that the levels decide hold (own > 0: the augmented system's entries before
+ * any fill), with info[0..4] = the factor's entries, the blocks' width by work, a factorization's, the forming's and a
+ * solve's operations; else 0 */
+int qp_stagene_estimate(int n, int m, const int *Ap, const int *Ai, double own, double *info) {
+    QpStageNe *S = sne_build(n, m, Ap, Ai, (size_t)-1, own, info, 1);
+    if (!S) return 0;
+    qp_stagene_free(S);
+    return 1;
+}
 /* one column's part of the blocks (x: a work vector of the column's length, pan: a panel) */
+/* (27 November 2026) the copy of A's values in the forming's order, made once a solve (the interior-point method calls it after
+ * its scaling, which is the last change of A in a solve): the forming then reads each column's entries and a run's panel
+ * from consecutive memory, not through the index fq (on the MPC QPs of 6,448 variables the forming's two passes through fq
+ * over all of A were about 40 % of its time). The values and the arithmetic are the same, so are the bits. */
+/* (27 November 2026) The constraint matrix's rows put in the forming's order, in place: the rows of level 0 by their places,
+ * then those of level 1, and so on. Each column's entries are rewritten in the order of fq (its rows in the lower level,
+ * then those in the upper, each group by place), which is the order of the new row indices, so the columns stay sorted;
+ * Ax2, when given, is permuted as Ax (the persistent model's copy of the scaled values). The levels' maps become the
+ * identity and the index of the entries' places (fq) is dropped: the forming then reads A's own values, with no copy a
+ * solve. perr[t] = the row now at t (the caller permutes its row data by it). 1 when done; 0 when A's order was the
+ * forming's already (fq NULL) or memory ran out (nothing changed). The levels' structure is unchanged: the same blocks
+ * from the same values in the same order, the same factorization. */
+int qp_stagene_rows_in_order(QpStageNe *S, const int *Ap, int *Ai, double *Ax, double *Ax2, int *perr) {
+    if (!S || !S->fq || Ax2 == Ax) return 0;
+    const int n = S->n, m = S->m, L = S->L; const size_t cm = S->fxn + 1;
+    int *inv = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *bi = brisk_try_malloc(sizeof(int) * cm);
+    double *bx = brisk_try_malloc(sizeof(double) * cm), *bx2 = Ax2 ? malloc(sizeof(double) * cm) : NULL;
+    if (!inv || !bi || !bx || (Ax2 && !bx2)) { free(inv); free(bi); free(bx); free(bx2); return 0; }
+    for (int t = 0; t < m; t++) { perr[t] = S->rord[t]; inv[S->rord[t]] = t; }
+    for (int j = 0; j < n; j++) {
+        const int p0 = Ap[j], c = Ap[j + 1] - p0; const int *fq = S->fq + p0;
+        memcpy(bi, Ai + p0, sizeof(int) * (size_t)c); memcpy(bx, Ax + p0, sizeof(double) * (size_t)c);
+        if (Ax2) memcpy(bx2, Ax2 + p0, sizeof(double) * (size_t)c);
+        for (int t = 0; t < c; t++) { const int q = fq[t] - p0; Ai[p0 + t] = inv[bi[q]]; Ax[p0 + t] = bx[q]; if (Ax2) Ax2[p0 + t] = bx2[q]; }
+    }
+    for (int k = 0; k < L; k++) for (int t = S->rst[k]; t < S->rst[k + 1]; t++) { S->lev[t] = k; S->pos[t] = t - S->rst[k]; S->rord[t] = t; }
+    free(S->fq); S->fq = NULL;
+    if (S->fvown) free(S->fv);
+    S->fv = NULL; S->fvown = 0; S->fvok = 0;
+    free(inv); free(bi); free(bx); free(bx2);
+    return 1;
+}
+void qp_stagene_values(QpStageNe *S, const int *Ap, const double *Ax) {
+    if (!S) return;
+    static int off = -1; if (off < 0) { const char *e = getenv("BRISK_QPSTFV"); off = e && atoi(e) == 0; }
+    S->fvok = 0; S->fvoff = off;
+    if (!S->fvown) S->fv = NULL;
+    if (!Ax || (off && S->fq)) return;
+    if (!S->fq) { S->fv = (double *)Ax; S->fvok = 1; return; }      /* (A's order is the forming's) */
+    const size_t na = (size_t)Ap[S->n];
+    if (!S->fv) { S->fv = brisk_try_malloc(sizeof(double) * (na + 1)); if (!S->fv) return; S->fvown = 1; }
+    for (size_t t = 0; t < na; t++) S->fv[t] = Ax[S->fq[t]];
+    S->fvok = 1;
+}
+/* a column's parts that no run's product covers (pan0, pan1: its lower / upper group is covered); x its entries */
+static inline void sne_form_rest(QpStageNe *S, const int *Ap, const double *w, int j, const double *x, int pan0, int pan1) {
+    double *v = S->val;
+    const int p0 = Ap[j], c = Ap[j + 1] - p0, c1 = S->fsp[j], lo = S->flo[j];
+    const int *ps = S->fps + p0; const double wj = w ? w[j] : 1.0;
+    const size_t r = (size_t)(S->rst[lo + 1] - S->rst[lo]);
+    double *D = v + S->oD[lo];
+    const int g0 = c1 > 0 && ps[c1 - 1] - ps[0] == c1 - 1, g1 = c > c1 && ps[c - 1] - ps[c1] == c - c1 - 1;
+    if (!pan0) {
+        if (g0) for (int b = 0; b < c1; b++) sk_add1(c1 - b, D + (size_t)(ps[0] + b) * r + (size_t)(ps[0] + b), x + b, wj * x[b]);
+        else for (int b = 0; b < c1; b++) { const double t = wj * x[b]; double *col = D + (size_t)ps[b] * r; for (int a = b; a < c1; a++) col[ps[a]] += x[a] * t; }
+    }
+    if (c1 == c) return;
+    const size_t r1 = (size_t)(S->rst[lo + 2] - S->rst[lo + 1]);
+    double *D1 = v + S->oD[lo + 1], *C = v + S->oC[lo];
+    if (g1 && c - c1 >= 8) {       /* (a short upper group goes through the plain loops below: a kernel call an entry costs more than the entry) */
+        const int q0 = ps[c1], ch = c - c1; const double *xh = x + c1;
+        if (!pan1) for (int b = 0; b < ch; b++) sk_add1(ch - b, D1 + (size_t)(q0 + b) * r1 + (size_t)(q0 + b), xh + b, wj * xh[b]);
+        for (int b = 0; b < c1; b++) sk_add1(ch, C + (size_t)ps[b] * r1 + (size_t)q0, xh, wj * x[b]);
+    } else {
+        if (!pan1) for (int b = c1; b < c; b++) { const double t = wj * x[b]; double *col = D1 + (size_t)ps[b] * r1; for (int a = b; a < c; a++) col[ps[a]] += x[a] * t; }
+        if (g0 && c - c1 < 8) {    /* (a long lower group on consecutive rows, a short upper one: the identity coupling of consecutive
+                                    * stages; one strided loop an upper entry, each entry of C receiving the same term as below) */
+            for (int a = c1; a < c; a++) { const double xa = x[a]; double *cp = C + (size_t)ps[0] * r1 + (size_t)ps[a];
+                for (int b = 0; b < c1; b++) cp[(size_t)b * r1] += xa * (wj * x[b]); }
+        } else for (int b = 0; b < c1; b++) { const double t = wj * x[b]; double *col = C + (size_t)ps[b] * r1; for (int a = c1; a < c; a++) col[ps[a]] += x[a] * t; }
+    }
+}
+static int g_sne_tdbg = 0; static double g_sne_t[3], g_sne_fl[3], g_sne_zt_;
+/* The rest of a run whose dense group is the lower one (the columns of one stage's states and inputs): each state column has
+ * one entry above, on the next stage's row of the same state, so that the columns of a segment of the run with their
+ * upper entries on consecutive rows add to a block of the cross terms C, one column of it each. Added row by row of C
+ * (contiguous) instead of a strided loop a column: the same terms, each entry of C receiving one term from the segment,
+ * so the same bits. The other columns go through sne_form_rest. */
+static void sne_form_run_lo(QpStageNe *S, const int *Ap, const double *w, int j, int q, const double *fv) {
+    int t = 0;
+    while (t < q) {
+        const int jj = j + t, p0 = Ap[jj], c = Ap[jj + 1] - p0, c1 = S->fsp[jj];
+        int t1 = t;
+        if (c - c1 == 1 && c1 >= 8) {
+            const int *ps = S->fps + p0, ps0 = ps[0], up0 = ps[c1];
+            if (ps[c1 - 1] - ps0 == c1 - 1)
+                for (t1 = t + 1; t1 < q; t1++) { const int j2 = j + t1, p2 = Ap[j2]; const int *q2 = S->fps + p2;
+                    if (Ap[j2 + 1] - p2 != c || S->fsp[j2] != c1 || S->flo[j2] != S->flo[jj] || q2[0] != ps0 || q2[c1 - 1] != ps0 + c1 - 1 || q2[c1] != up0 + (t1 - t)) break; }
+        }
+        if (t1 - t < 4) { sne_form_rest(S, Ap, w, jj, fv + p0, 1, 0); t++; continue; }
+        const int lo = S->flo[jj], ps0 = S->fps[p0], up0 = S->fps[p0 + c1], nseg = t1 - t;
+        const size_t r1 = (size_t)(S->rst[lo + 2] - S->rst[lo + 1]);
+        double *D1 = S->val + S->oD[lo + 1], *C = S->val + S->oC[lo] + up0;
+        const double *base = fv + p0;
+        for (int u = 0; u < nseg; u++) { const double *x = base + (size_t)u * (size_t)c, wj = w ? w[jj + u] : 1.0;
+            D1[(size_t)(up0 + u) * r1 + (size_t)(up0 + u)] += x[c1] * (wj * x[c1]); }
+        for (int u0 = 0; u0 < nseg; u0 += 64) {
+            const int nu = nseg - u0 < 64 ? nseg - u0 : 64; double xa[64], wv[64];
+            for (int u = 0; u < nu; u++) { xa[u] = base[(size_t)(u0 + u) * (size_t)c + (size_t)c1]; wv[u] = w ? w[jj + u0 + u] : 1.0; }
+            const double *b0 = base + (size_t)u0 * (size_t)c;
+            for (int b = 0; b < c1; b++) { double *row = C + (size_t)(ps0 + b) * r1 + (size_t)u0; const double *xb = b0 + b;
+                for (int u = 0; u < nu; u++) row[u] += xa[u] * (wv[u] * xb[(size_t)u * (size_t)c]); }
+        }
+        t = t1;
+    }
+}
 static void sne_form_col(QpStageNe *S, const int *Ap, const double *Ax, const double *w, int j, double *x, double *pan) {
     double *v = S->val;
-    {
-        const int p0 = Ap[j], c = Ap[j + 1] - p0, c1 = S->fsp[j], lo = S->flo[j]; if (!c) return;
-        const int *ps = S->fps + p0, *fq = S->fq + p0; const double wj = w ? w[j] : 1.0;
-        const size_t r = (size_t)(S->rst[lo + 1] - S->rst[lo]);
-        double *D = v + S->oD[lo];
-        /* (a group whose rows are neighbours in their level, as a dense block of dynamics gives: its loops run over
-         * consecutive entries of a block's column with no index array) */
-        const int g0 = c1 > 0 && ps[c1 - 1] - ps[0] == c1 - 1, g1 = c > c1 && ps[c - 1] - ps[c1] == c - c1 - 1;
-        /* A run of columns with the same dense group (the same level, first row and length: the columns of one block of
-         * dynamics): the group's part of M is G W G' for the dense matrix G of those columns, added by one level-3
-         * product (dsyrk on G W^1/2, at most SNE_PW columns at a time) instead of a rank-one update a column. The run's
-         * other parts (the other group, the two groups' cross terms) are added column by column below. pan0, pan1: this
-         * column's lower / upper group is covered by a product already. */
-        int pan0 = 0, pan1 = 0;
-        if (S->frun[j] > 0) {
-            const int q = S->frun[j], hi = S->frhi[j];           /* the run's length from j; which group is dense */
-            const int g = hi ? c - c1 : c1, off = hi ? c1 : 0, st = ps[off];
-            const int rr = hi ? S->rst[lo + 2] - S->rst[lo + 1] : (int)r;
-            double *T = (hi ? v + S->oD[lo + 1] : D) + (size_t)st * (size_t)rr + (size_t)st;
-            for (int t0 = 0; t0 < q; t0 += SNE_PW) {
-                const int nc = q - t0 < SNE_PW ? q - t0 : SNE_PW;
-                for (int t = 0; t < nc; t++) {
-                    const int jj = j + t0 + t, pp = Ap[jj] + (hi ? S->fsp[jj] : 0); const double sw = sqrt(w ? w[jj] : 1.0); double *pc = pan + (size_t)t * (size_t)g;
-                    if (Ax) for (int a = 0; a < g; a++) pc[a] = sw * Ax[S->fq[pp + a]]; else for (int a = 0; a < g; a++) pc[a] = 1.0;
-                }
-                const double one = 1.0;
-                st_dsyrk("L", "N", &g, &nc, &one, pan, &g, &one, T, &rr);
+    const int p0 = Ap[j], c = Ap[j + 1] - p0, lo = S->flo[j]; if (!c) return;
+    const double *fv = Ax && S->fvok ? S->fv : NULL;
+    /* (27 November 2026) with the copy of the values, a run's columns are all done at its first one, the product then
+     * each column's rest in the columns' order: the order of the operations before, without a call and the index reads a
+     * column */
+    if (fv && S->frun[j] < 0) return;
+    /* A run of columns with the same dense group (the same level, first row and length: the columns of one block of
+     * dynamics): the group's part of M is G W G' for the dense matrix G of those columns, added by one level-3
+     * product (dsyrk on G W^1/2, at most SNE_PW columns at a time) instead of a rank-one update a column. The run's
+     * other parts (the other group, the two groups' cross terms) are added column by column (sne_form_rest). */
+    if (S->frun[j] > 0) {
+        const int q = S->frun[j], hi = S->frhi[j];           /* the run's length from j; which group is dense */
+        const int c1 = S->fsp[j], *ps = S->fps + p0;
+        const int g = hi ? c - c1 : c1, off = hi ? c1 : 0, st = ps[off];
+        const int rr = hi ? S->rst[lo + 2] - S->rst[lo + 1] : S->rst[lo + 1] - S->rst[lo];
+        double *T = (hi ? v + S->oD[lo + 1] : v + S->oD[lo]) + (size_t)st * (size_t)rr + (size_t)st;
+        for (int t0 = 0; t0 < q; t0 += SNE_PW) {
+            const int nc = q - t0 < SNE_PW ? q - t0 : SNE_PW;
+            for (int t = 0; t < nc; t++) {
+                const int jj = j + t0 + t, pp = Ap[jj] + (hi ? S->fsp[jj] : 0); const double sw = sqrt(w ? w[jj] : 1.0); double *pc = pan + (size_t)t * (size_t)g;
+                if (fv) { const double *f = fv + pp; for (int a = 0; a < g; a++) pc[a] = sw * f[a]; }
+                else if (Ax) for (int a = 0; a < g; a++) pc[a] = sw * Ax[S->fq ? S->fq[pp + a] : pp + a]; else for (int a = 0; a < g; a++) pc[a] = 1.0;
             }
+            const double one = 1.0; double tq_ = 0; if (g_sne_tdbg) { tq_ = st_now(); g_sne_fl[2] += (double)g * g * nc; }
+#if QK
+            if (g < ST_PAR && qk_on()) qk_syrk(g, nc, pan, g, T, rr, 1 << 30, 0); else
+#endif
+            st_dsyrk("L", "N", &g, &nc, &one, pan, &g, &one, T, &rr);
+            if (g_sne_tdbg) g_sne_fl[0] += st_now() - tq_;
         }
-        if (S->frun[j] != 0) { if (S->frhi[j]) pan1 = 1; else pan0 = 1; }      /* (frun < 0: inside a run that began earlier) */
-        if (Ax) for (int a = 0; a < c; a++) x[a] = Ax[fq[a]]; else for (int a = 0; a < c; a++) x[a] = 1.0;
-        if (!pan0) {
-            if (g0) for (int b = 0; b < c1; b++) sk_add1(c1 - b, D + (size_t)(ps[0] + b) * r + (size_t)(ps[0] + b), x + b, wj * x[b]);
-            else for (int b = 0; b < c1; b++) { const double t = wj * x[b]; double *col = D + (size_t)ps[b] * r; for (int a = b; a < c1; a++) col[ps[a]] += x[a] * t; }
-        }
-        if (c1 == c) return;
-        const size_t r1 = (size_t)(S->rst[lo + 2] - S->rst[lo + 1]);
-        double *D1 = v + S->oD[lo + 1], *C = v + S->oC[lo];
-        if (g1 && c - c1 >= 8) {       /* (a short upper group goes through the plain loops below: a kernel call an entry costs more than the entry) */
-            const int q0 = ps[c1], ch = c - c1; const double *xh = x + c1;
-            if (!pan1) for (int b = 0; b < ch; b++) sk_add1(ch - b, D1 + (size_t)(q0 + b) * r1 + (size_t)(q0 + b), xh + b, wj * xh[b]);
-            for (int b = 0; b < c1; b++) sk_add1(ch, C + (size_t)ps[b] * r1 + (size_t)q0, xh, wj * x[b]);
-        } else {
-            if (!pan1) for (int b = c1; b < c; b++) { const double t = wj * x[b]; double *col = D1 + (size_t)ps[b] * r1; for (int a = b; a < c; a++) col[ps[a]] += x[a] * t; }
-            for (int b = 0; b < c1; b++) { const double t = wj * x[b]; double *col = C + (size_t)ps[b] * r1; for (int a = c1; a < c; a++) col[ps[a]] += x[a] * t; }
+        if (fv) {
+            double tq_ = g_sne_tdbg ? st_now() : 0;
+            if (!hi) sne_form_run_lo(S, Ap, w, j, q, fv); else for (int t = 0; t < q; t++) sne_form_rest(S, Ap, w, j + t, fv + Ap[j + t], 0, 1);
+            if (g_sne_tdbg) g_sne_fl[1] += st_now() - tq_;
+            return;
         }
     }
+    const int pan0 = S->frun[j] != 0 && !S->frhi[j], pan1 = S->frun[j] != 0 && S->frhi[j];      /* (frun < 0: inside a run that began earlier) */
+    if (fv) { sne_form_rest(S, Ap, w, j, fv + p0, pan0, pan1); return; }
+    { if (Ax && S->fq) { const int *fq = S->fq + p0; for (int a = 0; a < c; a++) x[a] = Ax[fq[a]]; } else if (Ax) memcpy(x, Ax + p0, sizeof(double) * (size_t)c); else for (int a = 0; a < c; a++) x[a] = 1.0; }
+    sne_form_rest(S, Ap, w, j, x, pan0, pan1);
 }
 /* the blocks' entries from the columns (Ax NULL: every entry 1 and every weight 1, the pattern). A column with lower level
  * k writes the blocks D_k, C_k and D_{k+1} only, so the columns of the even levels can be taken level by level on the
  * threads, then those of the odd levels: each block receives its two levels' parts in that fixed order and each level's
  * columns in the order of their indices, whatever the number of threads (the same bits). */
+/* (27 November 2026) the forming on one thread with each level's blocks zeroed just before their first entry is added,
+ * and the levels taken in the order 0, 2, 1, 4, 3, ...: the blocks a level's columns touch (D_k, C_k, D_k+1) are then
+ * those of the last few levels, still in the core's cache, instead of the whole of M (3.7 MB on an MPC QP of 100
+ * stages of 48 states) zeroed in one pass and touched again from memory. Each block receives its terms in the order of
+ * the two passes (an even level's columns before the odd one's), so the bits are those of the two passes. */
+static void sne_zero_level(QpStageNe *S, int k, const double *e) {
+    if (k >= S->L) return;
+    const size_t o0 = S->oD[k], o1 = k + 1 < S->L ? S->oD[k + 1] : S->nval;
+    const int r = S->rst[k + 1] - S->rst[k]; double *D = S->val + o0; const int *ro = S->rord + S->rst[k];
+    /* D_k: only its lower triangle (nothing writes or reads the upper one); C_k whole */
+    for (int q = 0; q < r; q++) { double *col = D + (size_t)q * (size_t)(r + 1); col[0] = e[ro[q]]; memset(col + 1, 0, sizeof(double) * (size_t)(r - 1 - q)); }
+    memset(S->val + S->oC[k], 0, sizeof(double) * (o1 - S->oC[k]));
+}
+static void sne_form_seq(QpStageNe *S, const int *Ap, const double *Ax, const double *w, const double *e) {
+    const int L = S->L;
+    for (int k2 = 0; k2 <= L; k2 += 2) {
+        if (k2 < L) {
+            { double tz_ = g_sne_tdbg ? st_now() : 0; sne_zero_level(S, k2, e); sne_zero_level(S, k2 + 1, e); if (g_sne_tdbg) g_sne_zt_ += st_now() - tz_; }
+            for (int t = S->lst[k2]; t < S->lst[k2 + 1]; t++) sne_form_col(S, Ap, Ax, w, S->lcol[t], S->fx, S->fpan);
+        }
+        if (k2 >= 1 && k2 - 1 < L)
+            for (int t = S->lst[k2 - 1]; t < S->lst[k2]; t++) sne_form_col(S, Ap, Ax, w, S->lcol[t], S->fx, S->fpan);
+    }
+}
+static int sne_form_onth(const QpStageNe *S) {
+    int onth = S->wform > 2e6 && S->nth > 1;
+#ifdef _OPENMP
+    onth = onth && !omp_in_parallel();
+#endif
+    return onth;
+}
 static void sne_form(QpStageNe *S, const int *Ap, const double *Ax, const double *w) {
     const int L = S->L;
     /* (15 November 2026) on one thread no parallel construct is entered: a "parallel ... if (condition)" whose condition
@@ -1033,13 +1425,17 @@ static void sne_form(QpStageNe *S, const int *Ap, const double *Ax, const double
 }
 
 /* the Cholesky factorization of a diagonal block with the tiny-pivot rule (d0: the diagonal before any elimination) */
-static void sne_potrf_safe(int n, double *A, const double *d0) { sk_potrf_blk(n, A, n, d0); }
+static void sne_potrf_safe(int n, double *A, const double *d0) {
+#if QK
+    if (n < ST_PAR && qk_on()) { qk_potrf(n, A, n, d0); return; }
+#endif
+    sk_potrf_blk(n, A, n, d0); }
 
 /* one level's diagonal block factored: LAPACK first; the loop with the tiny-pivot rule when it stops or leaves a tiny pivot */
 static void sne_block(QpStageNe *S, int k, double *wk) {
     const int r = S->rst[k + 1] - S->rst[k]; double *D = S->val + S->oD[k]; const double *d0 = S->d0 + S->rst[k];
     int redo = 1;
-    if (r >= ST_POTRF) {
+    if (r >= ST_POTRF && !(QK && r < ST_PAR && qk_on())) {
         memcpy(wk, D, sizeof(double) * (size_t)r * (size_t)r);
         const int info = sk_potrf_par(r, D, r); redo = info != 0;
         for (int i = 0; i < r && !redo; i++) { const double l = D[(size_t)i * r + i]; if (!(l * l > 1e-16 * d0[i])) redo = 1; }
@@ -1053,7 +1449,7 @@ static void sne_block(QpStageNe *S, int k, double *wk) {
  * run the same two kernels; the two updates of D_c are applied after both, in that order, and D_c is factored last. The two halves touch no common entry, so two threads take one each: the arithmetic and its
  * order are the same on one thread, and the factor has the same bits at any thread count. The work is that of the
  * elimination from one end (each level is eliminated once, against one neighbour). */
-static int g_sne_tdbg = 0; static double g_sne_t[3];      /* (BRISK_QPSTAGEDBG: the upward sweep's seconds in the blocks' factorizations, the solves with them, the updates) */
+      /* (BRISK_QPSTAGEDBG: the upward sweep's seconds in the blocks' factorizations, the solves with them, the updates) */
 static void sne_lower(QpStageNe *S, int c, double *wk) {
     double *v = S->val;
     for (int k = 0; k < c; k++) {
@@ -1089,12 +1485,16 @@ static int sne_two(const QpStageNe *S, double work) {
 /* M = A diag(w) A' + diag(e) formed in the blocks and factored; always succeeds (the tiny-pivot rule) */
 int qp_stagene_factor(QpStageNe *S, const int *Ap, const int *Ai, const double *Ax, const double *w, const double *e) {
     const int m = S->m, L = S->L, c = S->mid; double *v = S->val;
-    memset(v, 0, sizeof(double) * S->nval);
-    for (int i = 0; i < m; i++) { const int k = S->lev[i]; v[S->oD[k] + (size_t)S->pos[i] * (size_t)(S->rst[k + 1] - S->rst[k] + 1)] = e[i]; }
     (void)Ai;
     static int dbg = -1; if (dbg < 0) dbg = getenv("BRISK_QPSTAGEDBG") != NULL;      /* (a diagnosis: the factorization's time by part) */
     static double tfm = 0, tch = 0; static long ncall = 0; double tq = dbg ? st_now() : 0;
-    sne_form(S, Ap, Ax, w);
+    static int fseq = -1; if (fseq < 0) { const char *z = getenv("BRISK_QPSTFI"); fseq = !(z && atoi(z) == 0); }
+    if (fseq && !sne_form_onth(S)) sne_form_seq(S, Ap, Ax, w, e);
+    else {
+        memset(v, 0, sizeof(double) * S->nval);
+        for (int i = 0; i < m; i++) { const int k = S->lev[i]; v[S->oD[k] + (size_t)S->pos[i] * (size_t)(S->rst[k + 1] - S->rst[k] + 1)] = e[i]; }
+        sne_form(S, Ap, Ax, w);
+    }
     if (dbg) { tfm += st_now() - tq; tq = st_now(); }
     /* the diagonal before any elimination, for the tiny-pivot rule */
     for (int k = 0; k < L; k++) { const int r = S->rst[k + 1] - S->rst[k]; const double *D = v + S->oD[k]; double *d0 = S->d0 + S->rst[k];
@@ -1116,7 +1516,7 @@ int qp_stagene_factor(QpStageNe *S, const int *Ap, const int *Ai, const double *
     }
     if (dbg) { tch += st_now() - tq; }
     g_sne_tdbg = dbg;
-    if (dbg && ++ncall % 6 == 0) fprintf(stderr, "[stage factorizations so far (%ld): forming %.3f s, the elimination of the levels %.3f s; the upward sweep: the blocks' factorizations %.3f s, the solves %.3f s, the updates %.3f s]\n", ncall, tfm, tch, g_sne_t[0], g_sne_t[1], g_sne_t[2]);
+    if (dbg && ++ncall % 6 == 0) fprintf(stderr, "[stage factorizations so far (%ld): forming %.4f s (zeroing %.4f s, products %.4f s, %.1f Gflop/s; the rest of runs %.4f s), the elimination of the levels %.4f s; the upward sweep: the blocks' factorizations %.4f s, the solves %.4f s, the updates %.4f s]\n", ncall, tfm, g_sne_zt_, g_sne_fl[0], 1e-9*g_sne_fl[2]/(g_sne_fl[0]+1e-30), g_sne_fl[1], tch, g_sne_t[0], g_sne_t[1], g_sne_t[2]);
     return 0;
 }
 

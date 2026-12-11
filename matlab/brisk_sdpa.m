@@ -35,7 +35,11 @@ function [objVal, x, X, Y, INFO] = brisk_sdpa(varargin)
 %            statuscode, iter, dimacs (1x6, the DIMACS errors on the data as given),
 %            time (s), and the BRISK-convention objectives pobj = <C,Y> = -F_0.Y, dobj = -c'x;
 %            have_x: 0 when Y was not formed (a large chordal-decomposed block, or
-%            opts.returnx = 0): the blocks of Y are then empty
+%            opts.returnx = 0): the blocks of Y are then empty;
+%            primal_kind, dual_kind (8 December 2026): in BRISK's convention, what X (SDPA's Y) and
+%            y, Z (SDPA's -x and X) hold: 1 a point, 2 a certificate (then empty here, and in INFO:
+%            ray, the blocks of a ray of BRISK's (P), SDPA's dual; farkas_y and farkas_Z = -sum y_i A_i,
+%            a Farkas certificate of BRISK's (P) infeasible, b'y > 0), 0 nothing; each checked on the data
 %
 % In BRISK's own convention the same problem is (P) min <C,X> s.t. <A_i,X> = b_i,
 % X psd with C = -F_0, A_i = F_i, b = c; so BRISK's X is SDPA's Y, BRISK's y is -x, and

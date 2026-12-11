@@ -171,6 +171,15 @@ is asked for, and `rigorous` is a guaranteed bound only when `certified` (NaN ot
 the certificate came from) and the certificate itself, `X` (as `X`) for `:p` and `y` for `:d`
 (`nothing` without a certificate). The returned `y`, `X`, `Z` are the solve's own point, never
 the certificate.
+
+`primal_kind` and `dual_kind` (8 December 2026): what the result holds, each certificate checked on the data as
+given by the library. `primal_kind` 1: the primal point is given; 2: it is not (`nothing` or zeros, as the field's
+type allows) and `ray` holds a direction that improves the objective without bound and keeps every constraint (the
+problem is dual infeasible). `dual_kind` 1: the dual point is given; 2: it is not, `dual_objective` is NaN, and
+`farkas_y` with `farkas_z` (`farkas_Z` per block) = -A'y is a Farkas certificate (the problem is primal infeasible).
+0: nothing of that side. Until then a certificate came in the point's fields and could not be told from a point.
+Here `ray` is a vector of blocks (⟨C,X⟩ < 0, ⟨A_i,X⟩ = 0, X in K) and `y` is zeros and `Z` empty blocks
+without a dual point.
 """
 struct Result
     status::Int
@@ -187,6 +196,11 @@ struct Result
     Z::Vector{Array{Float64}}
     bound::Union{Nothing,NamedTuple}   # with "bound" (BRISK's -bound p|d|pd), the first side asked for
     bounds::Union{Nothing,Dict{Symbol,NamedTuple}}   # ... each side asked for, with its certificate
+    primal_kind::Int                                 # 0 nothing, 1 a point X, 2 a ray (ray)
+    dual_kind::Int                                   # 0 nothing, 1 a dual point y, Z, 2 a Farkas certificate
+    ray::Union{Nothing,Vector{Array{Float64}}}
+    farkas_y::Union{Nothing,Vector{Float64}}
+    farkas_Z::Union{Nothing,Vector{Array{Float64}}}
 end
 
 function Base.show(io::IO, r::Result)
@@ -200,6 +214,19 @@ function _block(p::Ptr{Cdouble}, s::Int)
     p == C_NULL && return s < 0 ? zeros(0) : zeros(0, 0)   # a block that is not returned (a large chordal block): empty, not n x n zeros
     v = copy(unsafe_wrap(Array, p, s < 0 ? n : n * n))
     return s < 0 ? v : reshape(v, n, n)
+end
+
+# (8 December 2026) what a result holds (brisk_result_primal_kind, _dual_kind) and the library's vectors
+_kinds(r::Ptr{Cvoid}) = (Int(ccall(_fn(:brisk_result_primal_kind), Cint, (Ptr{Cvoid},), r)),
+                         Int(ccall(_fn(:brisk_result_dual_kind), Cint, (Ptr{Cvoid},), r)))
+_vec_or_nothing(p::Ptr{Cdouble}, k::Int) = p == C_NULL ? nothing : (k == 0 ? zeros(0) : copy(unsafe_wrap(Array, p, k)))
+# the vector certificates of the forms with vectors (SeDuMi, general, QP, LP): the ray, the Farkas y and z = -A'y
+function _certs(r::Ptr{Cvoid}, n::Int, m::Int)
+    pk, dk = _kinds(r)
+    ray = _vec_or_nothing(ccall(_fn(:brisk_result_ray_sx), Ptr{Cdouble}, (Ptr{Cvoid},), r), n)
+    fy = _vec_or_nothing(ccall(_fn(:brisk_result_farkas_y), Ptr{Cdouble}, (Ptr{Cvoid},), r), m)
+    fz = _vec_or_nothing(ccall(_fn(:brisk_result_farkas_sz), Ptr{Cdouble}, (Ptr{Cvoid},), r), n)
+    return pk, dk, ray, fy, fz
 end
 
 function _read_result(r::Ptr{Cvoid})
@@ -227,7 +254,11 @@ function _read_result(r::Ptr{Cvoid})
          certified = bo[5] != 0, rigorous = bo[6])
     bounds = _read_bounds(r; X = k -> _block(ccall(_fn(:brisk_result_bound_X), Ptr{Cdouble}, (Ptr{Cvoid}, Cint), r, k - 1), bs[k]),
                           nb = nb, m = m)
-    return Result(st, sstr, ec, it, pobj, dobj, Tuple(err), t, bs, y, X, Z, bound, bounds)
+    pk, dk = _kinds(r)
+    ray = pk == 2 ? Array{Float64}[_block(ccall(_fn(:brisk_result_ray_X), Ptr{Cdouble}, (Ptr{Cvoid}, Cint), r, k - 1), bs[k]) for k in 1:nb] : nothing
+    fy = dk == 2 ? _vec_or_nothing(ccall(_fn(:brisk_result_farkas_y), Ptr{Cdouble}, (Ptr{Cvoid},), r), m) : nothing
+    fZ = dk == 2 ? Array{Float64}[_block(ccall(_fn(:brisk_result_farkas_Z), Ptr{Cdouble}, (Ptr{Cvoid}, Cint), r, k - 1), bs[k]) for k in 1:nb] : nothing
+    return Result(st, sstr, ec, it, pobj, dobj, Tuple(err), t, bs, y, X, Z, bound, bounds, pk, dk, ray, fy, fZ)
 end
 
 # each side asked for (-bound p|d|pd) with its certificate: X blocks (SDPA form) or x (SeDuMi
@@ -486,8 +517,17 @@ end
 The solution of a problem in SeDuMi format (`Brisk.solve_sedumi`): `status`, `status_string`,
 `exit_code`, `iterations`, `primal_objective` (c'x), `dual_objective` (b'y), `dimacs`,
 `solve_time`, and the vectors `x` (primal), `y`, `z = c - A'y` (dual slack), in the order of
-`K`. For an infeasible problem `y` (status 1, b'y = 1) or `x` (status 2, c'x = -1) is the
-certificate. `x` is `nothing` when the engine returned no primal point.
+`K`. `x` is `nothing` when the engine returned no primal point; `y` and `z` are zeros without a
+dual point. For an infeasible problem the certificate is apart from them (8 December 2026; until
+then it came in `y` or `x`): `farkas_y`, `farkas_z = -A'y` (status 1: b'y > 0, `farkas_z` in K*)
+or `ray` (status 2: c'x < 0, A x = 0, x in K).
+
+`primal_kind` and `dual_kind` (8 December 2026): what the result holds, each certificate checked on the data as
+given by the library. `primal_kind` 1: the primal point is given; 2: it is not (`nothing` or zeros, as the field's
+type allows) and `ray` holds a direction that improves the objective without bound and keeps every constraint (the
+problem is dual infeasible). `dual_kind` 1: the dual point is given; 2: it is not, `dual_objective` is NaN, and
+`farkas_y` with `farkas_z` (`farkas_Z` per block) = -A'y is a Farkas certificate (the problem is primal infeasible).
+0: nothing of that side. Until then a certificate came in the point's fields and could not be told from a point.
 """
 struct ConeResult
     status::Int
@@ -502,6 +542,11 @@ struct ConeResult
     y::Vector{Float64}
     z::Vector{Float64}
     bounds::Union{Nothing,Dict{Symbol,NamedTuple}}   # -bound p|d|pd: as Result's, the certificate x (:p) or y (:d)
+    primal_kind::Int
+    dual_kind::Int
+    ray::Union{Nothing,Vector{Float64}}
+    farkas_y::Union{Nothing,Vector{Float64}}
+    farkas_z::Union{Nothing,Vector{Float64}}
 end
 
 function Base.show(io::IO, r::ConeResult)
@@ -527,7 +572,7 @@ function _read_cone_result(r::Ptr{Cvoid})
     y = vec(ccall(_fn(:brisk_result_y), Ptr{Cdouble}, (Ptr{Cvoid},), r), m)
     z = vec(ccall(_fn(:brisk_result_sz), Ptr{Cdouble}, (Ptr{Cvoid},), r), n)
     return ConeResult(st, sstr, ec, it, pobj, dobj, Tuple(err), t, x, y === nothing ? zeros(m) : y, z === nothing ? zeros(n) : z,
-                      _read_bounds(r; m = m, n = n))
+                      _read_bounds(r; m = m, n = n), _certs(r, n, m)...)
 end
 
 _kget(K, k::Symbol) = K isa AbstractDict ? get(K, k, get(K, String(k), nothing)) : (hasproperty(K, k) ? getproperty(K, k) : nothing)
@@ -601,7 +646,15 @@ file): `status` (0 optimal, 1 primal infeasible, 2 dual infeasible, 3 iteration 
 reduced accuracy, 6 time limit), `status_string`, `objective`, `x`, `y` (the rows' multipliers), `z` (the bounds'
 multipliers), with `H x + c - A'y - z = 0`, `y[i] > 0` where row i is at its lower bound and `< 0` at its upper bound,
 `z[j]` likewise for the bounds of `x[j]`; `iterations`, `solve_time`, `dimacs` (the relative primal, dual and gap
-errors on the data given in entries 1, 3 and 5; the others 0).
+errors on the data given in entries 1, 3 and 5; the others 0). `x`, `y` and `z` are zeros where the result holds no
+point; a ray has `H d = 0`, `c'd < 0` and keeps the rows and bounds with their finite sides taken as 0.
+
+`primal_kind` and `dual_kind` (8 December 2026): what the result holds, each certificate checked on the data as
+given by the library. `primal_kind` 1: the primal point is given; 2: it is not (`nothing` or zeros, as the field's
+type allows) and `ray` holds a direction that improves the objective without bound and keeps every constraint (the
+problem is dual infeasible). `dual_kind` 1: the dual point is given; 2: it is not, `dual_objective` is NaN, and
+`farkas_y` with `farkas_z` (`farkas_Z` per block) = -A'y is a Farkas certificate (the problem is primal infeasible).
+0: nothing of that side. Until then a certificate came in the point's fields and could not be told from a point.
 """
 struct QpResult
     status::Int
@@ -613,6 +666,11 @@ struct QpResult
     z::Vector{Float64}
     dimacs::NTuple{6,Float64}
     solve_time::Float64
+    primal_kind::Int
+    dual_kind::Int
+    ray::Union{Nothing,Vector{Float64}}
+    farkas_y::Union{Nothing,Vector{Float64}}
+    farkas_z::Union{Nothing,Vector{Float64}}
 end
 
 function Base.show(io::IO, r::QpResult)
@@ -633,7 +691,7 @@ function _read_qp_result(r::Ptr{Cvoid})
                     vec(ccall(_fn(:brisk_result_sx), Ptr{Cdouble}, (Ptr{Cvoid},), r), n),
                     vec(ccall(_fn(:brisk_result_y), Ptr{Cdouble}, (Ptr{Cvoid},), r), m),
                     vec(ccall(_fn(:brisk_result_sz), Ptr{Cdouble}, (Ptr{Cvoid},), r), n),
-                    Tuple(err), ccall(_fn(:brisk_result_time), Cdouble, (Ptr{Cvoid},), r))
+                    Tuple(err), ccall(_fn(:brisk_result_time), Cdouble, (Ptr{Cvoid},), r), _certs(r, n, m)...)
 end
 
 function _bound_vector(v, k::Int, absent::Float64, name::String)
@@ -670,8 +728,8 @@ Solve the convex QP
 
     min 1/2 x'Hx + c'x + c0  s.t.  l <= A x <= u,  lb <= x <= ub
 
-by BRISK's QP solver: its dual active-set method for a small QP with H positive definite, its interior-point method
-otherwise (`qpas = true`, `qpipm = true`: that method; other options `tol`, `maxit`, `timelimit`, `threads`). H (n x n,
+by BRISK's QP solver: its dual active-set method first for a small QP (or one whose set-up costs less than the interior-point method's
+estimated work), its interior-point method otherwise and when that work runs out or the active-set method does not end optimal (`qpas = true`, `qpipm = true`: that method; other options `tol`, `maxit`, `timelimit`, `threads`). H (n x n,
 symmetric, or one triangle of it) and A (m x n) dense or sparse; `nothing` for a bound vector: no bounds of that kind,
 and `-Inf`, `Inf` for an absent bound; an equality row has `l[i] == u[i]`. A QP that is not convex is refused (a
 `BriskError`). For re-solves after changes of bounds or the cost, see [`Brisk.QpModel`](@ref).
@@ -698,6 +756,13 @@ The solution of an LP given as data ([`Brisk.solve_lp`](@ref)): `status` (0 opti
 at its upper side) and `z = c - A'y` (the bounds' multipliers, the same signs for `x[j]`'s bounds), `nothing` when the route
 gives no exact duals (the simplex methods and the crossover always give them; the interior-point method's point only when its
 duals measure exact to 1e-6 on the LP as given: `lpmethod = 4` gives them always), `iterations`, `solve_time`.
+
+`primal_kind` and `dual_kind` (8 December 2026): what the result holds, each certificate checked on the data as
+given by the library. `primal_kind` 1: the primal point is given; 2: it is not (`nothing` or zeros, as the field's
+type allows) and `ray` holds a direction that improves the objective without bound and keeps every constraint (the
+problem is dual infeasible). `dual_kind` 1: the dual point is given; 2: it is not, `dual_objective` is NaN, and
+`farkas_y` with `farkas_z` (`farkas_Z` per block) = -A'y is a Farkas certificate (the problem is primal infeasible).
+0: nothing of that side. Until then a certificate came in the point's fields and could not be told from a point.
 """
 struct LpResult
     status::Int
@@ -708,6 +773,11 @@ struct LpResult
     y::Union{Nothing,Vector{Float64}}
     z::Union{Nothing,Vector{Float64}}
     solve_time::Float64
+    primal_kind::Int
+    dual_kind::Int
+    ray::Union{Nothing,Vector{Float64}}
+    farkas_y::Union{Nothing,Vector{Float64}}
+    farkas_z::Union{Nothing,Vector{Float64}}
 end
 
 function Base.show(io::IO, r::LpResult)
@@ -727,7 +797,7 @@ function _read_lp_result(r::Ptr{Cvoid})
                     havex ? vec(ccall(_fn(:brisk_result_sx), Ptr{Cdouble}, (Ptr{Cvoid},), r), n) : nothing,
                     vec(ccall(_fn(:brisk_result_y), Ptr{Cdouble}, (Ptr{Cvoid},), r), m),
                     vec(ccall(_fn(:brisk_result_sz), Ptr{Cdouble}, (Ptr{Cvoid},), r), n),
-                    ccall(_fn(:brisk_result_time), Cdouble, (Ptr{Cvoid},), r))
+                    ccall(_fn(:brisk_result_time), Cdouble, (Ptr{Cvoid},), r), _certs(r, n, m)...)
 end
 
 # an LP's exit code follows the command line's for an MPS file; the call failed only when it returned no solution
@@ -746,8 +816,9 @@ Solve the LP
 
     min c'x + c0  s.t.  l <= A x <= u,  lb <= x <= ub
 
-by the same path as an MPS file of the same LP (`Brisk.solve_file`): the default choice of method (the interior-point method
-and the dual simplex method side by side), the presolves, the crossover; `lpmethod = 1`-`5` as on the command line, other
+by the same path as an MPS file of the same LP (`Brisk.solve_file`): by default an optimal basic solution (the dual simplex
+method and the interior-point method followed by a crossover to an optimal basic solution, side by side; `crossover = 0`:
+the interior-point method's solution without a crossover), the presolves; `lpmethod = 1`-`5` as on the command line, other
 options `tol`, `timelimit`, `threads`, ... A (m x n) dense or sparse; `nothing` for a bound vector: no bounds of that kind
 (note: no default lower bound 0 as in an MPS file), and `-Inf`, `Inf` for an absent bound; an equality row has `l[i] == u[i]`.
 """
@@ -777,6 +848,7 @@ end
     Brisk.set_var_bounds!(mdl, j, lo, hi)       # lb[j] = lo, ub[j] = hi
     Brisk.set_row_bounds!(mdl, i, lo, hi)       # l[i] = lo, u[i] = hi
     Brisk.set_cost!(mdl, c)                     # the linear cost
+    Brisk.update!(mdl; c, l, u, lb, ub)         # a step's new vectors in one call (any subset)
     r = Brisk.solve!(mdl)                       # from the previous active set
 
 A convex QP (the data as in [`Brisk.solve_qp`](@ref)) kept for re-solves after changes of its bounds or its linear
@@ -856,6 +928,23 @@ function set_cost!(mdl::QpModel, c::AbstractVector{<:Real})
     return mdl
 end
 
+"""
+    Brisk.update!(mdl::Brisk.QpModel; c = nothing, l = nothing, u = nothing, lb = nothing, ub = nothing)
+
+A step's new cost `c` and bounds (rows `l`, `u`; variables `lb`, `ub`; `-Inf`/`Inf` for none) in one call; `nothing` for a
+vector that does not change. For a receding-horizon controller: one call a step in place of one per bound.
+"""
+function update!(mdl::QpModel; c = nothing, l = nothing, u = nothing, lb = nothing, ub = nothing)
+    vec(v, k, name) = v === nothing ? nothing : (length(v) == k ? Vector{Cdouble}(v) :
+        throw(DimensionMismatch("$name has $(length(v)) entries, expected $k")))
+    vc, vl, vu, vlb, vub = vec(c, mdl.n, "c"), vec(l, mdl.m, "l"), vec(u, mdl.m, "u"), vec(lb, mdl.n, "lb"), vec(ub, mdl.n, "ub")
+    p(v) = v === nothing ? Ptr{Cdouble}(C_NULL) : pointer(v)
+    rc = GC.@preserve vc vl vu vlb vub ccall(_fn(:brisk_qp_update), Cint, (Ptr{Cvoid}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}),
+                                             _live(mdl), p(vc), p(vlb), p(vub), p(vl), p(vu))
+    rc == 0 || throw(ArgumentError("Brisk: a cost that is not finite, or a lower bound above an upper one"))
+    return mdl
+end
+
 function solve!(mdl::QpModel)
     ptr = _live(mdl)
     res = lock(_LOCK) do
@@ -869,6 +958,184 @@ function solve!(mdl::QpModel)
     end
     res.status < 0 && throw(BriskError(-1, "the QP solver refused the model (a QP that is not convex); see the messages above"))
     return res
+end
+
+"""
+    mdl = Brisk.MpcModel(N, nx, nu; ng = nothing, active_set = nothing, tol = nothing, maxit = nothing)
+
+A linear model predictive control problem given by its stages, solved step after step from a new initial state:
+minimize the sum over k < N of 1/2 [x_k; u_k]'[Q_k S_k'; S_k R_k][x_k; u_k] + q_k'x_k + r_k'u_k, plus 1/2 x_N'Q_N x_N + q_N'x_N
+and the soft constraints' costs, subject to x_{k+1} = A_k x_k + B_k u_k + b_k (x_0 given), xl_k <= x_k <= xu_k (k >= 1),
+ul_k <= u_k <= uu_k and gl_k <= C_k x_k + D_k u_k <= gu_k. Stages are numbered k = 0..N; `nx` (N + 1 entries or one number),
+`nu` (N entries or one number) and `ng` (the rows) may differ from stage to stage. A soft constraint has slacks on its two
+sides with the costs zl s_l + 1/2 Zl s_l^2 and zu s_u + 1/2 Zu s_u^2 (the stage's weights over its constraints in the order:
+the bounds of x_k, the bounds of u_k, the rows); a side is soft when one of its weights is positive. Every matrix and vector
+starts at zero, every bound infinite, every constraint hard.
+
+    Brisk.set!(mdl, "A", A)            # every stage that has the field
+    Brisk.set!(mdl, "q", q; k = N)     # stage k
+    u0, info = Brisk.solve!(mdl, x0)   # the step from x0: the inputs to apply now; info: status, iterations, obj, ...
+    x3 = get(mdl, "x", 3)              # after a solve: "u", "x", "sl", "su", "lam", "pi" at stage k (-2: all)
+
+`active_set = true`: the active-set method on the condensed problem (the states eliminated once, each step from the
+previous active set); `false`: the stage-wise interior-point method (the Newton systems by the Riccati recursion);
+`nothing`: BRISK's choice.
+"""
+mutable struct MpcModel
+    ptr::Ptr{Cvoid}
+    N::Int
+    nx::Vector{Int}
+    nu::Vector{Int}
+    solvefn::Ptr{Cvoid}         # (10 December 2026) the library's functions of a step, a setter and a field's size, looked
+    setfn::Ptr{Cvoid}           # up once for the model (a lookup in a table by name at every call was a quarter of the
+    sizefn::Ptr{Cvoid}          # wrapper's own time on a tiny MPC model)
+    shp::Dict{String,Vector{NTuple{2,Int}}}   # (10 December 2026) the stages' shapes of a field, kept once set_stages! asked for them
+    function MpcModel(ptr::Ptr{Cvoid}, N::Int, nx::Vector{Int}, nu::Vector{Int})
+        mdl = new(ptr, N, nx, nu, _fn(:brisk_mpc_solve), _fn(:brisk_mpc_set), _fn(:brisk_mpc_size), Dict{String,Vector{NTuple{2,Int}}}())
+        finalizer(free!, mdl)
+        return mdl
+    end
+end
+
+function MpcModel(N::Integer, nx, nu; ng = nothing, active_set::Union{Nothing,Bool} = nothing, tol = nothing, maxit = nothing)
+    N >= 1 || throw(ArgumentError("Brisk: N must be at least 1"))
+    vx = nx isa Integer ? fill(Int(nx), N + 1) : Int.(collect(nx))
+    vu = vcat(nu isa Integer ? fill(Int(nu), N) : Int.(collect(nu)), 0)
+    vg = ng === nothing ? zeros(Int, N + 1) : ng isa Integer ? fill(Int(ng), N + 1) : Int.(collect(ng))
+    (length(vx) == N + 1 && length(vu) == N + 1 && length(vg) == N + 1) || throw(DimensionMismatch("Brisk: nx and ng need N + 1 entries, nu N entries"))
+    args = String[]
+    tol === nothing || append!(args, ["-tol", string(Float64(tol))])
+    maxit === nothing || append!(args, ["-maxit", string(Int(maxit))])
+    active_set === nothing || push!(args, active_set ? "-mpcas" : "-mpcipm")
+    cargs = [Base.unsafe_convert(Cstring, a) for a in args]
+    ptr = GC.@preserve args cargs ccall(_fn(:brisk_mpc_create), Ptr{Cvoid}, (Cint, Ptr{Cint}, Ptr{Cint}, Ptr{Cint}, Cint, Ptr{Cstring}),
+                                        N, Cint.(vx), Cint.(vu), Cint.(vg), length(cargs), cargs)
+    ptr == C_NULL && throw(ArgumentError("Brisk: the MPC model was not created (bad dimensions or options: " * join(args, ' ') * ")"))
+    return MpcModel(ptr, Int(N), vx, vu)
+end
+
+free!(mdl::MpcModel) = (mdl.ptr != C_NULL && ccall(_fn(:brisk_mpc_destroy), Cvoid, (Ptr{Cvoid},), mdl.ptr); mdl.ptr = C_NULL; nothing)
+_live(mdl::MpcModel) = (mdl.ptr == C_NULL && throw(ArgumentError("Brisk: the MPC model was freed")); mdl.ptr)
+
+function _mpc_size(mdl::MpcModel, field::AbstractString, k::Integer)
+    r, c = Ref{Cint}(0), Ref{Cint}(0)
+    rc = ccall(mdl.sizefn, Cint, (Ptr{Cvoid}, Cstring, Cint, Ref{Cint}, Ref{Cint}), _live(mdl), field, k, r, c)
+    rc == 0 || throw(ArgumentError("Brisk: unknown field \"$field\", or stage $k has none"))
+    return Int(r[]), Int(c[])
+end
+
+"""
+    Brisk.set!(mdl::Brisk.MpcModel, field, value; k = nothing)
+
+Set a field (A, B, b, Q, S, R, q, r, xl, xu, ul, uu, C, D, gl, gu, zl, zu, Zl, Zu) at stage `k`, or at every stage that has
+it (`k = nothing`: one value for all of them).
+"""
+function set!(mdl::MpcModel, field::AbstractString, value; k::Union{Nothing,Integer} = nothing)
+    kk = k === nothing ? -1 : Int(k)
+    r, c = _mpc_size(mdl, field, kk)
+    v = value isa Real ? fill(Float64(value), 1, 1) : value
+    # (10 December 2026: a vector field's value must be a vector; a matrix of as many entries was taken silently)
+    ok = c == 1 ? length(v) == r && !(v isa AbstractMatrix && min(size(v)...) > 1) : (size(v) == (r, c) || ((r == 1 || c == 1) && length(v) == r * c))
+    ok || throw(DimensionMismatch("Brisk: $field must be $(c == 1 ? "a vector of $r entries" : "$r x $c"), not of size $(size(v))"))
+    # (10 December 2026) a Vector{Float64} or a Matrix{Float64} of the field's size is passed as it is (the library copies the
+    # values; a vector's order is that of the reshaped copy below); any other value is copied as before (a stage's bounds
+    # in a tiny MPC model: 0.50 -> 0.25 us a call, the bare library call 0.15 us)
+    w = r * c > 0 && ((v isa Vector{Float64} && length(v) == r * c && (c == 1 || r == 1 || c == 1)) || (v isa Matrix{Float64} && size(v) == (r, c))) ? v :
+        Vector{Cdouble}(vec(Matrix{Float64}(reshape(collect(v), c == 1 ? (r, 1) : (r, c)))))
+    isempty(w) && (w = [0.0])
+    rc = GC.@preserve w ccall(mdl.setfn, Cint, (Ptr{Cvoid}, Cstring, Cint, Ptr{Cdouble}), _live(mdl), field, kk, w)
+    rc == 2 && throw(ArgumentError("Brisk: $field: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)"))
+    rc == 0 || throw(ArgumentError("Brisk: $field could not be set (its size differs between the stages: set it stage by stage)"))
+    return mdl
+end
+
+"""
+    Brisk.set_stages!(mdl::Brisk.MpcModel, field, values)
+
+Set a field at every stage that has it, one value each, in one call (a trajectory of references or bounds, or a
+time-varying model): `values` is a vector with one entry per such stage, a matrix with one column per stage (a vector
+field), or one flat vector of the stages' values in stage order (a matrix column by column).
+"""
+# (10 December 2026) set_stages! from a list with one entry per stage: each entry checked against its stage's shape (a
+# transposed matrix of as many entries was taken silently in the wrong order) and copied in place, column by column
+function _mpc_stage_list(mdl::MpcModel, field::AbstractString, values, r::Int)
+    sz = get!(mdl.shp, String(field)) do
+        ns = mdl.N + (field in ("A", "B", "b", "S", "R", "r", "ul", "uu", "D") ? 0 : 1)
+        [_mpc_size(mdl, field, k) for k in 0:ns-1]
+    end
+    length(values) == length(sz) || throw(DimensionMismatch("Brisk: $field: $(length(sz)) stages have it, $(length(values)) values given"))
+    w = Vector{Cdouble}(undef, r); o = 0
+    for (i, a) in enumerate(values)
+        rk, ck = sz[i]
+        ok = ck == 1 ? length(a) == rk && !(a isa AbstractMatrix && min(size(a)...) > 1) :
+             a isa AbstractMatrix ? size(a) == (rk, ck) : (rk == 1 || ck == 1) && length(a) == rk * ck
+        ok || throw(DimensionMismatch("Brisk: $field at stage $(i - 1) must be $(ck == 1 ? "a vector of $rk entries" : "$rk x $ck"), not of size $(size(a))"))
+        for x in a
+            o += 1; w[o] = x
+        end
+    end
+    return w
+end
+
+function set_stages!(mdl::MpcModel, field::AbstractString, values)
+    r, _ = _mpc_size(mdl, field, -2)
+    # (10 December 2026) one column per stage, checked for a vector field: a matrix with one row per stage has as many
+    # entries and was taken silently in the wrong order (a reference trajectory tracked as a different one)
+    if values isa AbstractMatrix && min(size(values)...) > 1 && field in ("b", "q", "r", "xl", "xu", "ul", "uu", "gl", "gu", "zl", "zu", "Zl", "Zu")
+        ns = mdl.N + (field in ("b", "r", "ul", "uu") ? 0 : 1)
+        size(values, 2) == ns || throw(DimensionMismatch("Brisk: $field takes a matrix with one column per stage that has it ($ns columns), not $(size(values, 2))" *
+                                                         (size(values, 1) == ns ? ": pass its transpose" : "")))
+    end
+    # (10 December 2026) a Vector{Float64} or a Matrix{Float64} (one column per stage) of the right length is passed as it is
+    w = r > 0 && (values isa Vector{Float64} || values isa Matrix{Float64}) && length(values) == r ? vec(values) :
+        values isa AbstractVector && !isempty(values) && first(values) isa AbstractArray ? _mpc_stage_list(mdl, field, values, r) :
+        Vector{Cdouble}(vec(collect(Float64, values)))
+    length(w) == r || throw(DimensionMismatch("Brisk: the stages that have $field take $r values in all, not $(length(w))"))
+    isempty(w) && push!(w, 0.0)
+    rc = GC.@preserve w ccall(mdl.setfn, Cint, (Ptr{Cvoid}, Cstring, Cint, Ptr{Cdouble}), _live(mdl), field, -2, w)
+    rc == 2 && throw(ArgumentError("Brisk: $field: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)"))
+    rc == 0 || throw(ArgumentError("Brisk: $field could not be set"))
+    return mdl
+end
+
+"""
+    u0, info = Brisk.solve!(mdl::Brisk.MpcModel, x0)
+
+The step from the initial state `x0`: the inputs `u0` to apply now; `info` a named tuple (status, iterations, obj,
+errors, time, method).
+"""
+function solve!(mdl::MpcModel, x0::AbstractVector{<:Real})
+    length(x0) == mdl.nx[1] || throw(DimensionMismatch("Brisk: x0 must have $(mdl.nx[1]) entries"))
+    # (10 December 2026) no copy of x0 when it is already a Vector{Cdouble} (the C library only reads it), the inputs returned
+    # without a copy, the names of the status and the method from constants, the library's function looked up once
+    # for the model: on a tiny MPC step the wrapper's time above the bare call 1.15 -> about 0.2 us, 1,448 -> 352 bytes
+    # allocated a step (bench/qp_r12/julia_tiny.jl, timed inside a function)
+    x = x0 isa Vector{Cdouble} ? x0 : Vector{Cdouble}(x0)
+    nu0 = mdl.nu[1]; u = Vector{Cdouble}(undef, max(nu0, 1)); inf = zeros(Cdouble, 9)   # (a new one each step: steps of one model from two threads stay apart)
+    rc = ccall(mdl.solvefn, Cint, (Ptr{Cvoid}, Ptr{Cdouble}, Ptr{Cdouble}, Ptr{Cdouble}), _live(mdl), x, u, inf)
+    rc < 0 && throw(BriskError(rc, "the MPC step was not solved (x0 not finite, or the problem could not be set up)"))
+    st = Int(inf[1]); mt = Int(inf[8])
+    info = (status = st, status_str = 0 <= st <= 6 ? _MPC_STATUS[st + 1] : "UNKNOWN", iterations = Int(inf[2]), obj = inf[3],
+            errors = inf[4:6], time = inf[7], method = mt == 1 ? "active-set (condensed)" : mt == 5 ? "stage-wise interior-point" :
+            mt == 2 ? "interior-point (all variables)" : string(mt))
+    return (nu0 >= 1 ? u : u[1:0]), info
+end
+const _MPC_STATUS = ("OPTIMAL", "PRIMAL INFEASIBLE", "DUAL INFEASIBLE", "ITERATION LIMIT", "NUMERICAL DIFFICULTIES",
+                     "SOLVED TO REDUCED ACCURACY", "TIME LIMIT")
+
+"""
+    get(mdl::Brisk.MpcModel, field, k)
+
+After a solve: "u" (stage k's inputs), "x" (its states, k = 0..N), "sl", "su" (its slacks, over its constraints), "lam"
+(the multipliers of its constraints: positive at a lower side, negative at an upper one), "pi" (the multipliers of the
+dynamics from stage k to k + 1); k = -2: every stage's, stacked in stage order.
+"""
+function Base.get(mdl::MpcModel, field::AbstractString, k::Integer)
+    r, _ = _mpc_size(mdl, field, k)
+    v = zeros(Cdouble, max(r, 1))
+    rc = ccall(_fn(:brisk_mpc_get), Cint, (Ptr{Cvoid}, Cstring, Cint, Ptr{Cdouble}), _live(mdl), field, k, v)
+    rc == 0 || throw(ArgumentError("Brisk: no solution yet (solve! first)"))
+    return v[1:r]
 end
 
 """

@@ -21,7 +21,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************
 *  genmmd  -- multiple minimum external degree
 *  purpose -- this routine implements the minimum degree
@@ -151,7 +150,6 @@ n1000:
     /* Adjust from Fortran back to C*/
     xadj++; adjncy++; invp++; perm++; head++; qsize++; list++; marker++;
 }
-
 
 /**************************************************************************
 *           mmdelm ...... multiple minimum degree elimination
@@ -291,7 +289,6 @@ n1100:
       return;
  }
 
-
 /***************************************************************************
 *    mmdint ---- mult minimum degree initialization
 *    purpose -- this routine performs initialization for the
@@ -330,7 +327,6 @@ idx_t  mmdint(idx_t neqns, idx_t *xadj, idx_t *adjncy, idx_t *head, idx_t *forwa
 
   return 0;
 }
-
 
 /****************************************************************************
 * mmdnum --- multi minimum degree numbering
@@ -394,7 +390,6 @@ void mmdnum(idx_t neqns, idx_t *perm, idx_t *invp, idx_t *qsize)
   };
   return;
 }
-
 
 /****************************************************************************
 * mmdupd ---- multiple minimum degree update

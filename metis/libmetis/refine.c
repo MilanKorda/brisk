@@ -10,44 +10,6 @@
 
 #include "metislib.h"
 
-
-/*************************************************************************/
-/*! This function is the entry point of refinement */
-/*************************************************************************/
-void Refine2Way(ctrl_t *ctrl, graph_t *orggraph, graph_t *graph, real_t *tpwgts)
-{
-
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_startcputimer(ctrl->UncoarsenTmr));
-
-  /* Compute the parameters of the coarsest graph */
-  Compute2WayPartitionParams(ctrl, graph);
-
-  for (;;) {
-    ASSERT(CheckBnd(graph));
-
-    IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_startcputimer(ctrl->RefTmr));
-
-    Balance2Way(ctrl, graph, tpwgts);
-
-    FM_2WayRefine(ctrl, graph, tpwgts, ctrl->niter); 
-
-    IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->RefTmr));
-
-    if (graph == orggraph)
-      break;
-
-    graph = graph->finer;
-    graph_ReadFromDisk(ctrl, graph);
-
-    IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_startcputimer(ctrl->ProjectTmr));
-    Project2WayPartition(ctrl, graph);
-    IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->ProjectTmr));
-  }
-
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->UncoarsenTmr));
-}
-
-
 /*************************************************************************/
 /*! This function allocates memory for 2-way edge refinement */
 /*************************************************************************/
@@ -65,7 +27,6 @@ void Allocate2WayPartitionMemory(ctrl_t *ctrl, graph_t *graph)
   graph->id     = imalloc(nvtxs, "Allocate2WayPartitionMemory: id");
   graph->ed     = imalloc(nvtxs, "Allocate2WayPartitionMemory: ed");
 }
-
 
 /*************************************************************************/
 /*! This function computes the initial id/ed */
@@ -107,7 +68,6 @@ void Compute2WayPartitionParams(ctrl_t *ctrl, graph_t *graph)
     }
   }
 
-
   /* Compute the required info for refinement  */
   for (nbnd=0, mincut=0, i=0; i<nvtxs; i++) {
     istart = xadj[i];
@@ -134,83 +94,5 @@ void Compute2WayPartitionParams(ctrl_t *ctrl, graph_t *graph)
   graph->mincut = mincut/2;
   graph->nbnd   = nbnd;
 
-}
-
-
-/*************************************************************************/
-/*! Projects a partition and computes the refinement params. */
-/*************************************************************************/
-void Project2WayPartition(ctrl_t *ctrl, graph_t *graph)
-{
-  idx_t i, j, istart, iend, nvtxs, nbnd, me, tid, ted;
-  idx_t *xadj, *adjncy, *adjwgt;
-  idx_t *cmap, *where, *bndptr, *bndind;
-  idx_t *cwhere, *cbndptr;
-  idx_t *id, *ed;
-  graph_t *cgraph;
-  int dropedges;
-
-  Allocate2WayPartitionMemory(ctrl, graph);
-
-  dropedges = ctrl->dropedges;
-
-  cgraph  = graph->coarser;
-  cwhere  = cgraph->where;
-  cbndptr = cgraph->bndptr;
-
-  nvtxs   = graph->nvtxs;
-  cmap    = graph->cmap;
-  xadj    = graph->xadj;
-  adjncy  = graph->adjncy;
-  adjwgt  = graph->adjwgt;
-
-  where  = graph->where;
-  id     = graph->id;
-  ed     = graph->ed;
-
-  bndptr = iset(nvtxs, -1, graph->bndptr);
-  bndind = graph->bndind;
-
-  /* Project the partition and record which of these nodes came from the
-     coarser boundary */
-  for (i=0; i<nvtxs; i++) {
-    j = cmap[i];
-    where[i] = cwhere[j];
-    cmap[i]  = (dropedges ? 0 : cbndptr[j]);
-  }
-
-  /* Compute the refinement information of the nodes */
-  for (nbnd=0, i=0; i<nvtxs; i++) {
-    istart = xadj[i];
-    iend   = xadj[i+1];
-  
-    tid = ted = 0;
-    if (cmap[i] == -1) { /* Interior node. Note that cmap[i] = cbndptr[cmap[i]] */
-      for (j=istart; j<iend; j++)
-        tid += adjwgt[j];
-    }
-    else { /* Potentially an interface node */
-      me = where[i];
-      for (j=istart; j<iend; j++) {
-        if (me == where[adjncy[j]])
-          tid += adjwgt[j];
-        else
-          ted += adjwgt[j];
-      }
-    }
-    id[i] = tid;
-    ed[i] = ted;
-
-    if (ted > 0 || istart == iend) 
-      BNDInsert(nbnd, bndind, bndptr, i);
-  }
-  graph->mincut = (dropedges ? ComputeCut(graph, where) : cgraph->mincut);
-  graph->nbnd   = nbnd;
-
-  /* copy pwgts */
-  icopy(2*graph->ncon, cgraph->pwgts, graph->pwgts);
-
-  FreeGraph(&graph->coarser);
-  graph->coarser = NULL;
 }
 

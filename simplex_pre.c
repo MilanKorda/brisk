@@ -45,9 +45,11 @@ static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(
 static void *xcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s ? s : 1); if (!p) { fprintf(stderr, "brisk: out of memory (presolve)\n"); exit(1); } return p; }
 static void *xrealloc(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (presolve)\n"); exit(1); } return p; }
 
-enum { R_EMPTYROW = 1, R_REDROW, R_SINGROW, R_FIXCOL, R_FREESING, R_FORCING, R_DOUBLETON, R_AGG, R_SLACK, R_PARROW, R_PARCOL, R_COSTSING, R_AGGB, R_SLACK2, R_SLACKREST, R_AGGI, R_ZFREE, R_ROWDIFF, R_NEGL };
+enum { R_EMPTYROW = 1, R_REDROW, R_SINGROW, R_FIXCOL, R_FREESING, R_FORCING, R_DOUBLETON, R_AGG, R_SLACK, R_PARROW, R_PARCOL, R_COSTSING, R_AGGB, R_SLACK2, R_SLACKREST, R_AGGI, R_ZFREE, R_ROWDIFF, R_NEGL, R_SPLITDBL, R_ROWSCALE, R_TIGHTROW };
 
 struct SxPre {
+    int ndepkept;               /* (24 November 2026) dependent equations kept for the bounds they imply (dependent_rows) */
+    int *narrow, nnarrow;       /* (23 November 2026) the columns fixed because their bounds differ by less than the rows' accuracy */
     int m, n;                       /* the problem as read */
     int mr, nr;                     /* the reduced problem */
     int *rmap, *cmap;               /* reduced -> original */
@@ -61,8 +63,10 @@ struct SxPre {
      * active columns and entries (run_col, run_val, run_n; run_pos: a column's place in them, -1 when not there) */
     int run_i, run_n, run_cap, *run_col, *run_pos; double *run_val;
     int nsparsify;                  /* (31 October 2026) equations replaced by their difference with another (sparsify_rows) */
+    int nnearpar;                   /* (7 December 2026) of them, pairs of nearly proportional equations */
 };
 int sxpre_nsparsify(const SxPre *P) { return P ? P->nsparsify : 0; }
+int sxpre_nnarrow(const SxPre *P) { return P ? P->nnarrow : 0; }   /* the columns taken as fixed because their bounds differ by less than the accuracy */
 static void run_close(SxPre *P);
 
 static void rec_begin(SxPre *P, int type) {
@@ -94,13 +98,12 @@ void sxpre_set_stop(const volatile int *stop) { g_sxpre_stop = stop; }
 const volatile int *sxpre_get_stop(void) { return g_sxpre_stop; }
 #define SXPRE_STOPPED() (brisk_flag_get(g_sxpre_stop))
 /* (5 November 2026, experiments) the reduced problem's rows and columns as indices of the problem presolved */
-void sxpre_maps(const SxPre *P, const int **rmap, const int **cmap) { *rmap = P->rmap; *cmap = P->cmap; }
 void sxpre_free(SxPre *P) {
     if (!P) return;
     free(P->rmap); free(P->cmap); free(P->l); free(P->u); free(P->rl); free(P->ru);
     free(P->Ap); free(P->Ai); free(P->Ax); free(P->c);
     free(P->rtype); free(P->ristart); free(P->rdstart); free(P->ibuf); free(P->dbuf);
-    free(P->run_col); free(P->run_val); free(P->run_pos);
+    free(P->run_col); free(P->run_val); free(P->run_pos); free(P->narrow);
     free(P);
 }
 
@@ -189,6 +192,17 @@ static int wrow_find(W *w, int r, int k) {
     return wfind(w->ri, w->rlen, r, k);
 }
 
+/* (17 November 2026) columns j and k a free variable split in two: both with lower bound 0, k's entries the exact opposites
+ * of j's in every active row (the same count) */
+static int split_pair(W *w, int j, int k) {
+    if (w->ccnt[j] != w->ccnt[k] || w->l[j] != 0 || w->l[k] != 0) return 0;
+    for (int p = 0; p < w->clen[j]; p++) {
+        const int r = w->ci[j][p]; if (!w->rowon[r]) continue;
+        const int q = wrow_find(w, r, k);
+        if (q < 0 || w->rv[r][q] != -w->cv[j][p]) return 0;
+    }
+    return 1;
+}
 /* (27 October 2026, the night) a row forces its columns to the bounds of its extreme activity only when the points this
  * removes lie within each column's tolerance of those bounds: they are the points whose activity lies between the row's
  * side and the extreme activity (gap apart), where column j is at most gap / |a_ij| from its bound. The test of the gap
@@ -401,32 +415,27 @@ typedef struct { double *a0, *a1, *big; int *n0, *n1; char *val; double *a0l, *a
  * loses no digits of the others' sum however large the part. Before, a row whose terms passed 1e6 was rescanned in full at
  * every question: neos-4984115-canche (LP), 1,762 questions a pass on rows of about 130,000 entries, 230 million entries a
  * pass, 0.42 s of its 1.6 s. A term above 1e15 still rescans (the sum's own magnitude then exceeds what double-double
- * keeps exact for the tests). BRISK_SXPRE_ACTDD=0: the rescan above 1e6, as before */
+ * keeps exact for the tests). */
 static inline void act_dd_add(double *hi, double *lo, double x) { const double s = *hi + x, bp = s - *hi; *lo += (*hi - (s - bp)) + (x - bp); *hi = s; }
-static int act_dd_on(void) { static int on = -1; if (on < 0) { const char *e_ = getenv("BRISK_SXPRE_ACTDD"); on = !(e_ && atoi(e_) == 0); } return on; }
 static void act_get(const W *w, ActCache *C, int i, int j, double a, double *lmin, double *lmax, int *nimin, int *nimax) {
     if (w->rlen[i] < 64) { activity(w, i, j, lmin, lmax, nimin, nimax); return; }
-    const int dd = act_dd_on();
     if (!C->val[i]) {
         double a0 = 0, a1 = 0, l0 = 0, l1 = 0, big = 0; int n0 = 0, n1 = 0;
         for (int p = 0; p < w->rlen[i]; p++) {
             const int k = w->ri[i][p]; if (!w->colon[k]) continue;
             const double e = w->rv[i][p], bl = e > 0 ? w->l[k] : w->u[k], bu = e > 0 ? w->u[k] : w->l[k];
-            if (fabs(bl) >= PHUGE) n0++; else { if (dd) act_dd_add(&a0, &l0, e * bl); else a0 += e * bl; big = fmax(big, fabs(e * bl)); }
-            if (fabs(bu) >= PHUGE) n1++; else { if (dd) act_dd_add(&a1, &l1, e * bu); else a1 += e * bu; big = fmax(big, fabs(e * bu)); }
+            if (fabs(bl) >= PHUGE) n0++; else { act_dd_add(&a0, &l0, e * bl); big = fmax(big, fabs(e * bl)); }
+            if (fabs(bu) >= PHUGE) n1++; else { act_dd_add(&a1, &l1, e * bu); big = fmax(big, fabs(e * bu)); }
         }
         C->a0[i] = a0; C->a1[i] = a1; C->a0l[i] = l0; C->a1l[i] = l1; C->n0[i] = n0; C->n1[i] = n1; C->big[i] = big; C->val[i] = 1;
     }
-    if (C->big[i] > (dd ? 1e15 : 1e6)) { activity(w, i, j, lmin, lmax, nimin, nimax); return; }
+    if (C->big[i] > 1e15) { activity(w, i, j, lmin, lmax, nimin, nimax); return; }
     double a0 = C->a0[i], a1 = C->a1[i], l0 = C->a0l[i], l1 = C->a1l[i]; int n0 = C->n0[i], n1 = C->n1[i];
     const double bl = a > 0 ? w->l[j] : w->u[j], bu = a > 0 ? w->u[j] : w->l[j];
-    if (dd) {
+    {
         if (fabs(bl) >= PHUGE) n0--; else act_dd_add(&a0, &l0, -(a * bl));
         if (fabs(bu) >= PHUGE) n1--; else act_dd_add(&a1, &l1, -(a * bu));
         a0 += l0; a1 += l1;
-    } else {
-        if (fabs(bl) >= PHUGE) n0--; else a0 -= a * bl;
-        if (fabs(bu) >= PHUGE) n1--; else a1 -= a * bu;
     }
     *lmin = a0; *lmax = a1; *nimin = n0; *nimax = n1;
 }
@@ -435,12 +444,9 @@ static void act_leave(const W *w, ActCache *C, int j) {
     for (int p = 0; p < w->clen[j]; p++) {
         const int i = w->ci[j][p]; if (!w->rowon[i] || !C->val[i]) continue;
         const double e = w->cv[j][p], bl = e > 0 ? w->l[j] : w->u[j], bu = e > 0 ? w->u[j] : w->l[j];
-        if (act_dd_on()) {
+        {
             if (fabs(bl) >= PHUGE) C->n0[i]--; else act_dd_add(&C->a0[i], &C->a0l[i], -(e * bl));
             if (fabs(bu) >= PHUGE) C->n1[i]--; else act_dd_add(&C->a1[i], &C->a1l[i], -(e * bu));
-        } else {
-            if (fabs(bl) >= PHUGE) C->n0[i]--; else C->a0[i] -= e * bl;
-            if (fabs(bu) >= PHUGE) C->n1[i]--; else C->a1[i] -= e * bu;
         }
     }
 }
@@ -511,12 +517,10 @@ static void implied_col_bounds_mk(const W *w, const char *mk, double *ilo, doubl
 /* (24 October 2026) the implied bounds kept while the problem is as it was: four steps of a presolve pass compute them
  * (the dominated columns, the rows the cost makes tight, the substitution, the rows the other rows make redundant), each a
  * sweep of the whole matrix, and nch counts every change; on osa-30 and pds-20 (LPs) 16 and 36 sweeps, a tenth of their
- * dual simplex method's time. The rows that give the bounds are kept with them. BRISK_SXPRE_NOIBCACHE=1: every time */
+ * dual simplex method's time. The rows that give the bounds are kept with them. */
 typedef struct { long nch; double *ilo, *iup; int *sl, *su; } IbCache;
 static void implied_col_bounds_c(const W *w, IbCache *C, long nch, double *ilo, double *iup, int *sl, int *su) {
-    static int off = -1; if (off < 0) off = getenv("BRISK_SXPRE_NOIBCACHE") != NULL;
     const size_t n = (size_t)w->n;
-    if (off) { implied_col_bounds(w, ilo, iup, sl, su); return; }
     if (C->nch != nch) {
         implied_col_bounds(w, C->ilo, C->iup, C->sl, C->su);
         C->nch = nch;
@@ -537,12 +541,10 @@ static void implied_col_bounds_c(const W *w, IbCache *C, long nch, double *ilo, 
  * feasible (a row whose activity a projection lowered is above its lower bound by that column's condition, all columns
  * then being within their bounds) and lowers the cost. So for the dual reasoning below the bound counts as absent. On a
  * set covering (x in [0, 1], A x >= 1, c > 0) every upper bound is inert: lp_setcover_8k (LP) 60,001 -> 12,313 columns,
- * the interior-point method's presolve and Gurobi's alike. BRISK_SXINERT=0: off */
-static int inert_on(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_SXINERT"); c = !(e && atoi(e) == 0); } return c; }
+ * the interior-point method's presolve and Gurobi's alike. */
 static void inert_bounds(const W *w, char *inu, char *inl) {
     const int m = w->m, n = w->n;
     memset(inu, 0, n); memset(inl, 0, n);
-    if (!inert_on()) return;
     double *amin = xmalloc(sizeof(double) * (m + 1)), *amax = xmalloc(sizeof(double) * (m + 1));
     int *nmin = xmalloc(sizeof(int) * (m + 1)), *nmax = xmalloc(sizeof(int) * (m + 1));
     for (int i = 0; i < m; i++) {
@@ -659,6 +661,42 @@ static void rk_sort(RefKey *v, int n) {
     }
     for (int i = 1; i < n; i++) { const RefKey x = v[i]; int k = i - 1; while (k >= 0 && rk_lt(&x, &v[k])) { v[k + 1] = v[k]; k--; } v[k + 1] = x; }
 }
+/* (25 November 2026) the same order for a long array, by the keys' leading bits first: one pass finds the bits in which
+ * the keys differ (and stops the work when the array is in order already), one pass distributes the keys over 2,048
+ * parts by the eleven highest of those bits, and each part is sorted the same way, by the quicksort above once it is
+ * short. The keys here are hashes with the line's number in the low word: all different, so the order is the one order
+ * there is, and the leading bits that differ split them evenly; keys that share a whole hash (parallel lines, lines of
+ * one class) differ in the line's number, which the next level splits. netlarge6 (LP, 8,000 x 15,000,000): each of the
+ * symmetry search's two sorts and of the parallel columns' sort took about 2 s by the quicksort alone. */
+#define RK_SHORT 2048
+static void rk_parts(RefKey *v, RefKey *tmp, int n) {
+    while (n > RK_SHORT) {
+        unsigned long long da = 0, db = 0; int inorder = 1;
+        for (int t = 1; t < n; t++) { da |= v[t].a ^ v[0].a; db |= v[t].b ^ v[0].b; if (inorder && rk_lt(&v[t], &v[t - 1])) inorder = 0; }
+        if (inorder || !(da | db)) return;
+        const int inb = da == 0, top = 63 - __builtin_clzll(inb ? db : da), sh = top >= 10 ? top - 10 : 0;
+        const unsigned mask = top >= 10 ? 0x7ffu : (1u << (top + 1)) - 1u;
+        int cnt[2049]; memset(cnt, 0, sizeof cnt);
+        if (inb) for (int t = 0; t < n; t++) cnt[((unsigned)(v[t].b >> sh) & mask) + 1]++;
+        else     for (int t = 0; t < n; t++) cnt[((unsigned)(v[t].a >> sh) & mask) + 1]++;
+        for (int k = 0; k < 2048; k++) cnt[k + 1] += cnt[k];
+        if (inb) for (int t = 0; t < n; t++) tmp[cnt[(unsigned)(v[t].b >> sh) & mask]++] = v[t];
+        else     for (int t = 0; t < n; t++) tmp[cnt[(unsigned)(v[t].a >> sh) & mask]++] = v[t];
+        memcpy(v, tmp, sizeof(RefKey) * (size_t)n);
+        /* (cnt[k] is now the end of part k) every part but the largest by recursion, the largest by the loop */
+        int big = 0, bs = cnt[0];
+        for (int k = 1; k < 2048; k++) if (cnt[k] - cnt[k - 1] > bs) { bs = cnt[k] - cnt[k - 1]; big = k; }
+        for (int k = 0; k < 2048; k++) { const int s = k ? cnt[k - 1] : 0, e = cnt[k]; if (k != big && e - s > 1) rk_parts(v + s, tmp + s, e - s); }
+        { const int s = big ? cnt[big - 1] : 0; v += s; tmp += s; n = bs; }
+    }
+    rk_sort(v, n);
+}
+static void rk_sort_long(RefKey *v, int n) {
+    if (n <= 16 * RK_SHORT) { rk_sort(v, n); return; }
+    RefKey *tmp = xmalloc(sizeof(RefKey) * (size_t)n);
+    rk_parts(v, tmp, n);
+    free(tmp);
+}
 static unsigned long long pmix(unsigned long long z) {
     z += 0x9e3779b97f4a7c15ULL; z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL; z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL; return z ^ (z >> 31);
 }
@@ -687,7 +725,7 @@ static int parallel_rows(W *w, SxPre *P, int *infeas) {
     }
     {   RefKey *v = xmalloc(sizeof(RefKey) * ((size_t)no + 1));
         for (int t = 0; t < no; t++) { v[t].a = h[ord[t]]; v[t].b = (unsigned long long)ord[t]; }
-        rk_sort(v, no);
+        rk_sort_long(v, no);
         for (int t = 0; t < no; t++) ord[t] = (int)v[t].b;
         free(v); }
     double *val = xcalloc(w->n + 1, sizeof(double)); char *mk = xcalloc(w->n + 1, 1);
@@ -731,7 +769,18 @@ static int parallel_rows(W *w, SxPre *P, int *infeas) {
  * Gurobi, HiGHS and BRISK without it return -380.34, the optimum of the problem relaxed by the feasibility tolerance).
  * The candidates of row r are the equality rows of r's shortest column with at least as many entries; the work is capped
  * at 20 times the matrix's entries. Postsolve: x as it is; y_r <- y_r - t y_s (the reduced problem's rows r and s' = s -
- * t r give A'y = a_r (y_r - t y_s') + a_s y_s'); the statuses as they are. BRISK_SXPRE_SPARSIFY=0: off */
+ * t r give A'y = a_r (y_r - t y_s') + a_s y_s'); the statuses as they are.
+ * (7 December 2026) Also when the two rows are nearly proportional, whatever the count of entries left: every entry of r
+ * has its counterpart in s, each difference a_sk - t a_rk is at most NEARPAR of a_sk, and the other entries of s are at
+ * most NEARPAR of its largest. A basis that holds both rows is then nearly singular (its values carry rounding of the
+ * order of the tolerance divided by the rows' relative difference), and the tolerances relax the difference's equation by
+ * that factor. The differences are formed with one rounding each (fma), so the new row is the stored data's own
+ * difference to the last bit, and the row is then scaled by a power of two to a largest entry in [0.5, 1) (R_ROWSCALE:
+ * its dual scaled back). The outside benchmark of 6 December, nearly_dependent: rows A x = b and (A + eps D) x = b' with
+ * eps from 1e-7 to 1e-4 and nine entries of D a row; nearly_dependent-00002 (1,976 rows): the default past 60 s (the
+ * primal method's first phase, values of 1e7) -> 0.5 s on the LP with the differences written out by hand; Gurobi 38 s
+ * for the optimum of the problem relaxed by its tolerance (-124.6 to -86.5 by method; the LP's optimum is -85.86). */
+#define NEARPAR 1e-3
 static int sparsify_rows(W *w, SxPre *P) {
     const int m = w->m, n = w->n;
     long nz = 0; for (int i = 0; i < m; i++) if (w->rowon[i]) nz += w->rcnt[i];
@@ -760,13 +809,15 @@ static int sparsify_rows(W *w, SxPre *P) {
                 const int pj = wrow_find(w, sr, j0);
                 if (pj < 0 || w->rv[sr][pj] == 0) continue;
                 const double t = w->rv[sr][pj] / val[j0];
-                int cancel = 0, ins = 0, act = 0;
+                int cancel = 0, ins = 0, act = 0, nearc = 0; double smax = 0, xmax = 0;
                 for (int p = 0; p < w->rlen[sr]; p++) {
                     const int k = w->ri[sr][p]; if (!w->colon[k] || w->rv[sr][p] == 0) continue;
                     act++;
-                    if (!mk[k]) continue;
+                    const double as = fabs(w->rv[sr][p]); if (as > smax) smax = as;
+                    if (!mk[k]) { if (as > xmax) xmax = as; continue; }
                     ins++;
                     if (k == j0 || w->rv[sr][p] - t * val[k] == 0.0) cancel++;
+                    if (k == j0 || fabs(fma(-t, val[k], w->rv[sr][p])) <= NEARPAR * as) nearc++;
                 }
                 work += w->rlen[sr];
                 const int fill = na - ins;
@@ -774,7 +825,8 @@ static int sparsify_rows(W *w, SxPre *P) {
                  * which the presolve substitutes; either removes the row. Combinations made only to save entries changed the
                  * dual simplex method's path on held-out LPs: momentum2 8,145 -> over 270,000 iterations, hgms62 63 -> 122 s,
                  * ns1904248 38 s -> past 150 s) */
-                if (cancel - fill <= 0 || cancel >= act || act - cancel + fill > 2) continue;
+                const int nearp = fill == 0 && nearc == na && xmax <= NEARPAR * smax && cancel < act;
+                if (!nearp && (cancel - fill <= 0 || cancel >= act || act - cancel + fill > 2)) continue;
                 for (int p = 0; p < w->rlen[r]; p++) {
                     const int k = w->ri[r][p]; if (!w->colon[k] || w->rv[r][p] == 0) continue;
                     if (k == j0) {          /* (the pivot's entry is zero by construction, whatever the rounding of t) */
@@ -784,15 +836,32 @@ static int sparsify_rows(W *w, SxPre *P) {
                     }
                     const int a = wrow_find(w, sr, k);
                     const double ask = a >= 0 ? w->rv[sr][a] : 0.0, d = -t * val[k];
+                    if (nearp && a >= 0) {
+                        const double v = fma(-t, val[k], ask); const int b = wfind(w->ci, w->clen, k, sr);
+                        w->cmod[k] = 1; w->cver[k]++;
+                        if (v == 0.0) { wrow_del(w, sr, a); if (b >= 0) wdel(w->ci, w->cv, w->clen, k, b); w->rcnt[sr]--; w->ccnt[k]--; }
+                        else { w->rv[sr][a] = v; if (b >= 0) w->cv[k][b] = v; }
+                        continue;
+                    }
                     if (a >= 0 && ask + d == 0.0) {     /* (an exact cancellation) */
                         const int b = wfind(w->ci, w->clen, k, sr);
                         wrow_del(w, sr, a); if (b >= 0) wdel(w->ci, w->cv, w->clen, k, b);
                         w->rcnt[sr]--; w->ccnt[k]--; w->cmod[k] = 1; w->cver[k]++;
                     } else add_entry(w, sr, k, d, fmax(fabs(ask), fabs(d)));
                 }
-                const double nb = w->rl[sr] - t * w->rl[r];
+                const double nb = nearp ? fma(-t, w->rl[r], w->rl[sr]) : w->rl[sr] - t * w->rl[r];
                 w->rl[sr] = w->ru[sr] = nb;
                 rec_begin(P, R_ROWDIFF); rec_i(P, r); rec_i(P, sr); rec_d(P, t);
+                if (nearp) {
+                    double mx = 0; for (int p = 0; p < w->rlen[sr]; p++) if (w->colon[w->ri[sr][p]] && fabs(w->rv[sr][p]) > mx) mx = fabs(w->rv[sr][p]);
+                    const double f = mx > 0 ? scalbn(1.0, -(ilogb(mx) + 1)) : 1.0;
+                    if (f != 1.0) {
+                        for (int p = 0; p < w->rlen[sr]; p++) { const int k = w->ri[sr][p]; w->rv[sr][p] *= f; const int b = wfind(w->ci, w->clen, k, sr); if (b >= 0) w->cv[k][b] = w->rv[sr][p]; w->cmod[k] = 1; w->cver[k]++; }
+                        w->rl[sr] = w->ru[sr] = nb * f; w->rmag[sr] = (w->rmag[sr] + fabs(t) * w->rmag[r]) * f;
+                        rec_begin(P, R_ROWSCALE); rec_i(P, sr); rec_d(P, f);
+                    }
+                    P->nnearpar++;
+                }
                 nred++;
             }
         }
@@ -802,8 +871,9 @@ static int sparsify_rows(W *w, SxPre *P) {
     return nred;
 }
 /* (28 October 2026, the night; ISSUES 626) linearly dependent equality rows dropped (lp_dependent_rows, lpio.c), once at the end
- * of the passes; the record of a redundant row (its dual 0, its logical basic). BRISK_SXPRE_DEPROWS=0: off */
+ * of the passes; the record of a redundant row (its dual 0, its logical basic). */
 static int dep_key3_cmp(const void *a_, const void *b_) { const long *a = a_, *b = b_; for (int t = 0; t < 3; t++) if (a[t] != b[t]) return a[t] < b[t] ? -1 : 1; return 0; }
+static __thread int g_sxpre_simplex;      /* (defined below: 0 when the presolved problem goes to the interior-point method) */
 static int dependent_rows(W *w, SxPre *P) {
     const int m = w->m, n = w->n;
     int me = 0; long nze = 0;
@@ -813,33 +883,30 @@ static int dependent_rows(W *w, SxPre *P) {
     int *ej = xmalloc(sizeof(int) * ((size_t)nze + 1)); double *ev = xmalloc(sizeof(double) * ((size_t)nze + 1)), *eb = xmalloc(sizeof(double) * (size_t)me);
     char *dep = xmalloc((size_t)me);
     int t = 0; long q = 0;
-    /* (experiment BRISK_SXPRE_DEPCOST=1) the rows holding a column with a cost first: within a length the search takes the
+    /* the rows holding a column with a cost first: within a length the search takes the
      * rows in the order given, so those become pivots and the rows found dependent are rows without costs */
-    static int depcost = -1; if (depcost < 0) { const char *e_ = getenv("BRISK_SXPRE_DEPCOST"); depcost = e_ ? atoi(e_) : 1; }
     int *ord = xmalloc(sizeof(int) * (size_t)me);
     { int a = 0; for (int i = 0; i < m; i++) if (w->rowon[i] && w->rcnt[i] > 0 && w->rl[i] == w->ru[i] && w->rl[i] > -PHUGE) ord[a++] = i;
-      if (depcost) { int b = 0; int *o2 = xmalloc(sizeof(int) * (size_t)me);
-          int *nc_ = xcalloc((size_t)m + 1, sizeof(int)); int mx_ = 0;
-          for (int k = 0; k < me; k++) { const int i = ord[k]; for (int p = 0; p < w->rlen[i]; p++) { const int j = w->ri[i][p]; nc_[i] += w->colon[j] && w->rv[i][p] != 0 && w->c[j] != 0; } if (nc_[i] > mx_) mx_ = nc_[i]; }
-          if (depcost == 1) { for (int pass_ = 0; pass_ < 2; pass_++) for (int k = 0; k < me; k++) { const int i = ord[k]; if ((nc_[i] > 0) == (pass_ == 0)) o2[b++] = i; } }
-          else for (int v = mx_; v >= 0; v--) for (int k = 0; k < me; k++) { const int i = ord[k]; if (nc_[i] == v) o2[b++] = i; }
+      { int b = 0; int *o2 = xmalloc(sizeof(int) * (size_t)me);
+          int *nc_ = xcalloc((size_t)m + 1, sizeof(int));
+          for (int k = 0; k < me; k++) { const int i = ord[k]; for (int p = 0; p < w->rlen[i]; p++) { const int j = w->ri[i][p]; nc_[i] += w->colon[j] && w->rv[i][p] != 0 && w->c[j] != 0; } }
+          { for (int pass_ = 0; pass_ < 2; pass_++) for (int k = 0; k < me; k++) { const int i = ord[k]; if ((nc_[i] > 0) == (pass_ == 0)) o2[b++] = i; } }
           free(nc_);
           memcpy(ord, o2, sizeof(int) * (size_t)me); free(o2); } }
-    {   /* (15 November 2026; BRISK_SXPRE_DEPFREE=0: off) within the order above, the rows ordered by the count of their columns
+    {   /* (15 November 2026) within the order above, the rows ordered by the count of their columns
          * with two active entries, fewest first (a stable sort): the search takes the rows in this order within a length, the rows it
          * finds dependent are those that come last, and a row dropped leaves each such column alone in its other row, where the passes
-         * after (BRISK_SXPRE_DEPREPASS) remove it as a slack column or a singleton. Satellites4-25 (LP): the slack columns removed
+         * after remove it as a slack column or a singleton. Satellites4-25 (LP): the slack columns removed
          * depended on the rows' order (20,690 as written, 30,188 with the rows in reverse Cuthill-McKee order, 17,864 on a shuffled copy);
          * the columns kept in one form only were columns of three entries without cost */
         /* (on by default since 15 November 2026: the 618 development LPs 548 of 560 identical, the satellites 17-42 % fewer iterations, the
-         * held-out set 1.007 with the same iterations on 68 of 72 and no loss; BRISK_SXPRE_DEPFREE=0: the order as before) */
-        static int depfree = -1; if (depfree < 0) { const char *e_ = getenv("BRISK_SXPRE_DEPFREE"); depfree = !(e_ && atoi(e_) == 0); }
-        if (depfree) {
+         * held-out set 1.007 with the same iterations on 68 of 72 and no loss) */
+        {
             /* (each row's key once: its part (a row with a cost first, as the order above has it) and its count; then one stable sort by
              * (part, count, place in the order above). A first version recomputed the part in a loop over every count value: rail03, LP,
              * whose rows hold thousands of such columns, 1.9 -> 21 s of presolve) */
             long *key3 = xmalloc(sizeof(long) * (size_t)me * 3);
-            for (int k = 0; k < me; k++) { const int i = ord[k]; long cnt = 0; int hasc = !depcost;
+            for (int k = 0; k < me; k++) { const int i = ord[k]; long cnt = 0; int hasc = 0;
                 for (int p = 0; p < w->rlen[i]; p++) { const int j = w->ri[i][p]; if (!w->colon[j] || w->rv[i][p] == 0) continue; if (w->ccnt[j] == 2) cnt++; if (w->c[j] != 0) hasc = 1; }
                 key3[3 * k] = hasc ? 0 : 1; key3[3 * k + 1] = cnt; key3[3 * k + 2] = k; }
             qsort(key3, (size_t)me, 3 * sizeof(long), dep_key3_cmp);
@@ -857,59 +924,40 @@ static int dependent_rows(W *w, SxPre *P) {
     free(ord);
     ep[me] = q;
     int nd = lp_dependent_rows(me, n, ep, ej, ev, eb, dep, g_sxpre_stop);
-    /* (15 November 2026, the night; BRISK_SXPRE_DEPPAIR=k: an experiment, k rounds) the choice refined by the columns it frees: a
-     * column with two active entries is freed when one of its rows is dropped, a column of three entries without cost when two are
-     * (it then becomes a slack column or a singleton in the passes after). Given the rows found dependent, each equation's gain is
-     * the count of its columns that dropping it would free with the others dropped (two entries; three entries without cost whose
-     * other two rows hold a dropped one); the rows ordered by (part, gain, place), the search run again, and its result kept when it
-     * frees more columns. Satellites4-25 (LP): of 1,260 rows dropped, 40 differed between the file and a shuffled copy, all ties of
-     * the order above, and the three-entry columns freed were 25,036 against 24,815, the difference of the slack columns removed */
-    static int deppair = -1; if (deppair < 0) { const char *e_ = getenv("BRISK_SXPRE_DEPPAIR"); deppair = e_ ? atoi(e_) : 0; }
-    if (deppair > 0 && nd > 0) {
-        char *dr = xcalloc((size_t)m + 1, 1);
-        long *key3 = xmalloc(sizeof(long) * (size_t)me * 3);
-        int *rows2 = xmalloc(sizeof(int) * (size_t)me); long *ep2 = xmalloc(sizeof(long) * ((size_t)me + 1));
-        int *ej2 = xmalloc(sizeof(int) * ((size_t)nze + 1)); double *ev2 = xmalloc(sizeof(double) * ((size_t)nze + 1)), *eb2 = xmalloc(sizeof(double) * (size_t)me);
-        char *dep2 = xmalloc((size_t)me);
-        for (int r_ = 0; r_ < deppair && !brisk_flag_get(g_sxpre_stop); r_++) {
-            long T[2];
-            for (int s_ = 0; s_ < 2; s_++) {   /* (s_ 0: the current choice; 1: after the search in the new order) */
-                const int *rw = s_ ? rows2 : rows; const char *dp = s_ ? dep2 : dep;
-                for (int k = 0; k < me; k++) dr[rw[k]] = dp[k];
-                long tot = 0;
-                for (int j = 0; j < n; j++) {
-                    if (!w->colon[j] || (w->ccnt[j] != 2 && !(w->ccnt[j] == 3 && w->c[j] == 0))) continue;
-                    int kd = 0; for (int p = 0; p < w->clen[j]; p++) if (w->rowon[w->ci[j][p]] && w->cv[j][p] != 0) kd += dr[w->ci[j][p]];
-                    tot += kd >= w->ccnt[j] - 1;
-                }
-                T[s_] = tot;
-                if (s_ == 1) break;
-                /* the gains under the current choice, the new order and the search */
-                for (int k = 0; k < me; k++) { const int i = rows[k]; long g = 0; int hasc = !depcost;
-                    for (int p = 0; p < w->rlen[i]; p++) { const int j = w->ri[i][p]; if (!w->colon[j] || w->rv[i][p] == 0) continue;
-                        if (w->c[j] != 0) hasc = 1;
-                        if (w->ccnt[j] == 2) g++;
-                        else if (w->ccnt[j] == 3 && w->c[j] == 0) { int kd = 0; for (int pp = 0; pp < w->clen[j]; pp++) { const int r2 = w->ci[j][pp]; if (r2 != i && w->rowon[r2] && w->cv[j][pp] != 0) kd += dr[r2]; } g += kd >= 1; } }
-                    key3[3 * k] = hasc ? 0 : 1; key3[3 * k + 1] = g; key3[3 * k + 2] = k; }
-                qsort(key3, (size_t)me, 3 * sizeof(long), dep_key3_cmp);
-                long q2 = 0;
-                for (int k = 0; k < me; k++) { const int i = rows[key3[3 * k + 2]]; rows2[k] = i; ep2[k] = q2; eb2[k] = w->rl[i];
-                    for (int p = 0; p < w->rlen[i]; p++) if (w->colon[w->ri[i][p]] && w->rv[i][p] != 0) { ej2[q2] = w->ri[i][p]; ev2[q2++] = w->rv[i][p]; } }
-                ep2[me] = q2;
-                const int nd2 = lp_dependent_rows(me, n, ep2, ej2, ev2, eb2, dep2, g_sxpre_stop);
-                if (nd2 != nd) { T[1] = -1; break; }   /* (the rank is the rank: a different count is a numerical difference, not a choice) */
-            }
-            for (int k = 0; k < me; k++) dr[rows[k]] = 0, dr[rows2[k]] = 0;
-            if (getenv("BRISK_LPDEPDBG")) fprintf(stderr, "  [dependent rows, round %d: columns freed %ld -> %ld]\n", r_ + 1, T[0], T[1]);
-            if (T[1] <= T[0]) break;
-            { int *t1 = rows; rows = rows2; rows2 = t1; } { long *t2 = ep; ep = ep2; ep2 = t2; } { int *t3 = ej; ej = ej2; ej2 = t3; }
-            { double *t4 = ev; ev = ev2; ev2 = t4; } { double *t5 = eb; eb = eb2; eb2 = t5; } { char *t6 = dep; dep = dep2; dep2 = t6; }
-        }
-        free(dr); free(key3); free(rows2); free(ep2); free(ej2); free(ev2); free(eb2); free(dep2);
-    }
     if (getenv("BRISK_LPDEPDBG")) { long h[8] = {0}, g[8] = {0}; for (int k = 0; k < me; k++) { const long l = ep[k + 1] - ep[k]; const int b = l <= 2 ? 0 : l <= 4 ? 1 : l <= 8 ? 2 : l <= 16 ? 3 : l <= 32 ? 4 : l <= 64 ? 5 : 6; g[b]++; if (dep[k]) h[b]++; }
         fprintf(stderr, "  [dependent rows by length (<=2,4,8,16,32,64,more): dropped %ld %ld %ld %ld %ld %ld %ld of %ld %ld %ld %ld %ld %ld %ld]\n", h[0], h[1], h[2], h[3], h[4], h[5], h[6], g[0], g[1], g[2], g[3], g[4], g[5], g[6]); }
-    if (getenv("BRISK_LPDEPLIST")) { FILE *f_ = fopen(getenv("BRISK_LPDEPLIST"), "a"); if (f_) { for (int k = 0; k < me; k++) if (dep[k]) fprintf(f_, "%d\n", rows[k]); fclose(f_); } }
+    /* (24 November 2026) before the interior-point method, a dependent equation that implies a bound far tighter than a column's
+     * own stays. A dependent equation adds nothing to the feasible set, but the bounds that single rows imply are another matter:
+     * a sum of equations can bound a column that none of them bounds alone, and the interior-point method's form takes these
+     * bounds (lp_to_std: a bound 1,000 times beyond the one a row implies is tightened to it). shs1023 (LP): the search, which
+     * since 23 November goes on while it finds dependent equations, removed 409 in place of 44, the 365 more all sums of other
+     * equations with more than 64 entries; without them 24,557 columns kept upper bounds of 1e9 that these rows had brought to
+     * 2,001 or less, and the method took steps of 0.1 and stopped without progress after 69 iterations (119 iterations to the
+     * optimum with the rows). The same test as there; the rows kept are counted (sxpre_dep_kept) and the standard presolve then makes
+     * its own search for dependent equations after it has taken the bounds. The simplex methods' presolve removes every dependent
+     * equation as before. */
+    if (g_sxpre_simplex == 0 && nd > 0 && !getenv("BRISK_SXPREDEPKEEP0")) {
+        int nkeep = 0;
+        for (int k = 0; k < me; k++) {
+            if (!dep[k]) continue;
+            double amn = 0, amx = 0; int imn = 0, imx = 0;
+            for (long p = ep[k]; p < ep[k + 1]; p++) { const int j = ej[p]; const double a = ev[p], bl = a > 0 ? w->l[j] : w->u[j], bu = a > 0 ? w->u[j] : w->l[j];
+                if (fabs(bl) >= PHUGE) imn++; else amn += a * bl;
+                if (fabs(bu) >= PHUGE) imx++; else amx += a * bu; }
+            if (imn > 1 && imx > 1) continue;
+            int keep = 0;
+            for (long p = ep[k]; p < ep[k + 1] && !keep; p++) { const int j = ej[p]; const double a = ev[p], bl = a > 0 ? w->l[j] : w->u[j], bu = a > 0 ? w->u[j] : w->l[j];
+                const int il = fabs(bl) >= PHUGE, iu = fabs(bu) >= PHUGE;
+                double lo = -PHUGE, hi = PHUGE;
+                if (imn - il == 0) { const double v = (eb[k] - (amn - (il ? 0 : a * bl))) / a; if (a > 0) hi = v; else lo = v; }
+                if (imx - iu == 0) { const double v = (eb[k] - (amx - (iu ? 0 : a * bu))) / a; if (a > 0) lo = v; else hi = v; }
+                if (w->l[j] > -PHUGE && lo > w->l[j] && fabs(w->l[j]) > 1e3 * (1.0 + fabs(lo))) keep = 1;
+                if (w->u[j] < PHUGE && hi < w->u[j] && fabs(w->u[j]) > 1e3 * (1.0 + fabs(hi))) keep = 1; }
+            if (keep) { dep[k] = 0; nd--; nkeep++; }
+        }
+        P->ndepkept += nkeep;
+        if (nkeep && getenv("BRISK_LPDEPDBG")) fprintf(stderr, "  [dependent rows: %d kept for the bounds they imply]\n", nkeep);
+    }
     for (int k = 0; k < me; k++) if (dep[k]) { rec_begin(P, R_REDROW); rec_i(P, rows[k]); drop_row(w, rows[k]); }
     free(rows); free(ep); free(ej); free(ev); free(eb); free(dep);
     return nd;
@@ -921,7 +969,7 @@ static int dependent_rows(W *w, SxPre *P) {
  * point). The search is the dependent equations' (lp_dependent_rows) on the free columns as rows over the active rows, the costs as the
  * right-hand sides: it marks a column only when the cost follows the combination (otherwise the LP is unbounded or infeasible, and
  * nothing is fixed). In the interior-point method such a direction is held only by the free columns' weight; the normal equations
- * lose rank and their pivots are replaced: stockholm (LP) has 45 among its 18,720 free columns. BRISK_SXPRE_DEPFREECOL=0: kept */
+ * lose rank and their pivots are replaced: stockholm (LP) has 45 among its 18,720 free columns. */
 static int dependent_free_cols(W *w, SxPre *P) {
     const int m = w->m, n = w->n;
     int nf = 0; long nzf = 0;
@@ -952,98 +1000,7 @@ static int dependent_free_cols(W *w, SxPre *P) {
  * feasible point and x_k sits at its lower bound in every optimal solution (with the signs turned, at its upper bound).
  * The column is fixed there (Andersen and Andersen's dominated duplicate columns; Gurobi's presolve removes 8,841 columns
  * of osa-60, LP, where the merging above removes 764). The test runs both ways (x_j fixed through x_k's missing bound);
- * a fixed x_j hands the bucket to x_k, whose scaled entries are the same. BRISK_SXPRE_DOMPAR=0: not done. */
-/* (27 October 2026, BRISK_SXPRE_PAIRDOM=1: an experiment) columns dominated by another. Column j dominates column k when
- * c_j <= c_k and moving a unit from x_k to x_j keeps every row feasible: in a row with only an upper side a_ij <= a_ik,
- * with only a lower side a_ij >= a_ik, in an equation or a range a_ij = a_ik (an entry not there is zero). In an optimal
- * solution with x_k > l_k the move of x_k - l_k to x_j is then feasible and no dearer when x_j has no upper bound, or when
- * the rows imply its upper bound from the other columns' bounds (the moved point satisfies those rows and bounds, so x_j
- * stays within it): some optimal solution has x_k = l_k, and x_k is fixed there. One column at a time (two equal columns
- * dominate each other; the first fixed leaves the other). The implied bounds are those at the call: a column fixed at its
- * bound only tightens them. The candidates j of a column k are the columns of k's shortest row. Gurobi's dual reductions
- * remove such columns (piperout-08, LP: zero-cost binary columns in rows of two entries, Gurobi 6,711 x 7,626 against our
- * 11,489 x 9,429) */
-static int pair_dominated(W *w, SxPre *P) {
-    static int on = -1; if (on < 0) on = getenv("BRISK_SXPRE_PAIRDOM") && atoi(getenv("BRISK_SXPRE_PAIRDOM")) == 1;
-    if (!on) return 0;
-    const int m = w->m, n = w->n;
-    double *ilo = xmalloc(sizeof(double) * (n + 1)), *iup = xmalloc(sizeof(double) * (n + 1));
-    implied_col_bounds(w, ilo, iup, NULL, NULL);
-    int *stk = xcalloc(m + 1, sizeof(int)), *stj = xcalloc(m + 1, sizeof(int)); double *vk = xmalloc(sizeof(double) * (m + 1));
-    long work = 0;
-    int nfix = 0, sk = 0, sj = 0;
-    long nnz = 0; for (int j = 0; j < n; j++) nnz += w->clen[j];
-    /* (the work, the pairs tried and the entries compared, at most about four times the matrix's entries: osa-60, LP, tried
-     * 2.4 million pairs and compared 1.5 million in 0.15 s for 20,243 columns, the solve no faster; neos-2987310-joes, LP,
-     * 9,368 columns in 0.95 million) */
-    const long wlim = 4 * nnz + 1000000L;
-    /* a filter by row patterns, one bit per row modulo 64: j can dominate k only if k has an entry in every row where j's
-     * entry cannot be matched by a zero (hu: a_ij > 0 in a row with an upper side only, < 0 with a lower side only, any in a
-     * two-sided row), and j in every row where k's cannot (he: the opposite signs, any in a two-sided row) */
-    uint64_t *mk = xcalloc(n + 1, sizeof(uint64_t)), *hu = xcalloc(n + 1, sizeof(uint64_t)), *he = xcalloc(n + 1, sizeof(uint64_t));
-    for (int j = 0; j < n; j++) {
-        if (!w->colon[j]) continue;
-        for (int p = 0; p < w->clen[j]; p++) {
-            const int i = w->ci[j][p]; if (!w->rowon[i]) continue;
-            const uint64_t b = (uint64_t)1 << (i & 63); const double a = w->cv[j][p];
-            const int hasl = w->rl[i] > -PHUGE, hasu = w->ru[i] < PHUGE;
-            mk[j] |= b;
-            if (hasl && hasu) { hu[j] |= b; he[j] |= b; }
-            else if (hasu) { if (a > 0) hu[j] |= b; else he[j] |= b; }
-            else if (hasl) { if (a < 0) hu[j] |= b; else he[j] |= b; }
-        }
-    }
-    work += nnz;
-    for (int k = 0; k < n && work < wlim; k++) {
-        if (!w->colon[k] || w->ccnt[k] < 1 || w->ccnt[k] > 32 || w->l[k] <= -PHUGE) continue;
-        /* k's rows marked with its entries; its shortest row */
-        sk++; int i0 = -1;
-        for (int p = 0; p < w->clen[k]; p++) {
-            const int i = w->ci[k][p]; if (!w->rowon[i]) continue;
-            stk[i] = sk; vk[i] = w->cv[k][p];
-            if (i0 < 0 || w->rcnt[i] < w->rcnt[i0]) i0 = i;
-        }
-        if (i0 < 0 || w->rcnt[i0] > 64) continue;
-        const double ck = w->c[k], ctol = 1e-12 * (1 + fabs(ck));
-        for (int q = 0; q < w->rlen[i0]; q++) {
-            const int j = w->ri[i0][q];
-            if (j == k || !w->colon[j] || w->ccnt[j] > 64 || w->c[j] > ck + ctol) continue;
-            work++;
-            if ((hu[j] & ~mk[k]) || (he[k] & ~mk[j])) continue;
-            if (w->u[j] < PHUGE && !(iup[j] <= w->u[j] + FTOL * (1 + fabs(w->u[j])))) continue;
-            sj++; int ok = 1, cov = 0;
-            for (int p = 0; p < w->clen[j] && ok; p++) {
-                const int i = w->ci[j][p]; if (!w->rowon[i]) continue;
-                stj[i] = sj;
-                const double aj = w->cv[j][p], ak = stk[i] == sk ? vk[i] : 0.0;
-                if (stk[i] == sk) cov++;
-                const int hasl = w->rl[i] > -PHUGE, hasu = w->ru[i] < PHUGE;
-                const double tol = 1e-12 * (1 + fmax(fabs(aj), fabs(ak)));
-                if (hasl && hasu) ok = fabs(aj - ak) <= tol;
-                else if (hasu) ok = aj <= ak + tol;
-                else if (hasl) ok = aj >= ak - tol;
-            }
-            work += w->clen[j] + w->clen[k];
-            if (ok && cov < w->ccnt[k]) {
-                for (int p = 0; p < w->clen[k] && ok; p++) {
-                    const int i = w->ci[k][p]; if (!w->rowon[i] || stj[i] == sj) continue;
-                    const double ak = w->cv[k][p];
-                    const int hasl = w->rl[i] > -PHUGE, hasu = w->ru[i] < PHUGE;
-                    const double tol = 1e-12 * (1 + fabs(ak));
-                    if (hasl && hasu) ok = fabs(ak) <= tol;
-                    else if (hasu) ok = 0.0 <= ak + tol;
-                    else if (hasl) ok = 0.0 >= ak - tol;
-                }
-            }
-            if (!ok) continue;
-            rec_begin(P, R_FIXCOL); rec_i(P, k); rec_i(P, fixstat(w->l[k], w->l[k], w->u[k], P->l[k], P->u[k])); rec_d(P, w->l[k]);
-            drop_col(w, k, w->l[k]); nfix++;
-            break;
-        }
-    }
-    free(ilo); free(iup); free(stk); free(stj); free(vk); free(mk); free(hu); free(he);
-    return nfix;
-}
+ * a fixed x_j hands the bucket to x_k, whose scaled entries are the same. */
 /* the largest value over the box of the active columns' bounds of t1 * (row i1 without column j) + t2 * (row i2 without
  * column j) (i2 < 0: none); PINF when a column with a coefficient is unbounded on that side. cf, tch: scratch (zero) */
 static double box_sup(const W *w, int j, int i1, double t1, int i2, double t2, double *cf, int *tch) {
@@ -1068,9 +1025,7 @@ static double box_sup(const W *w, int j, int i1, double t1, int i2, double t2, d
     }
     return sup;
 }
-/* (7 November 2026) BRISK_SXPRE_TIGHTZERO=0: the rule that makes a row an equation by a cost (below) leaves out the columns of cost zero */
-static int sx_tightzero_off(void) { static int off = -1; if (off < 0) { const char *e = getenv("BRISK_SXPRE_TIGHTZERO"); off = e && atoi(e) == 0; } return off; }
-/* (27 October 2026; BRISK_SXPRE_ZFREE=0 turns it off) a column of cost zero whose rows its value can always satisfy:
+/* (27 October 2026) a column of cost zero whose rows its value can always satisfy:
  * for every point of the other columns within their bounds, some x_j within its bounds satisfies every row of x_j. Then
  * x_j and its rows are removed, and the postsolve gives x_j such a value. Each side of a row gives x_j a lower or an upper
  * bound linear in the other columns, L(x) = (b - s(x)) / a with s the row's other entries; the condition: on the box of
@@ -1085,8 +1040,6 @@ static int sx_tightzero_off(void) { static int off = -1; if (off < 0) { const ch
  * 0.90 times the time without it, 1.39 -> 1.25 times Gurobi's (piperout-08 0.213 -> 0.090 s, neos-4722843-widden 0.46
  * -> 0.27, bnl2 0.068 -> 0.042, lectsched-5-obj 0.082 -> 0.053; slower: cycle 0.042 -> 0.053) */
 static int zero_cost_free(W *w, SxPre *P, const char *rowdropsrc) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_SXPRE_ZFREE"); on = e ? atoi(e) != 0 : 1; }
-    if (!on) return 0;
     const int n = w->n;
     double *cf = xcalloc(n + 1, sizeof(double)); int *tch = xmalloc(sizeof(int) * (n + 1));
     int nrem = 0;
@@ -1094,7 +1047,42 @@ static int zero_cost_free(W *w, SxPre *P, const char *rowdropsrc) {
     long nnz = 0, work = 0; for (int j = 0; j < n; j++) nnz += w->clen[j];
     const long wlim = 20 * nnz + 1000000L;
     for (int j = 0; j < n && work < wlim; j++) {
-        if (!w->colon[j] || w->c[j] != 0 || w->ccnt[j] < 1 || w->ccnt[j] > 8) continue;
+        if (!w->colon[j] || w->c[j] != 0 || w->ccnt[j] < 1) continue;
+        {   /* (23 November 2026) a column of any length whose rows all bound it from the same side, its own bound on the other side
+             * infinite: a value far enough on that side satisfies every row whatever the other columns are, so no pair of rows is
+             * to be compared and neither the column's nor the rows' lengths matter. ns1688926 (LP): a column z >= 0 of cost zero in
+             * 8,192 rows -x + 0.5 y + z >= 0 and nowhere else; with it go half of the rows (16,384 -> 8,192), as with Gurobi's
+             * dual reductions. The same record: the postsolve puts the column at the largest of the rows' bounds */
+            static int zd_ = -1; if (zd_ < 0) { const char *e_ = getenv("BRISK_SXZFDIR"); zd_ = e_ ? atoi(e_) : 1; }   /* (0: without, tests) */
+            int lo_only = zd_ && w->u[j] >= PHUGE, hi_only = zd_ && w->l[j] <= -PHUGE, k_ = 0; long len_ = 0;
+            for (int p = 0; p < w->clen[j] && (lo_only || hi_only); p++) {
+                const int i = w->ci[j][p]; if (!w->rowon[i]) continue;
+                if (rowdropsrc[i]) { lo_only = hi_only = 0; break; }
+                const double a = w->cv[j][p]; const int hl = w->rl[i] > -PHUGE, hu = w->ru[i] < PHUGE;
+                if ((a > 0 && hu) || (a < 0 && hl)) lo_only = 0;     /* (the row bounds the column from above) */
+                if ((a > 0 && hl) || (a < 0 && hu)) hi_only = 0;     /* (from below) */
+                k_++; len_ += w->rlen[i];
+            }
+            if ((lo_only || hi_only) && k_ > 0 && (w->ccnt[j] > 8 || len_ > 32 * (long)k_)) {
+                work += len_;
+                rec_begin(P, R_ZFREE); rec_i(P, j); rec_i(P, k_); rec_d(P, w->l[j]); rec_d(P, w->u[j]);
+                for (int p = 0; p < w->clen[j]; p++) {
+                    const int i = w->ci[j][p]; if (!w->rowon[i]) continue;
+                    int cnt = 0;
+                    for (int q = 0; q < w->rlen[i]; q++) if (w->colon[w->ri[i][q]] && w->ri[i][q] != j) cnt++;
+                    rec_i(P, i); rec_i(P, cnt); rec_d(P, w->cv[j][p]); rec_d(P, w->rl[i]); rec_d(P, w->ru[i]);
+                    for (int q = 0; q < w->rlen[i]; q++) { const int c = w->ri[i][q]; if (w->colon[c] && c != j) { rec_i(P, c); rec_d(P, w->rv[i][q]); } }
+                }
+                {   int *dr_ = xmalloc(sizeof(int) * ((size_t)k_ + 1)), nd_ = 0;
+                    for (int p = 0; p < w->clen[j]; p++) if (w->rowon[w->ci[j][p]]) dr_[nd_++] = w->ci[j][p];
+                    for (int t = 0; t < nd_; t++) drop_row(w, dr_[t]);
+                    free(dr_); }
+                drop_col(w, j, 0);
+                nrem++;
+                continue;
+            }
+        }
+        if (w->ccnt[j] > 8) continue;
         int rr[8]; double aa[8]; int k = 0, ok = 1;
         for (int p = 0; p < w->clen[j] && ok; p++) {
             const int i = w->ci[j][p]; if (!w->rowon[i]) continue;
@@ -1149,7 +1137,6 @@ static int zero_cost_free(W *w, SxPre *P, const char *rowdropsrc) {
 }
 static int parallel_cols(W *w, SxPre *P) {
     const int n = w->n;
-    static int dompar = -1; if (dompar < 0) { const char *e = getenv("BRISK_SXPRE_DOMPAR"); dompar = !(e && atoi(e) == 0); }
     unsigned long long *h = xmalloc(sizeof(unsigned long long) * (n + 1)); double *sc = xmalloc(sizeof(double) * (n + 1));
     int *ord = xmalloc(sizeof(int) * (n + 1)), no = 0;
     for (int j = 0; j < n; j++) {
@@ -1164,7 +1151,7 @@ static int parallel_cols(W *w, SxPre *P) {
     }
     {   RefKey *v = xmalloc(sizeof(RefKey) * ((size_t)no + 1));
         for (int t = 0; t < no; t++) { v[t].a = h[ord[t]]; v[t].b = (unsigned long long)ord[t]; }
-        rk_sort(v, no);
+        rk_sort_long(v, no);
         for (int t = 0; t < no; t++) ord[t] = (int)v[t].b;
         free(v); }
     double *val = xcalloc(w->m + 1, sizeof(double)); char *mk = xcalloc(w->m + 1, 1);
@@ -1183,7 +1170,7 @@ static int parallel_cols(W *w, SxPre *P) {
                 const double lam = sc[j] / sc[k];        /* a_k = lam a_j */
                 const double delta = w->c[k] - lam * w->c[j];
                 if (fabs(delta) > 1e-12 * (1 + fabs(w->c[k]))) {
-                    if (!dompar || fabs(delta) <= 1e-9 * (1 + fabs(w->c[k]) + fabs(lam * w->c[j]))) continue;
+                    if (fabs(delta) <= 1e-9 * (1 + fabs(w->c[k]) + fabs(lam * w->c[j]))) continue;
                     /* the sign of z_j at every dual feasible point that x_j's bounds give: 1 (z_j >= 0, no upper bound), -1
                      * (z_j <= 0, no lower bound), 0 (z_j = 0, free), 2 (none, both bounds finite); the same for z_k */
                     const int sj = w->u[j] >= PHUGE ? (w->l[j] <= -PHUGE ? 0 : 1) : (w->l[j] <= -PHUGE ? -1 : 2);
@@ -1231,17 +1218,8 @@ static void slack_singleton(W *w, SxPre *P, int i, int j, double a) {
     /* (24 October 2026) slack columns of one row removed one after another form a run: each record holds the column's own
      * data, the row's other columns are recorded once when the run ends (R_SLACKREST), and the postsolve adds each restored
      * slack's activity to the row's rest. Before, each record listed the whole row: a row with k slack columns cost k times
-     * its length (neos-787933, LP: 172,668 slack columns in 1,897 rows, 31 million values). BRISK_SXPRE_SLACKRUN=0: the
-     * whole row in every record */
-    static int srun = -1; if (srun < 0) { const char *e = getenv("BRISK_SXPRE_SLACKRUN"); srun = !(e && atoi(e) == 0); }
-    if (!srun) {
-        rec_begin(P, R_SLACK); rec_i(P, i); rec_i(P, j);
-        int cnt = 0;
-        for (int p = 0; p < w->rlen[i]; p++) if (w->ri[i][p] != j && w->colon[w->ri[i][p]]) cnt++;
-        rec_i(P, cnt);
-        rec_d(P, a); rec_d(P, w->l[j]); rec_d(P, w->u[j]); rec_d(P, w->rl[i]); rec_d(P, w->ru[i]);
-        for (int p = 0; p < w->rlen[i]; p++) { const int k = w->ri[i][p]; if (k != j && w->colon[k]) { rec_i(P, k); rec_d(P, w->rv[i][p]); } }
-    } else {
+     * its length (neos-787933, LP: 172,668 slack columns in 1,897 rows, 31 million values). */
+    {
         if (P->run_i != i) {
             run_close(P);
             if (!P->run_pos) { P->run_pos = xmalloc(sizeof(int) * (P->n + 1)); for (int k = 0; k < P->n; k++) P->run_pos[k] = -1; }
@@ -1280,6 +1258,32 @@ static void cost_singleton(W *w, SxPre *P, int i, int j, double a, double rhs) {
 static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose, int aggbmode, char *why, size_t nwhy);
 /* (24 October 2026, a diagnostic: BRISK_SXPRE_STATS=1) the structure of the presolved problem, to compare with another
  * solver's: rows by kind and length, columns by bounds and length, column singletons by the kind of their row */
+/* (23 November 2026, a diagnostic: BRISK_SXPRE_WRITE=file) the presolved problem written as a free-format MPS file, to compare
+ * it with another solver's presolved model */
+static void presolved_write(const LpProb *R, const char *fn) {
+    FILE *f = fopen(fn, "w"); if (!f) return;
+    const int m = R->m, n = R->n;
+    fprintf(f, "NAME presolved\nROWS\n N obj\n");
+    for (int i = 0; i < m; i++) { const int hl = R->rl[i] > -1e30, hu = R->ru[i] < 1e30; fprintf(f, " %c r%d\n", hl && hu && R->rl[i] == R->ru[i] ? 'E' : hu ? 'L' : hl ? 'G' : 'N', i); }
+    fprintf(f, "COLUMNS\n");
+    for (int j = 0; j < n; j++) {
+        if (R->c[j] != 0 || R->Ap[j + 1] == R->Ap[j]) fprintf(f, " c%d obj %.17g\n", j, R->c[j]);
+        for (int p = R->Ap[j]; p < R->Ap[j + 1]; p++) fprintf(f, " c%d r%d %.17g\n", j, R->Ai[p], R->Ax[p]);
+    }
+    fprintf(f, "RHS\n");
+    for (int i = 0; i < m; i++) { const int hl = R->rl[i] > -1e30, hu = R->ru[i] < 1e30; const double b = hu ? R->ru[i] : hl ? R->rl[i] : 0; if (b != 0) fprintf(f, " rhs r%d %.17g\n", i, b); }
+    fprintf(f, "RANGES\n");
+    for (int i = 0; i < m; i++) if (R->rl[i] > -1e30 && R->ru[i] < 1e30 && R->rl[i] != R->ru[i]) fprintf(f, " rng r%d %.17g\n", i, R->ru[i] - R->rl[i]);
+    fprintf(f, "BOUNDS\n");
+    for (int j = 0; j < n; j++) {
+        const int hl = R->l[j] > -1e30, hu = R->u[j] < 1e30;
+        if (hl && hu && R->l[j] == R->u[j]) { fprintf(f, " FX bnd c%d %.17g\n", j, R->l[j]); continue; }
+        if (!hl && !hu) { fprintf(f, " FR bnd c%d\n", j); continue; }
+        if (!hl) fprintf(f, " MI bnd c%d\n", j); else if (R->l[j] != 0) fprintf(f, " LO bnd c%d %.17g\n", j, R->l[j]);
+        if (hu) fprintf(f, " UP bnd c%d %.17g\n", j, R->u[j]);
+    }
+    fprintf(f, "ENDATA\n"); fclose(f);
+}
 static void presolved_stats(const LpProb *R) {
     const int m = R->m, n = R->n;
     int *rlen = calloc(m + 1, sizeof(int)); long rk[4] = {0}, rh[6] = {0}, ch[6] = {0}, cb[5] = {0}, c0 = 0, cs[4] = {0};
@@ -1304,8 +1308,7 @@ static void presolved_stats(const LpProb *R) {
     for (int j = 0; j < n; j++) for (int p = R->Ap[j]; p < R->Ap[j + 1]; p++) { const int i = R->Ai[p]; rc[rp[i] + fill[i]++] = j; }
     for (int i = 0; i < m && shown < 3; i++) {
         static int want = -1; if (want < 0) { const char *e = getenv("BRISK_SXPRE_STATS"); want = e ? atoi(e) : 1; }
-        static int wrow = -2; if (wrow == -2) { const char *e = getenv("BRISK_SXPRE_ROW"); wrow = e ? atoi(e) : -1; }
-        if (wrow >= 0 ? i != wrow : want == 1 ? (KIND(i) != 2 || rlen[i] > 8) : rlen[i] != want) continue;
+        if (want == 1 ? (KIND(i) != 2 || rlen[i] > 8) : rlen[i] != want) continue;
         shown++; printf("presolved: row %d, %d entries, [%g, %g]:\n", i, rlen[i], R->rl[i], R->ru[i]);
         for (int q = rp[i]; q < rp[i + 1]; q++) {
             const int j = rc[q]; double a = 0;
@@ -1322,6 +1325,13 @@ static void presolved_stats(const LpProb *R) {
     free(rlen);
 }
 static __thread int g_sxpre_simplex = 0;
+/* the tolerance of the rule that takes a column whose bounds differ by less than the accuracy as fixed (sxpre_presolve_m; 0: off).
+ * The acceptance of a postsolved solution on the problem as read uses the same number (sx_direct in simplex.c) */
+double sxpre_narrow_tol(void) {
+    static double ntol = -1; if (ntol < 0) { const char *e_ = getenv("BRISK_SXPRE_NARROW"); ntol = e_ ? atof(e_) : 1e-7; }
+    return ntol;
+}
+int sxpre_dep_kept(const SxPre *P) { return P ? P->ndepkept : 0; }
 int sxpre_set_for_simplex(int v) { const int o = g_sxpre_simplex; g_sxpre_simplex = v; return o; }
 int sxpre_presolve(const LpProb *L, LpProb *R, SxPre **out, int verbose, char *why, size_t nwhy) {
     return sxpre_presolve_m(L, R, out, verbose, -1, why, nwhy);
@@ -1366,6 +1376,35 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
     for (int i = 0; i < m; i++) { w.rl[i] = L->rl[i] <= -PHUGE ? -PINF : L->rl[i]; w.ru[i] = L->ru[i] >= PHUGE ? PINF : L->ru[i];
         w.rmag[i] = fmax(w.rl[i] > -PHUGE ? fabs(w.rl[i]) : 0.0, w.ru[i] < PHUGE ? fabs(w.ru[i]) : 0.0); }
     memcpy(P->l, w.l, sizeof(double) * n); memcpy(P->u, w.u, sizeof(double) * n); memcpy(P->rl, w.rl, sizeof(double) * m); memcpy(P->ru, w.ru, sizeof(double) * m);
+    /* (23 November 2026) a column whose bounds differ by less than the accuracy the problem is solved to is fixed at its lower
+     * bound: its whole range moves each of its rows by at most tol (1 + the row's largest side) and is at most tol max(1, |l|,
+     * |u|) (BRISK_SXPRE_NARROW=tol, a test; 1e-7 is the simplex methods' target on the problem as given). A model
+     * can write "nearly an equation" as a row with a slack in [0, 1e-8]: Primal2_1000 (LP, 1,299,380 rows) has 619,380 such
+     * slacks; with them fixed their rows are equations of two columns, which the substitution of such equations removes
+     * (Gurobi's presolve leaves 680,000 rows). Without it the interior-point method factorized 306 million entries an iteration
+     * and stalled, and neither method ended in 1,800 s. The postsolve puts each such column at the bound its reduced cost
+     * points to (below), so the basis is dual feasible there; the rows move by less than their accuracy */
+    /* ON by default at 1e-7 since 24 November 2026 (the owner's decision; BRISK_SXPRE_NARROW=0 switches it off, another value
+     * sets the tolerance): the solution with these columns fixed is feasible for the problem as given to about 1e-8 and optimal
+     * there to a relative gap of 5e-7 on Primal2_1000 (124 s by default, 115 s by the interior-point method and crossover;
+     * Gurobi 88.5 s, 60.6 s on a later host), where the exact optimum has about 300,000 of them at the upper bound and 55,000
+     * basic variables elsewhere by up to 7e-3 (from the postsolved basis the dual simplex method on the problem as given would
+     * need that many iterations of 12 to 35 ms). The Summary says how many columns were fixed this way (a note made by the
+     * caller from sxpre_nnarrow: the presolve may run on a thread beside another method) */
+    {   const double ntol = sxpre_narrow_tol();
+        int nn = 0;
+        if (ntol > 0) for (int j = 0; j < n; j++) {
+            if (!(w.l[j] > -PHUGE && w.u[j] < PHUGE && w.u[j] > w.l[j])) continue;
+            const double r = w.u[j] - w.l[j];
+            if (r > ntol * fmax(1.0, fmax(fabs(w.l[j]), fabs(w.u[j])))) continue;
+            int ok = 1;
+            for (int p = 0; p < w.clen[j] && ok; p++) ok = fabs(w.cv[j][p]) * r <= ntol * (1.0 + w.rmag[w.ci[j][p]]);
+            if (!ok) continue;
+            if (!P->narrow) P->narrow = xmalloc(sizeof(int) * ((size_t)n + 1));
+            P->narrow[P->nnarrow++] = j; w.u[j] = w.l[j]; nn++;
+        }
+        if (verbose && nn) printf("presolve: %d columns whose bounds differ by less than the accuracy of their rows (%.0e) fixed at the lower one\n", nn, ntol);
+    }
     w.rowon = xmalloc(m + 1); w.colon = xmalloc(n + 1); memset(w.rowon, 1, m); memset(w.colon, 1, n);
     w.cmod = xcalloc(n + 1, 1);
     w.crec_i = xmalloc(sizeof(long) * (n + 1)); w.crec_d = xmalloc(sizeof(long) * (n + 1));
@@ -1375,102 +1414,75 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
     for (int i = 0; i < m; i++) w.rcnt[i] = w.rlen[i];
     for (int j = 0; j < n; j++) w.ccnt[j] = w.clen[j];
     int status = 0;
-    int nsing = 0, nfix = 0, nfree = 0, nforce = 0, nred = 0, ndual = 0, nempty = 0, ndbl = 0;
-    const int nodbl = getenv("BRISK_SXPRE_NODBL") != NULL, noimpl = getenv("BRISK_SXPRE_NOIMPLFREE") != NULL, nodom = getenv("BRISK_SXPRE_NODOM") != NULL;
+    int nsing = 0, nfix = 0, nfree = 0, nforce = 0, nred = 0, ndual = 0, nempty = 0, ndbl = 0, nsplit = 0;
     double *ylo = xmalloc(sizeof(double) * (m + 1)), *yup = xmalloc(sizeof(double) * (m + 1));
     double *ilo = xmalloc(sizeof(double) * (n + 1)), *iup = xmalloc(sizeof(double) * (n + 1));
     IbCache ibc = { -1, xmalloc(sizeof(double) * (n + 1)), xmalloc(sizeof(double) * (n + 1)), xmalloc(sizeof(int) * (n + 1)), xmalloc(sizeof(int) * (n + 1)) };
     double *y0l = xmalloc(sizeof(double) * (m + 1)), *y0u = xmalloc(sizeof(double) * (m + 1));
     int *ysl = xmalloc(sizeof(int) * (m + 1)), *ysu = xmalloc(sizeof(int) * (m + 1));
     char *inu = xmalloc(n + 1), *inl = xmalloc(n + 1);
-    const int noweak = getenv("BRISK_SXPRE_NOWEAKDOM") != NULL, noagg = getenv("BRISK_SXPRE_NOAGG") != NULL;
-    const int noslack = getenv("BRISK_SXPRE_NOSLACK") != NULL, notight = getenv("BRISK_SXPRE_NOTIGHT") != NULL;
-    const int noside = getenv("BRISK_SXPRE_NOSIDE") != NULL; int nside = 0;
-    const int notightrow = getenv("BRISK_SXPRE_NOTIGHTROW") != NULL; int ntightrow = 0;
-    const int noimplred = getenv("BRISK_SXPRE_NOIMPLRED") != NULL; int nimplred = 0;
-    const int nonegl = getenv("BRISK_SXPRE_NONEGL") != NULL; int nnegl = 0;
-    const int nocompact = getenv("BRISK_SXPRE_NOCOMPACT") != NULL;
+    int nside = 0;
+    int ntightrow = 0;
+    int nimplred = 0;
+    int nnegl = 0;
     int *dropsrc = xmalloc(sizeof(int) * (n + 1)); for (int j = 0; j < n; j++) dropsrc[j] = -1;
     char *trole = xcalloc(m + 1, 1);    /* the rows the cost made tight (2) and the rows such an argument rested on (1) */
     char *rowdropsrc = xcalloc(m + 1, 1), *rowanydrop = xcalloc(m + 1, 1);   /* (the guard of the dropped bounds) */   /* the row whose implication dropped x_j's bound */
-    const int nocostsing = getenv("BRISK_SXPRE_NOCOSTSING") != NULL;
-    const int noparallel = getenv("BRISK_SXPRE_NOPARALLEL") != NULL, nocascade = getenv("BRISK_SXPRE_NOCASCADE") != NULL;
     int nslack = 0, ntight = 0, npar = 0, nparc = 0, ncostsing = 0;
     int nagg = 0, naggb = 0, naggi = 0, naggi_bz[3] = { 0, 0, 0 };
     /* (5 November 2026, an experiment: BRISK_SXAGGBSX=1, simplex.c) the presolve of the simplex methods alone (g_sxpre_simplex
      * 2: the dual or the primal simplex method, whose presolved problem no interior-point method sees) makes the bounded
      * substitution of columns without cost, at most 4 new entries, as the second presolve of the bounded-substitution route
      * does (aggbmode 1) */
-    const int sxonly = aggbmode < 0 && g_sxpre_simplex == 2 && !getenv("BRISK_SXAGGB");
-    const int aggb = aggbmode >= 0 ? aggbmode == 1 : sxonly ? 1 : getenv("BRISK_SXAGGB") && atoi(getenv("BRISK_SXAGGB")) == 1;   /* (experiment) */
-    const long aggbfill = aggbmode >= 0 || sxonly ? 4 : getenv("BRISK_SXAGGBFILL") ? atol(getenv("BRISK_SXAGGBFILL")) : 16;   /* (experiment: the fill allowed a bounded substitution) */
-    const int aggbzc = aggbmode >= 0 || sxonly ? 1 : getenv("BRISK_SXAGGBZC") && atoi(getenv("BRISK_SXAGGBZC")) == 1;   /* (experiment: only columns without cost) */
-    /* (5 November 2026, with BRISK_SXAGGBSX=1 and BRISK_SXAGGBLATE=1) the bounded substitution waits until the other steps (the dependent equations
-     * included) find nothing more: a row it keeps as a range is no longer an equation for the slack columns, the doubleton
-     * equations and the dependent equations (with the other steps: pds-06, LP, 2,358 -> 3,943 rows and 13,420 -> 19,252
-     * columns, seqsolve1 8,829 -> 37,545 rows, its iterations 10,994 -> 27,758). Waiting keeps those LPs as they were but
-     * loses most of the satellites' gain (satellites4-25, LP: 4,040-5,167 -> 6,105-8,936 iterations) and costs mzzv11 (LP)
-     * 16,929 -> 70,855. Off: BRISK_SXAGGBLATE=1 waits */
-    static int aglate = -1; if (aglate < 0) { const char *e_ = getenv("BRISK_SXAGGBLATE"); aglate = e_ && atoi(e_) == 1; }
-    const int aggb_late = sxonly && aglate; int aggb_phase = 0;
+    const int sxonly = aggbmode < 0 && g_sxpre_simplex == 2;
+    const int aggb = aggbmode >= 0 ? aggbmode == 1 : sxonly;
+    const long aggbfill = 4;   /* (the fill allowed a bounded substitution) */
     /* (5 November 2026) two limits on the bounded substitution, from ofi (LP), whose substituted problem the dual simplex
      * method took over 150 s on against 21 s without it:
      * (1) one of the column's bounds implied by the rows, so that the row becomes a one-sided inequality, not a range (as in
      *     Gurobi's aggregation, whose presolved problems hold no ranged rows: satellites2-25, LP, x1 + x2 + x3 - z = 0 with x1
      *     in [0, 1], x1 <= 1 implied, becomes z - x2 - x3 >= 0). With both bounds kept by the row (21,549 ranged rows on ofi)
-     *     the pivot rows were 1.5 times longer and the run 1.35 times slower even without (2). BRISK_SXAGGBHALF=0: either;
+     *     the pivot rows were 1.5 times longer and the run 1.35 times slower even without (2);
      * (2) not into a long row: the substitution moves the row's other columns into each other row of the column, and in a
      *     row of tens of thousands of entries (ofi: 10,806 of its 35,000 substitutions, columns of two entries one of which
      *     is in a row of 97,000 to 112,000) they tie the basis to it, so that the rows of the basis inverse reach it far
      *     more often (average |rho| 2,194 -> 8,322, pivot rows 19,600 -> 89,000 entries). A row is long when it is dense by
      *     the rule of the AMD ordering: more than max(16, 10 sqrt(n)) entries, n the columns (ofi 4,698; satellites2-25
      *     1,638, whose substitutions reach rows of at most 99). A limit relative to the mean row length (10 times) cost
-     *     satellites2-60-fs (LP, mean 6 entries a row) most of its gain. BRISK_SXAGGBLONG: the factor 10 (0: no limit);
-     *     BRISK_SXAGGBMAXROW: an absolute limit instead (experiments) */
-    const int aggbmaxrow0 = getenv("BRISK_SXAGGBMAXROW") ? atoi(getenv("BRISK_SXAGGBMAXROW")) : 0;
+     *     satellites2-60-fs (LP, mean 6 entries a row) most of its gain. BRISK_SXAGGBLONG: the factor 10 (0: no limit) */
     const double aggblong = getenv("BRISK_SXAGGBLONG") ? atof(getenv("BRISK_SXAGGBLONG")) : 10.0;
-    const int aggbmaxrow = aggbmaxrow0 > 0 ? aggbmaxrow0 : aggblong > 0 ? (int)fmin(2e9, fmax(16.0, ceil(aggblong * sqrt((double)n)))) : 0;
-    const int aggbhalf = !(getenv("BRISK_SXAGGBHALF") && atoi(getenv("BRISK_SXAGGBHALF")) == 0);
-    const int aggnet = getenv("BRISK_SXAGGNET") && atoi(getenv("BRISK_SXAGGNET")) == 1;   /* (experiment: substitutions by their net fill) */
-    const int aggnet2 = getenv("BRISK_SXAGGNET2") ? atoi(getenv("BRISK_SXAGGNET2")) : 0;   /* (experiment: 1, only columns of two entries) */
-    static int aggexact = -1; if (aggexact < 0) { const char *e_ = getenv("BRISK_SXAGGEXACT"); aggexact = !(e_ && atoi(e_) == 0); }
+    const int aggbmaxrow = aggblong > 0 ? (int)fmin(2e9, fmax(16.0, ceil(aggblong * sqrt((double)n)))) : 0;
     long n_aggexact = 0;
-    static int aggbex = -1; if (aggbex < 0) { const char *e_ = getenv("BRISK_SXAGGBEXACT"); aggbex = e_ && atoi(e_) != 0; }   /* (12 November 2026, an experiment: the exact count for the bounded substitution too) */
-    static long aggexlim = -1000; if (aggexlim == -1000) { const char *e_ = getenv("BRISK_SXAGGEXACTLIM"); aggexlim = e_ ? atol(e_) : 0; }
-    const double aggnettol = getenv("BRISK_SXAGGNETTOL") ? atof(getenv("BRISK_SXAGGNETTOL")) : 0.01;   /* (experiment: the substituted entry against its row's largest, for the net-fill substitutions) */
-    /* (27 October 2026, an experiment) the substitution through a one-sided inequality row, the column kept as the row's
-     * slack (the aggregator below); BRISK_SXPRE_AGGI=1: on */
-    /* 1: every column with one infinite bound; 2: free columns only; 3: free columns only, in the simplex methods' presolve;
-     * 9: as 3 with a rule on the row (4 November 2026, an experiment: aggibz below) */
-    const int aggim = getenv("BRISK_SXPRE_AGGI") ? atoi(getenv("BRISK_SXPRE_AGGI")) : 9;   /* (9 by default since 7 November 2026, with the ratio test's last group in the order of its ratios: the default route on the 21 LPs whose presolve it changes 0.936 of the time, stockholm 1.56 -> 0.58 s, ns1644855 60.0 -> 63.7 s; BRISK_SXPRE_AGGI=0: off) */
-    const int aggi = aggim == 1 || aggim == 2 || ((aggim == 3 || aggim == 9) && g_sxpre_simplex > 0);
-    /* (4 November 2026, an experiment: BRISK_SXPRE_AGGI=9) as 3, a row not used when more than BRISK_SXPRE_AGGIBZ (default 0)
+    static long aggexlim0 = -1000; if (aggexlim0 == -1000) { const char *e_ = getenv("BRISK_SXAGGEXACTLIM"); aggexlim0 = e_ ? atol(e_) : 0; }
+    /* (27 October 2026) the substitution through a one-sided inequality row, the column kept as the row's slack (the
+     * aggregator below): free columns only, in the simplex methods' presolve, with a rule on the row (aggibz below) */
+    /* (by default since 7 November 2026, with the ratio test's last group in the order of its ratios: the default route on the 21 LPs whose presolve it changes 0.936 of the time, stockholm 1.56 -> 0.58 s, ns1644855 60.0 -> 63.7 s) */
+    const int aggi = g_sxpre_simplex > 0;
+    /* (4 November 2026) a row not used when more than BRISK_SXPRE_AGGIBZ (default 0)
      * of its other columns are boxed without cost. The substitution replaces the free column, which the dual simplex method
      * keeps basic at no cost, by the row's other columns in the column's other rows; a column in [l, u] without cost takes
      * that place (the rows x <= 20 (z_1 + ... + z_8), z in [0, 1], of ns1644855, LP): basic far outside its bounds, the
      * steps that bring it back of length zero (no cost), the objective at -2.0e5 for 17,000 iterations and then near
      * -2,035 for 60,000 more (37,111 -> over 96,000 iterations with 3). With at most one such column 114 substitutions of
-     * the 814 are left and take 79,658 iterations; with none 14, and 37,711 */
-    const int aggibz = aggim == 9 ? (getenv("BRISK_SXPRE_AGGIBZ") ? atoi(getenv("BRISK_SXPRE_AGGIBZ")) : 0) : -1;
-    const int aggifree = aggim >= 2;
+     * the 814 are left and take 79,658 iterations; with none 14, and 37,711 (without the rule) */
+    const int aggibz = getenv("BRISK_SXPRE_AGGIBZ") ? atoi(getenv("BRISK_SXPRE_AGGIBZ")) : 0;
     /* (12 November 2026) the substitution through an inequality row of a column with one infinite bound, in the simplex methods'
      * presolve, when it adds no entries on balance (the aggregator below) */
-    /* Off by default (12 November 2026, four A/B runs on the 618 development LPs: 1.002; neos-4264598-oueme 0.61-0.70,
+    /* (12 November 2026, for every such column: four A/B runs on the 618 development LPs: 1.002; neos-4264598-oueme 0.61-0.70,
      * ger50_17_trans 0.54-0.73 and ger50-17-trans-dfn-3t (Gurobi's presolved size; 1,717 -> 1,108 iterations), but gmut-76-40
      * 1.21-1.26 from two substitutions and neos-5188808-nattai up to 1.24, var-smallemery-m6j6 1.33: the rule of no file
-     * worse). BRISK_SXPRE_AGGINET=1: on */
-    /* (13 November 2026) on by default for columns with a cost only (BRISK_SXPRE_AGGINETC, below): the substitution moves the
+     * worse) */
+    /* (13 November 2026) on by default for columns with a cost only (below): the substitution moves the
      * column's cost onto the row's other columns, which the dominated-column test can then fix (ger50-17-trans-dfn-3t, LP: about
      * 9,000 columns, Gurobi's presolved size); a column of cost zero moves no cost and only reshapes rows (gmut-76-40, LP: 7-11 %
      * more iterations on every permuted copy). Judged on the 618 development LPs (68 changed, no status changed; the 30 finished
      * ones by the default route 0.982, ger50-17-trans-dfn-3t 0.181 -> 0.091 s and ger50_17_trans 0.143 -> 0.086 s), the losers on
      * three permuted copies each (the originals' paths: level or gains on the copies), the held-out sets of 345 LPs untouched;
-     * the cost a few milliseconds of later passes on small LPs (a1c1s1, cre-a). BRISK_SXPRE_AGGINET=0: off; BRISK_SXPRE_AGGINETC=0:
-     * columns of cost zero as well (the form of 12 November) */
-    const int agginet = g_sxpre_simplex > 0 && !(getenv("BRISK_SXPRE_AGGINET") && atoi(getenv("BRISK_SXPRE_AGGINET")) == 0);
+     * the cost a few milliseconds of later passes on small LPs (a1c1s1, cre-a) */
+    const int agginet = g_sxpre_simplex > 0;
     int agginet_phase = 0;
     long network = 0; const long netbudget = 10L * (long)L->Ap[L->n] + 1000L;
-    int ndom = 0, ndomp = 0, nzfree = 0, pd_idle = 0, zf_idle = 0, nsparsify = 0, sp_idle = 0;
+    int ndom = 0, ndomp = 0, nzfree = 0, zf_idle = 0, nsparsify = 0, sp_idle = 0;
     int parstall = 0, depdone = 0, ndeprow = 0;
     /* (22 October 2026) a step that ran on the problem as it is now and found nothing finds nothing again: nch counts
      * the reductions, and the column pass, the dominated columns, the aggregator and the activity bounds are skipped
@@ -1485,10 +1497,8 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
      * the cost makes tight, the aggregator and the rows redundant by implied bounds sweep every row with the implied
      * bounds. A chain of
      * dominated columns and redundant rows took 14 passes on neos-3402294-bobin (LP: 591,076 rows, 586,984 -> 32,932 over
-     * the passes), each sweeping all rows with both steps that found nothing. BRISK_SXPRE_NODEFER=1: every step each pass */
-    static int nodefer = -1; if (nodefer < 0) nodefer = getenv("BRISK_SXPRE_NODEFER") != NULL;
+     * the passes), each sweeping all rows with both steps that found nothing. */
     int tr_idle = 0, ir_idle = 0, ag_idle = 0, dm_idle = 0, prev_changed = 0;
-    long dom_act = 0;   /* (the rows and columns left at the dominated-column test's last run) */
     long par_clean = -1;   /* (the count of changes at which the parallel rows and columns last found nothing) */
     /* (26 October 2026, a diagnostic: BRISK_SXPRE_TIMES=1) the time of each step over the passes, on stderr: the set-up,
      * rows, columns, dominated columns, rows the cost makes tight, doubleton equations, the aggregator, activity bounds,
@@ -1502,13 +1512,13 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         /* (2 November 2026) a removed column's entries stay in its rows' lists (the scans skip them): a row more than half
          * such entries is compacted at the start of a pass, each entry removed once. neos-4984115-canche (LP: rows of
          * 50,000-100,000 entries, 268,859 columns to 13,866) computed its rows' activity bounds 476,898 times over the full
-         * lists, 1.82 s of its 2.2 s presolve. BRISK_SXPRE_NOCOMPACT=1: off */
-        if (!nocompact) for (int i = 0; i < m; i++) {
+         * lists, 1.82 s of its 2.2 s presolve. */
+        for (int i = 0; i < m; i++) {
             if (!w.rowon[i] || w.rlen[i] <= 2 * w.rcnt[i] + 8) continue;
             for (int p = w.rlen[i] - 1; p >= 0; p--) if (!w.colon[w.ri[i][p]]) wrow_del(&w, i, p);
         }
         int changed = 0, deferred = 0;
-        const int defer = !nodefer && prev_changed;
+        const int defer = prev_changed;
         int act0 = 0; for (int i = 0; i < m; i++) act0 += w.rowon[i]; for (int j = 0; j < n; j++) act0 += w.colon[j];
         PT(0); if (status) break;
         /* rows: empty, singleton */
@@ -1568,7 +1578,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                 if (i < 0) continue;
                 const int eqrow = w.rl[i] == w.ru[i] && w.rl[i] > -PHUGE;
                 double rhs = w.rl[i]; int tight = 0;
-                if (!eqrow && cj != 0 && !notight) {
+                if (!eqrow && cj != 0) {
                     /* an inequality the cost makes tight: the column wants to go down (cost > 0) or up (< 0); when the
                      * row always gives the binding bound in that direction (its own bound there is implied) and keeps
                      * the column within its other bound, every optimum has the row at that bound (its dual is c_j/a):
@@ -1590,9 +1600,9 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                         if (down ? okl : oku) { rhs = bs; tight = bs == w.rl[i] ? 1 : 2; }
                     }
                 }
-                if (!eqrow && !tight) { if (cj == 0 && w.l[j] < w.u[j] && !noslack) { act_leave(&w, &acache, j); slack_singleton(&w, P, i, j, a); nslack++; changed = 1, nch++; } continue; }
+                if (!eqrow && !tight) { if (cj == 0 && w.l[j] < w.u[j]) { act_leave(&w, &acache, j); slack_singleton(&w, P, i, j, a); nslack++; changed = 1, nch++; } continue; }
                 int freeok = w.l[j] <= -PHUGE && w.u[j] >= PHUGE;
-                if (!freeok && !noimpl) {
+                if (!freeok) {
                     /* implied free: the row and the other columns' bounds keep x_j within its own bounds */
                     double lmin, lmax; int nmin, nmax;
                     act_get(&w, &acache, i, j, a, &lmin, &lmax, &nmin, &nmax);
@@ -1604,12 +1614,22 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                     freeok = lok && uok;
                 }
                 if (!freeok) {
-                    if (cj == 0 && w.l[j] < w.u[j] && !noslack) { act_leave(&w, &acache, j); slack_singleton(&w, P, i, j, a); nslack++; changed = 1, nch++; }
+                    if (cj == 0 && w.l[j] < w.u[j]) { act_leave(&w, &acache, j); slack_singleton(&w, P, i, j, a); nslack++; changed = 1, nch++; }
                     /* (only when the row has one other column, which the row then bounds: the row goes too. In
                      * longer rows the problem is no smaller, only its costs move, and the method's path changed for
                      * the worse: 55 MIPLIB relaxations 0.543 -> 0.584 s in the shifted geometric mean, nw04 1.1 ->
                      * 3.2 s; in a doubleton row thor50dday 49.5 -> 0.15 s) */
-                    else if (cj != 0 && w.l[j] < w.u[j] && !nocostsing && w.rcnt[i] == 2) { act_leave(&w, &acache, j); cost_singleton(&w, P, i, j, a, rhs); slack_singleton(&w, P, i, j, a); ncostsing++; changed = 1, nch++; }
+                    else if (cj != 0 && w.l[j] < w.u[j] && w.rcnt[i] == 2) {
+                        act_leave(&w, &acache, j); cost_singleton(&w, P, i, j, a, rhs); slack_singleton(&w, P, i, j, a);
+                        /* (25 November 2026) an inequality the cost makes tight: the column's bound in the cost's direction
+                         * is implied by the other columns' bounds (the test above), so the side of the row's range that
+                         * comes from it is redundant, and it is not kept. Kept, the solve could end with the row at that
+                         * side and a dual larger than the cost moved (the multiplier of the other columns' bounds given
+                         * to the row), which the row as read cannot carry: it came back active with a dual of the wrong
+                         * sign. beasleyC3 (LP): x - 82 y <= 0 with y in [0, 1] of cost 9 became 0 <= x <= 82; 89 such
+                         * rows with wrong duals, 105 iterations on the problem as read; mc11 (LP) 83 rows, 88 iterations */
+                        if (tight) { const int down = cj > 0; if (down == (a > 0)) w.ru[i] = PINF; else w.rl[i] = -PINF; }
+                        ncostsing++; changed = 1, nch++; }
                     continue;
                 }
                 /* record: i, j, a, rhs, c_j, then the row's other active columns and entries */
@@ -1637,18 +1657,9 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
          * the bound it prefers (Andersen and Andersen 1995) */
         /* (26 October 2026) a run that found nothing waits, as the three costly steps below do, while the other steps still
          * change the problem: pds-20 (LP) swept the whole matrix for the implied bounds on the duals after each pass of
-         * substitutions, finding nothing. BRISK_SXPRE_DOMNODEFER=1: each pass as before */
-        static int domnodefer = -1; if (domnodefer < 0) domnodefer = getenv("BRISK_SXPRE_DOMNODEFER") != NULL;
-        /* (13 November 2026, an experiment: BRISK_SXPRE_DOMSHRINK=f) a deferred run made anyway once the problem has shrunk by a
-         * fraction f since the test's last run: its dual bounds rest on the columns and rows that are left, and a large removal
-         * (bmocbd, LP: dual fixing of 126,223 columns in pass 0, the test finding nothing then and 101,148 dominated columns at
-         * pass 5, the passes between on a problem twice the size) can make many columns dominated; a pass of a few substitutions
-         * (pds-20, LP, the reason for the deferral) does not reach it */
-        static double dsh_ = -1; if (dsh_ < 0) { const char *e_ = getenv("BRISK_SXPRE_DOMSHRINK"); dsh_ = e_ ? atof(e_) : 0; }
-        const long nch_d = nch; const int dom_want = !nodom && nch != dom_clean;
-        const int dom_shrunk = dsh_ > 0 && dom_act > 0 && (double)act0 < (1.0 - dsh_) * (double)dom_act;
-        const int dom_run = dom_want && !(defer && dm_idle && !domnodefer && !dom_shrunk);
-        if (dom_run) dom_act = act0;
+         * substitutions, finding nothing. */
+        const long nch_d = nch; const int dom_want = nch != dom_clean;
+        const int dom_run = dom_want && !(defer && dm_idle);
         if (dom_want && !dom_run) deferred = 1;
         if (dom_run) {
             implied_col_bounds_c(&w, &ibc, nch, ilo, iup, NULL, NULL);
@@ -1674,7 +1685,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                  * the bounds that came from x_j's condition are dropped (to the row's sign) before the next column is
                  * judged: fixing two at once can lose feasibility (x1 + x2 = 1, costs zero: each is weakly dominated
                  * through the other's condition). map10: 82,563 x 43,594 -> 50,040 x 26,698 (HiGHS 49,894 x 26,617). */
-                const double wt = noweak ? tol : -tol;
+                const double wt = -tol;
                 int fx = 0;
                 if (nmax == 0 && cj - smax > wt && w.l[j] > -PHUGE) {   /* z_j >= 0: at the lower bound */
                     rec_begin(P, R_FIXCOL); rec_i(P, j); rec_i(P, fixstat(w.l[j], w.l[j], w.u[j], P->l[j], P->u[j])); rec_d(P, w.l[j]);
@@ -1697,11 +1708,11 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
          * it can stop (a <= row with a > 0 or a >= row with a < 0, without the other side), and whose lower bound the row r
          * implies (decreasing x_j until r is tight keeps x_j within its bounds): some optimum has r tight, and r becomes an
          * equation at that side (c_j < 0 likewise). A two-entry row then goes as a doubleton equation (neos-4387871-tavua,
-         * LP: 2,000 rows y >= x / 13 with y of cost 1, Gurobi's presolved size). No record: a dual of r of the wrong sign for
-         * the row as it was is the final check's (the problem as read from the postsolved basis). BRISK_SXPRE_NOTIGHTROW=1: off */
+         * LP: 2,000 rows y >= x / 13 with y of cost 1, Gurobi's presolved size). The record holds only the side (below): a dual of r of the wrong sign for
+         * the row as it was is the final check's (the problem as read from the postsolved basis). */
         const long nch_t = nch;
-        const int tr_run = !notightrow && !(defer && tr_idle);
-        if (!notightrow && !tr_run) deferred = 1;
+        const int tr_run = !(defer && tr_idle);
+        if (!tr_run) deferred = 1;
         if (tr_run && status == 0) {
             int *sl = xmalloc(sizeof(int) * (n + 1)), *su = xmalloc(sizeof(int) * (n + 1));
             char *rchg = xcalloc(m + 1, 1);
@@ -1711,12 +1722,6 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
             for (int jj = 0; jj < 2 * n; jj++) {
                 const int j = jj % n;
                 if (!w.colon[j] || (jj >= n && w.c[j] != 0)) continue;
-                /* (7 November 2026; BRISK_SXPRE_TIGHTZERO=0) not for a column of cost zero: its row made an equation fixes the
-                 * column, then substituted from it, at the value that makes the row tight, a fraction set by the row's other
-                 * columns, where the inequality also has optima with the column at a bound (lectsched-1, MILP, cost zero
-                 * throughout: 12,091 rows made equations, then 2,585 doubleton equations and 9,509 substitutions, 12,206 of
-                 * the postsolved point's 28,718 columns fractional; without it 1,906) */
-                if (w.c[j] == 0 && sx_tightzero_off()) continue;
                 const int up = jj < n ? w.c[j] < 0 : 1;    /* the cost pushes x_j up (else down); cost zero: down, then up */
                 const int r = up ? su[j] : sl[j];
                 if (r < 0 || !w.rowon[r] || rchg[r] || w.rl[r] == w.ru[r]) continue;
@@ -1759,8 +1764,13 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                     if (!ok) continue;
                 }
                 /* the side of r that bounds the move: the move lowers r's activity when (ar > 0) != up, so its lower side */
-                if ((ar > 0) != up) { if (w.rl[r] <= -PHUGE) continue; w.ru[r] = w.rl[r]; }
-                else { if (w.ru[r] >= PHUGE) continue; w.rl[r] = w.ru[r]; }
+                /* (8 December 2026) and the side is recorded: undone, the record turns the equation's status "fixed" into
+                 * the side the row is at, for the records made before it. Without it each of them guessed the side of a
+                 * "fixed" row that was no equation at its time, the parallel rows' record by the dual's sign: dlr1 (LP), 322
+                 * merged pairs a x >= 0, a x <= 60 made equations at 60 with a dual of zero came back "at the lower side",
+                 * and the problem as read took 322 iterations (2.9 to 4.3 s) from that basis */
+                if ((ar > 0) != up) { if (w.rl[r] <= -PHUGE) continue; w.ru[r] = w.rl[r]; rec_begin(P, R_TIGHTROW); rec_i(P, r); rec_i(P, 1); }
+                else { if (w.ru[r] >= PHUGE) continue; w.rl[r] = w.ru[r]; rec_begin(P, R_TIGHTROW); rec_i(P, r); rec_i(P, 2); }
                 if (eqb && teq == 2) {
                     if (up) w.u[j] = PINF; else w.l[j] = -PINF;
                     dropsrc[j] = r; rowdropsrc[r] = 1;
@@ -1775,18 +1785,12 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         PT(4); if (status) break;
         /* doubleton equations: a x_j + b x_k = rhs, x_j substituted (the column with fewer entries, if its coefficient
          * is not small against the other's) */
-        if (!nodbl) for (int i = 0; i < m && status == 0; i++) {
+        for (int i = 0; i < m && status == 0; i++) {
             if (!w.rowon[i] || w.rcnt[i] != 2 || w.rl[i] != w.ru[i] || w.rl[i] <= -PHUGE) continue;
             int jj[2] = {-1, -1}; double aa[2] = {0, 0}; int t = 0;
             for (int p = 0; p < w.rlen[i] && t < 2; p++) if (w.colon[w.ri[i][p]]) { jj[t] = w.ri[i][p]; aa[t] = w.rv[i][p]; t++; }
             if (t < 2) continue;
             int s = w.ccnt[jj[0]] <= w.ccnt[jj[1]] ? 0 : 1;
-            { static int dblfree = -1; if (dblfree < 0) { const char *e_ = getenv("BRISK_SXPRE_DBLFREE"); dblfree = e_ ? atoi(e_) : 0; }
-              if (dblfree) {
-                  /* a free column is substituted rather than the bounded one: no bound moves to the column kept */
-                  const int f0 = w.l[jj[0]] <= -PHUGE && w.u[jj[0]] >= PHUGE, f1 = w.l[jj[1]] <= -PHUGE && w.u[jj[1]] >= PHUGE;
-                  if (f0 != f1) s = f0 ? 0 : 1;
-              } }
             if (fabs(aa[s]) < 1e-3 * fabs(aa[1 - s])) s = 1 - s;
             if (fabs(aa[s]) < 1e-3 * fabs(aa[1 - s])) continue;
             const int j = jj[s], k = jj[1 - s];
@@ -1829,6 +1833,65 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
             ndbl++; changed = 1, nch++;
         }
         if (status) break;
+        /* (17 November 2026) a doubleton equation between two free variables each written as the difference of two
+         * columns (v = x+ - x-, both >= 0, as models write |v| or a free v with a cost on each side): the row
+         * a (s+ - s-) + b (p+ - p-) = 0 with s+ and s- in no other row and p- = -p+ entry by entry. With c(s+) + c(s-) >= 0
+         * the cheapest s for a value v_s puts it on one side (s+ = max(v_s, 0), s- = max(-v_s, 0)), so s costs
+         * c(s+) max(v_s, 0) + c(s-) max(-v_s, 0), a function of v_p = -(a / b) v_s with its one break at zero: its two
+         * slopes go to the costs of p+ and p-, its bounds to theirs (with c(p+) + c(p-) >= 0, p stays split the same way).
+         * Row, s+ and s- go. L1_sixm250obs (LP, Mittelmann's LPopt set): 71,170 such rows after the other reductions,
+         * each removal shortening p's columns and making more (Gurobi's presolve: 9,683 rows against our 156,709; HiGHS's
+         * 153,751). */
+        {
+        static int sdbg = -1; if (sdbg < 0) sdbg = getenv("BRISK_SXPRE_SPLITDBG") != NULL; int rj[8] = {0};
+        for (int i = 0; i < m && status == 0; i++) {
+            if (!w.rowon[i] || w.rcnt[i] != 4) continue;
+            rj[0]++; if (w.rl[i] != 0 || w.ru[i] != 0) { rj[1]++; continue; }
+            int jj[4]; double aa[4]; int t = 0;
+            for (int p = 0; p < w.rlen[i] && t < 4; p++) if (w.colon[w.ri[i][p]]) { jj[t] = w.ri[i][p]; aa[t] = w.rv[i][p]; t++; }
+            if (t < 4) continue;
+            int ok = 1;
+            for (int q = 0; q < 4 && ok; q++) ok = w.l[jj[q]] == 0 && w.u[jj[q]] > 0;
+            if (!ok) { rj[2]++; continue; }
+            /* the pairs: the partner of jj[0] has the opposite entry (with two such, either pairing is tried); each pair's
+             * columns opposite in every other row as well (a free variable split in two); s, the pair substituted, the one
+             * with fewer entries (in no other row: no fill) */
+            int sp = -1, sm = -1, pp = -1, pm = -1; double a = 0, b = 0;
+            for (int q0 = 1; q0 < 4 && sp < 0; q0++) {
+                if (aa[q0] != -aa[0]) continue;
+                int o1 = -1, o2 = -1; for (int q = 1; q < 4; q++) if (q != q0) { if (o1 < 0) o1 = q; else o2 = q; }
+                if (aa[o1] != -aa[o2]) continue;
+                if (!split_pair(&w, jj[0], jj[q0]) || !split_pair(&w, jj[o1], jj[o2])) continue;
+                if (w.ccnt[jj[0]] <= w.ccnt[jj[o1]]) { sp = jj[0]; sm = jj[q0]; a = aa[0]; pp = jj[o1]; pm = jj[o2]; b = aa[o1]; }
+                else { sp = jj[o1]; sm = jj[o2]; a = aa[o1]; pp = jj[0]; pm = jj[q0]; b = aa[0]; }
+            }
+            if (sp < 0) { rj[4]++; continue; }
+            if (w.c[sp] + w.c[sm] < 0 || w.c[pp] + w.c[pm] < 0) { rj[5]++; continue; }
+            const double k = b / a, kk = fabs(k);
+            /* v_p > 0 takes s- (k > 0) or s+ (k < 0) to kk p+; v_p < 0 the other one to kk p- */
+            const int sfp = k > 0 ? sm : sp, sfm = k > 0 ? sp : sm;
+            double upn = w.u[pp], umn = w.u[pm];
+            if (w.u[sfp] < PHUGE) upn = fmin(upn, w.u[sfp] / kk);
+            if (w.u[sfm] < PHUGE) umn = fmin(umn, w.u[sfm] / kk);
+            rec_begin(P, R_SPLITDBL); rec_i(P, i); rec_i(P, sp); rec_i(P, sm); rec_i(P, pp); rec_i(P, pm);
+            rec_d(P, a); rec_d(P, b); rec_d(P, w.u[sp]); rec_d(P, w.u[sm]); rec_d(P, w.u[pp]); rec_d(P, w.u[pm]);
+            rec_col(P, &w, sp, i); rec_col(P, &w, sm, i); rec_col(P, &w, pp, i); rec_col(P, &w, pm, i);
+            w.u[pp] = upn; w.u[pm] = umn;
+            cost_sub(&w, pp, -kk * w.c[sfp]); cost_sub(&w, pm, -kk * w.c[sfm]);
+            w.rowon[i] = 0; w.colon[sp] = 0; w.colon[sm] = 0;
+            w.ccnt[pp]--; w.ccnt[pm]--;
+            /* s's other rows: alpha v_s = -k alpha v_p, i.e. -k alpha on p+ and k alpha on p- (exact opposites stay so) */
+            for (int p = 0; p < w.clen[sp]; p++) {
+                const int rr = w.ci[sp][p]; if (!w.rowon[rr]) continue;
+                const double al = w.cv[sp][p];
+                w.rcnt[rr] -= 2;
+                double scale = fabs(k * al); if (scale < 1) scale = 1;
+                add_entry(&w, rr, pp, -k * al, scale); add_entry(&w, rr, pm, k * al, scale);
+            }
+            nsplit++; changed = 1, nch++;
+        }
+        if (sdbg) fprintf(stderr, "  [split doubletons, pass %d: %d rows of 4, rhs %d, bounds %d, no pair %d, no singleton pair %d, costs %d, not opposite %d; %d taken so far]\n", pass, rj[0], rj[1], rj[2], rj[3], rj[4], rj[5], rj[6], nsplit); }
+        if (status) break;
         PT(5); if (status) break;
         /* the aggregator: a column whose bounds the rows imply (implied free) is substituted by one of its equation
          * rows in its other rows: the row of least fill (at most 16 new entries), its coefficient not small against
@@ -1836,7 +1899,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
          * bounds as implied, and an implied bound that came from a row with that column may have rested on them
          * (x + y = 1, 0 <= x, y <= 1: each is implied free by the other's bounds, not both): the columns whose needed
          * bound came from such a row wait for the next pass, whose implied bounds are computed again */
-        const long nch_a = nch; const int agg_want = !noagg && nch != agg_clean, agg_run = agg_want && !(defer && ag_idle);
+        const long nch_a = nch; const int agg_want = nch != agg_clean, agg_run = agg_want && !(defer && ag_idle);
         if (agg_want && !agg_run) deferred = 1;
         if (agg_run) {
             int *srl = xmalloc(sizeof(int) * (n + 1)), *sru = xmalloc(sizeof(int) * (n + 1));
@@ -1851,15 +1914,13 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
              * stale columns waited for the next pass, and a chain of substitutions then took one full pass a link, every
              * other step sweeping the matrix again each time (pds-02, LP: 35 passes of 10-60 substitutions, three
              * quarters of its solve; Gurobi's whole solve took less than our presolve). The bounds of each sweep are
-             * those of the problem as it then is, as at a new pass. BRISK_SXPRE_AGGONCE=1: one sweep a pass as before */
-            static int aggonce = -1; if (aggonce < 0) aggonce = getenv("BRISK_SXPRE_AGGONCE") != NULL;
+             * those of the problem as it then is, as at a new pass. */
             /* (26 October 2026) a sweep after the first looks only at the columns of the rows a substitution changed since
              * the column was last looked at (cnow: those of the previous sweep, and of this one before the column's turn,
              * as a sweep of every column would see them), with the implied bounds of those columns computed again from
              * their rows: the others' rows, and so their bounds and the decision, are as at their last look (the
              * aggregator changes no column's bounds). pds-20 (LP): 24 sweeps, the implied bounds 0.13 s of the presolve's
-             * 0.37 s. BRISK_SXPRE_AGGFULL=1: every column and the whole matrix each sweep, as before */
-            static int aggfull = -1; if (aggfull < 0) aggfull = getenv("BRISK_SXPRE_AGGFULL") != NULL;
+             * 0.37 s. */
             char *cnow = xcalloc(n + 1, 1), *cnext = xcalloc(n + 1, 1);
             /* (2 November 2026) a substitution marked every column of each row it changed, scanning the row each time: rows of
              * 100,000 entries were scanned once per substitution in them (neos-4984115-canche, LP: 2.4 s). Now the row is
@@ -1870,12 +1931,12 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
             int *iptr = xmalloc(sizeof(int) * ((size_t)m + 2)), *ilst = xmalloc(sizeof(int) * (2 * (size_t)n + 1));
             double *ra = xmalloc(sizeof(double) * (2 * (size_t)m + 2)); int *rn = xmalloc(sizeof(int) * (2 * (size_t)m + 2)), *rst = xmalloc(sizeof(int) * ((size_t)m + 1));
             for (int i = 0; i < m; i++) rst[i] = -1;
-            for (int sweep = 0; sweep < (aggonce ? 1 : 50) && status == 0; sweep++) {
+            for (int sweep = 0; sweep < 50 && status == 0; sweep++) {
             const long nch_s = nch;
             const double tib0 = ptimes ? omp_get_wtime() : 0;
-            const int part = sweep > 0 && !aggfull;
+            const int part = sweep > 0;
             if (!part) implied_col_bounds_c(&w, &ibc, nch, ilo, iup, srl, sru);
-            else { char *t = cnow; cnow = cnext; cnext = t; memset(cnext, 0, (size_t)n + 1); implied_col_bounds_mk(&w, cnow, ilo, iup, srl, sru, ra, rn, rst, sweep); }
+            else { char *t = cnow; cnow = cnext; cnext = t; memset(cnext, 0, (size_t)n + 1); implied_col_bounds_mk(&w, cnow, ilo, iup, srl, sru, ra, rn, rst, 1); }      /* (1 December 2026: a row's activity is kept from sweep to sweep until a substitution changes the row or the bounds of one of its columns (rst reset there, with the other caches of the row); it was computed again in every sweep for every row of a marked column: s82, LP, 5.3 million activities of rows of 80 entries in 91 sweeps) */
             if (ptimes) tt_ib += omp_get_wtime() - tib0;
             if (sweep) memset(stale, 0, (size_t)n + 1);
             memset(rdn, 0, (size_t)m + 1);
@@ -1890,43 +1951,37 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                 if (part && !cnow[j]) { int d = 0; for (int q = 0; q < w.clen[j] && !d; q++) d = rdn[w.ci[j][q]]; if (!d) continue; }
                 const int lok = w.l[j] <= -PHUGE || ilo[j] >= w.l[j] - FTOL * (1 + fabs(w.l[j]));
                 const int uok = w.u[j] >= PHUGE || iup[j] <= w.u[j] + FTOL * (1 + fabs(w.u[j]));
-                /* (an experiment, BRISK_SXAGGB=1, 23 October 2026) a column with bounds the rows do not imply is
+                /* (23 October 2026) a column with bounds the rows do not imply is
                  * substituted too, its bounds kept by the row, which stays as a range (R_AGGB) */
                 const int bnd = !(lok && uok);
-                int eqok = !(bnd && (!aggb || (aggb_late && !aggb_phase) || (aggbzc && w.c[j] != 0.0)));
-                if (eqok && bnd && aggbhalf && !lok && !uok) eqok = 0;     /* (experiment: one of the bounds implied) */
+                int eqok = !(bnd && (!aggb || w.c[j] != 0.0));
+                if (eqok && bnd && !lok && !uok) eqok = 0;     /* (one of the bounds implied) */
                 if (eqok && bnd && aggbmaxrow > 0)     /* (the bounded substitution not into a long row: see aggbmaxrow) */
                     for (int p = 0; p < w.clen[j] && eqok; p++) { const int r = w.ci[j][p]; if (w.rowon[r] && w.rcnt[r] > aggbmaxrow) eqok = 0; }
                 /* (12 November 2026) oknet: a column with one infinite bound substituted through a one-sided inequality row
                  * that implies its finite bound, in the simplex methods' presolve, when the substitution does not add
-                 * entries on balance (below; BRISK_SXPRE_AGGINET=0: off) */
+                 * entries on balance (below) */
                 /* (the entries the net rule's counts read capped at ten times the matrix's entries over the presolve: on rows
                  * of 100,000 entries every column of the row can pass the cached checks and each count reads the row, the
                  * square of its length; neos-4984115-canche, LP: its aggregator 0.64 -> 1.55 s for no substitution) */
                 const int oneinf_j = w.l[j] <= -PHUGE || w.u[j] >= PHUGE;
-                const int okold = aggi && (aggifree ? (w.l[j] <= -PHUGE && w.u[j] >= PHUGE) : oneinf_j);
+                const int okold = aggi && (w.l[j] <= -PHUGE && w.u[j] >= PHUGE);
                 /* (at most 8 entries in the column: the check below costs the column's length for each of its rows, and a
                  * substitution that adds nothing needs each of the column's other rows to hold nearly all of the row's
                  * columns, which a long column rarely meets; neos-5149806-wieprz, LP, spent 53-83 s checking columns in
                  * thousands of rows for no substitution. ger50-17-trans-dfn-3t's columns have 2) */
-                /* (13 November 2026, by default; BRISK_SXPRE_AGGINETC=0: every column) only a column with a cost: its substitution
+                /* (13 November 2026, by default) only a column with a cost: its substitution
                  * moves the cost onto the row's other columns, which can then be fixed as dominated (ger50-17-trans-dfn-3t, LP:
                  * about 9,000 columns); a column of cost zero moves no cost and only reshapes rows (gmut-76-40, LP: two such
                  * substitutions, 7-11 % more iterations on every permuted copy) */
-                static int aggic = -1; if (aggic < 0) { const char *e_ = getenv("BRISK_SXPRE_AGGINETC"); aggic = !(e_ && atoi(e_) == 0); }
-                const int oknet = agginet && agginet_phase && oneinf_j && !(w.l[j] <= -PHUGE && w.u[j] >= PHUGE) && w.ccnt[j] <= 8 && !(aggic && w.c[j] == 0);
+                const int oknet = agginet && agginet_phase && oneinf_j && !(w.l[j] <= -PHUGE && w.u[j] >= PHUGE) && w.ccnt[j] <= 8 && w.c[j] != 0;
                 if (!eqok && !okold && !oknet) continue;
                 int ib = -1; double ab = 0; long fb = 0; int ineq = 0;
                 if (eqok) for (int p = 0; p < w.clen[j]; p++) {
                     const int i = w.ci[j][p];
                     if (!w.rowon[i] || w.rl[i] != w.ru[i] || w.rl[i] <= -PHUGE) continue;
                     long fill = (long)(w.ccnt[j] - 1) * (w.rcnt[i] - 2);
-                    /* (BRISK_SXAGGNET=1, an experiment of 26 October 2026) a substitution that does not add entries
-                     * on balance (fill minus the row's own entries, the column's other entries already in fill's
-                     * count) is taken whatever the row's length: a column of two entries always removes two
-                     * (neos-1445765, LP: sum x = k w, w in a knapsack row; Gurobi 1,001 rows left, ours 1,478) */
                     int oldok = !(w.rcnt[i] > 24 || fill > (bnd ? aggbfill : 16));
-                    const int netok = aggnet && !bnd && fill - w.rcnt[i] <= 0 && (aggnet2 == 0 || w.ccnt[j] == 2);
                     /* (12 November 2026) the fill counted exactly: (entries of the column - 1)(entries of the row - 2) assumes that
                      * the column's other rows share none of the row's columns. Where they share them, the substitution adds fewer
                      * entries, none at all when the other row holds the same columns (neos-1367061, LP: 336 columns y of two
@@ -1937,8 +1992,9 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                      * entries, within the presolve's budget for such counts (network). Not those that add entries up to the
                      * estimate's limit of 16: on pilot (Netlib, LP) they took short rows with pivots 0.03-0.2 of their row's
                      * largest, and the interior-point method then stalled near the optimum (0.25 -> 0.48 s).
-                     * BRISK_SXAGGEXACT=0: the estimate alone, as before; BRISK_SXAGGEXACTLIM=k: up to k new entries (0) */
-                    if (!oldok && !netok && (!bnd || aggbex) && aggexact && w.ccnt[j] <= 8 && network <= netbudget) {
+                     * BRISK_SXAGGEXACTLIM=k: up to k new entries (0) */
+                    if (!oldok && !bnd && w.ccnt[j] <= 8 && network <= netbudget) {
+                        const long aggexlim = aggexlim0;
                         long lb = 0;
                         for (int pp = 0; pp < w.clen[j] && lb <= aggexlim; pp++) {
                             const int r = w.ci[j][pp]; if (!w.rowon[r] || r == i) continue;
@@ -1965,7 +2021,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                                     fprintf(stderr, "[aggexact] column %d (%d entries) row %d (%d entries): new %ld, pivot/row max %.3g, pivot/column max %.3g\n", j, w.ccnt[j], i, w.rcnt[i], add, fabs(w.cv[j][p]) / am_, fabs(w.cv[j][p]) / cm_); } }
                         }
                     }
-                    if (!oldok && !netok) continue;
+                    if (!oldok) continue;
                     if (ib >= 0 && fill >= fb) continue;
                     double amax = 0;
                     for (int q = 0; q < w.rlen[i]; q++) if (w.colon[w.ri[i][q]] && fabs(w.rv[i][q]) > amax) amax = fabs(w.rv[i][q]);
@@ -1975,12 +2031,11 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                      * enough. Only the row's was used: neos-4984115-canche (LP) kept 9,521 of its rows (Gurobi 2,384), its pivots
                      * small in their rows and not in their columns; with either test 2,384 rows and 2,087 dual simplex iterations
                      * instead of 12,221, the run 3.0 -> 2.2 s. The 618 development LPs otherwise unchanged (1,478.5 -> 1,478.0 s,
-                     * no objective changed). BRISK_SXAGGPCOL=0: the row's test alone, as before */
-                    { static int pcol = -1; if (pcol < 0) { const char *e_ = getenv("BRISK_SXAGGPCOL"); pcol = !(e_ && atoi(e_) == 0); }
-                      if (pcol && oldok) {
+                     * no objective changed) */
+                      {
                           double cmax = 0; for (int q = 0; q < w.clen[j]; q++) if (w.rowon[w.ci[j][q]] && fabs(w.cv[j][q]) > cmax) cmax = fabs(w.cv[j][q]);
                           if (fabs(w.cv[j][p]) < 0.01 * cmax && fabs(w.cv[j][p]) < 0.01 * amax) continue;
-                      } else if (fabs(w.cv[j][p]) < (oldok ? 0.01 : aggnettol) * amax) continue; }
+                      }
                     ib = i; ab = w.cv[j][p]; fb = fill;
                 }
                 /* (27 October 2026) with no equation to use, a one-sided inequality row a x_j + s <= rhs (or >= rhs) that
@@ -2059,20 +2114,29 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                          * count, each row compared from its shorter side (row i's columns looked up in a long row's index):
                          * a column in many long rows was counted by scanning each of them, in every sweep (neos-5149806-wieprz,
                          * LP: 52.6 s of the aggregator for no substitution) */
+                        /* (23 November 2026) the row's entries counted with its logical: an inequality row a x >= b is a x - s = b in the form the
+                         * methods work on, and the substitution removes the row with its logical, so "no entries added on balance" allows
+                         * one entry more than the row's structural ones. ns1687037 (LP): 6,000 columns p >= 0 of five entries, each in a
+                         * row n + 2 p >= 0 with n <= 0 (which implies p >= 0); the substitution adds three entries for the row's two, and
+                         * was refused. With it 24,000 rows in place of 30,000 (Gurobi's presolved size), the interior-point method 24
+                         * iterations in place of 64, 36-47 s -> 12-17 s. The nine other LPs of 642 whose presolve it changes (Netlib,
+                         * Kennington): the same times (BRISK_SXAGGINETX: the entries beyond the row's structural ones, tests) */
+                        static long netx_ = -1; if (netx_ < 0) { const char *e_ = getenv("BRISK_SXAGGINETX"); netx_ = e_ ? atol(e_) : 1; }
+                        const long netlim = w.rcnt[i] + netx_;
                         long lb = 0;
-                        for (int pp = 0; pp < w.clen[j] && lb <= w.rcnt[i]; pp++) {
+                        for (int pp = 0; pp < w.clen[j] && lb <= netlim; pp++) {
                             const int r = w.ci[j][pp]; if (!w.rowon[r] || r == i) continue;
                             const long sh = (w.rcnt[r] < w.rcnt[i] ? w.rcnt[r] : w.rcnt[i]) - 1;
                             lb += (w.rcnt[i] - 1) - (sh > 0 ? sh : 0);
                         }
-                        if (lb > w.rcnt[i]) continue;
+                        if (lb > netlim) continue;
                         if (network > netbudget) continue;
                         network += w.rlen[i];
                         for (int pp = 0; pp < w.clen[j]; pp++) { const int r = w.ci[j][pp]; if (w.rowon[r] && r != i) network += w.rlen[r] > 4 * w.rlen[i] && w.rlen[r] >= RIDX_MIN ? w.rlen[i] : w.rlen[r]; }
                         stamp_++;
                         for (int q = 0; q < w.rlen[i]; q++) { const int k = w.ri[i][q]; if (k != j && w.colon[k]) nmark[k] = stamp_; }
                         long add = 0;
-                        for (int pp = 0; pp < w.clen[j] && add <= w.rcnt[i]; pp++) {
+                        for (int pp = 0; pp < w.clen[j] && add <= netlim; pp++) {
                             const int r = w.ci[j][pp]; if (!w.rowon[r] || r == i) continue;
                             long have = 0;
                             if (w.rlen[r] > 4 * w.rlen[i] && w.rlen[r] >= RIDX_MIN) {
@@ -2081,7 +2145,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                             } else for (int q = 0; q < w.rlen[r]; q++) { const int k = w.ri[r][q]; if (k != j && w.colon[k] && nmark[k] == stamp_) have++; }
                             add += (w.rcnt[i] - 1) - have;
                         }
-                        if (add > w.rcnt[i]) continue;
+                        if (add > netlim) continue;
                         fill = add; bynet = 1;
                     }
                     if (ib >= 0 && fill >= fb) continue;
@@ -2116,8 +2180,8 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                 /* (14 November 2026) the rows' largest entries kept exact through the substitution: a row's is lost only when the
                  * column holding it leaves the row (x_j, which leaves its rows unless it is kept as the row's slack) or that entry
                  * shrinks; an entry that grows above it takes its place (below, with the entries the substitution changes) */
-                acache.val[i] = 0; rbzv[i] = 0; rold[i] = 0; if (rmaxv[i] == 1 && !ineq && rmaxk[i] == j) rmaxv[i] = 0;
-                for (int p = 0; p < w.clen[j]; p++) { const int r_ = w.ci[j][p]; acache.val[r_] = 0; rbzv[r_] = 0; rold[r_] = 0; if (rmaxv[r_] == 1 && !ineq && rmaxk[r_] == j) rmaxv[r_] = 0; }
+                acache.val[i] = 0; rbzv[i] = 0; rold[i] = 0; rst[i] = -1; if (rmaxv[i] == 1 && !ineq && rmaxk[i] == j) rmaxv[i] = 0;
+                for (int p = 0; p < w.clen[j]; p++) { const int r_ = w.ci[j][p]; acache.val[r_] = 0; rbzv[r_] = 0; rold[r_] = 0; rst[r_] = -1; if (rmaxv[r_] == 1 && !ineq && rmaxk[r_] == j) rmaxv[r_] = 0; }
                 for (int q = 0; q < t; q++) cost_sub(&w, kk[q], cj * ak[q] / a);
                 for (int p = 0; p < w.clen[j]; p++) {
                     const int r = w.ci[j][p];
@@ -2141,16 +2205,6 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                     if (w.ru[i] >= PHUGE) w.ru[i] = PINF;
                     w.rcnt[i]--;
                     naggb++;
-                    if (getenv("BRISK_SXAGGBSTATS")) {   /* (a diagnostic, one problem a process: its counts are static) the substituted column's entries and its row's length, and the rows its entries go to */
-                        static long hc[6], hr[6], nsub, sumlen, maxlen, hl[6]; const int cc = w.ccnt[j], rc = w.rcnt[i] + 1;
-                        { int ml = 0; for (int p = 0; p < w.clen[j]; p++) { const int r = w.ci[j][p]; if (w.rowon[r] && r != i && w.rcnt[r] > ml) ml = w.rcnt[r]; }
-                          hl[ml <= 30 ? 0 : ml <= 100 ? 1 : ml <= 300 ? 2 : ml <= 1000 ? 3 : ml <= 10000 ? 4 : 5]++;
-                          if (nsub % 5000 == 0) fprintf(stderr, "  [the longest other row of the substituted columns: <=30 %ld, <=100 %ld, <=300 %ld, <=1000 %ld, <=10000 %ld, more %ld]\n", hl[0], hl[1], hl[2], hl[3], hl[4], hl[5]); }
-                        hc[cc < 5 ? cc : 5]++; hr[rc < 5 ? rc : 5]++; nsub++;
-                        for (int p = 0; p < w.clen[j]; p++) { const int r = w.ci[j][p]; if (!w.rowon[r] || r == i) continue; sumlen += w.rcnt[r]; if (w.rcnt[r] > maxlen) maxlen = w.rcnt[r]; }
-                        if (nsub % 5000 == 0 || nsub < 2) fprintf(stderr, "  [bounded substitutions %ld: column entries 2:%ld 3:%ld 4:%ld 5+:%ld; row entries 2:%ld 3:%ld 4:%ld 5+:%ld; the other rows of the columns: mean %.1f entries, longest %ld]\n",
-                                nsub, hc[2], hc[3], hc[4], hc[5], hr[2], hr[3], hr[4], hr[5], (double)sumlen / nsub, maxlen);
-                    }
                 }
                 for (int p = 0; p < w.clen[j]; p++) {
                     const int r = w.ci[j][p];
@@ -2201,8 +2255,8 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
              * feasible set is the same, and the row becomes one-sided, so that dual fixing and the dual bounds can use its
              * sign (supportcase12, LP: 15,271 ranged rows x - y1 - y2 - y3 in [0, 7.2] with x <= 1.33, the y of cost zero;
              * Gurobi's presolved problem has none). No record: a solution, its duals and its statuses are the same for both
-             * rows (the dropped side is never active). BRISK_SXPRE_NOSIDE=1: kept */
-            if (!noside && rl > -PHUGE && ru < PHUGE && (lowok || upok)) {
+             * rows (the dropped side is never active). */
+            if (rl > -PHUGE && ru < PHUGE && (lowok || upok)) {
                 if (lowok) w.rl[i] = -PINF; else w.ru[i] = PINF;
                 nside++; changed = 1, nch++;
             }
@@ -2239,7 +2293,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
          * whose activity, with each column's bounds tightened by the rows that imply tighter ones, stays within its sides is
          * dropped; the bounds themselves are not changed. In one pass a row that gave such a bound is not dropped, and a
          * dropped row gives none, so no two rows justify each other's removal (neos-1171448, LP: x0 + x567 <= 8 with
-         * x0 <= 3 and x567 <= 3 from rows of 22 entries; Gurobi drops them). BRISK_SXPRE_NOIMPLRED=1: off */
+         * x0 <= 3 and x567 <= 3 from rows of 22 entries; Gurobi drops them). */
         /* (2 November 2026) entries too small to matter: in a row whose entries span more than twelve orders of magnitude, an
          * entry whose contribution over its column's range (its bounds, or bounds implied by other rows) is at most 1e-12 of
          * the row's largest entry, all such entries of the row together, is dropped (its contribution at the column's lower
@@ -2247,8 +2301,8 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
          * x323 >= 0, x323 <= 1e4 by other rows; no tolerance tells the two scales apart, and every method lost its accuracy
          * (5 s, numerical difficulties; Gurobi 0.02 s). The postsolve restores each such row exactly on the problem as read:
          * when the point violates it, the row's column of the largest entry moves by the deficit over that entry (about 1e-16
-         * in bley_xs2), within its bounds. Once, in the first pass. BRISK_SXPRE_NONEGL=1: off */
-        if (pass == 0 && status == 0 && !nonegl) {
+         * in bley_xs2), within its bounds. Once, in the first pass. */
+        if (pass == 0 && status == 0) {
             int *sl = NULL, *su = NULL, *dj = NULL; double *da = NULL; int dcap = 0;
             for (int i = 0; i < m; i++) {
                 if (!w.rowon[i] || w.rcnt[i] < 2) continue;
@@ -2294,8 +2348,8 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
             free(sl); free(su); free(dj); free(da);
         }
         const long nch_i = nch;
-        const int ir_run = act_run && !noimplred && !(defer && ir_idle);
-        if (act_run && !noimplred && !ir_run) deferred = 1;
+        const int ir_run = act_run && !(defer && ir_idle);
+        if (act_run && !ir_run) deferred = 1;
         if (ir_run && status == 0) {
             int *sl = xmalloc(sizeof(int) * (n + 1)), *su = xmalloc(sizeof(int) * (n + 1));
             char *src = xcalloc(m + 1, 1), *gone = xcalloc(m + 1, 1);
@@ -2333,7 +2387,7 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         }
         if (ir_run) ir_idle = nch == nch_i;
         if (act_run && nch == nch_r) act_clean = nch;
-        if (!nocascade && cascade(&w, P, &nsing, &nfix, &nempty, &status, why, nwhy)) changed = 1, nch++;
+        if (cascade(&w, P, &nsing, &nfix, &nempty, &status, why, nwhy)) changed = 1, nch++;
         if (status) break;
         PT(8); if (status) break;
         /* a pass that removed less than a thousandth of the rows and columns: a chain that moves one link a pass
@@ -2342,10 +2396,26 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         if (changed && pass >= 2) {
             int act1 = 0; for (int i = 0; i < m; i++) act1 += w.rowon[i]; for (int j = 0; j < n; j++) act1 += w.colon[j];
             static double stf_ = -1; if (stf_ < 0) { const char *e_ = getenv("BRISK_SXPRE_STALLFRAC"); stf_ = e_ ? atof(e_) : 1e-3; }   /* (13 November 2026, an experiment: the fraction) */
-            if ((double)(act0 - act1) < stf_ * act0) { if (parstall) break; parstall = 1; changed = 0; }
+            if ((double)(act0 - act1) < stf_ * act0) {
+                /* (17 November 2026) the passes stall: the dependent equations first, and the passes again when some were dropped,
+                 * as when the passes find nothing more (below). The stop skipped them: L1_sixm250obs (LP) stalled at its fifth
+                 * pass, its 564,521 dependent equations went at the very end, and the 142,341 columns they left alone in a row
+                 * were never seen by the passes */
+                if (parstall && !depdone && !SXPRE_STOPPED()) {
+                    depdone = 1;
+                    const int nd_ = dependent_rows(&w, P);
+                    ndeprow += nd_;
+                    /* (the passes again only when the dependent equations are worth a pass by the stop's own measure: at least
+                     * that fraction of what is left; 60 of 125,000 rows on shs1023, LP, where the passes after them took columns
+                     * of cost zero as slacks of their rows and the interior-point method then needed 152 iterations, not 108) */
+                    if (nd_ > 0 && (double)nd_ >= stf_ * act1) { nch++; prev_changed = 1; parstall = 0; continue; }
+                }
+                if (parstall) break;
+                parstall = 1; changed = 0;
+            }
         }
         /* (26 October 2026) not again when nothing changed since a run found nothing (pds-20, LP: three runs at the end) */
-        if (!changed && !noparallel && nch != par_clean) {
+        if (!changed && nch != par_clean) {
             const long nch_p = nch;
             int inf = 0;
             const int d = parallel_rows(&w, P, &inf);
@@ -2353,13 +2423,10 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
             if (d) { npar += d; changed = 1, nch++; }
             const int dc = parallel_cols(&w, P);
             if (dc) { nparc += dc; changed = 1, nch++; }
-            {   static int spf = -1; if (spf < 0) { const char *e_ = getenv("BRISK_SXPRE_SPARSIFY"); spf = !(e_ && atoi(e_) == 0); }
-                const int dsp = spf && !sp_idle ? sparsify_rows(&w, P) : 0;
+            {
+                const int dsp = !sp_idle ? sparsify_rows(&w, P) : 0;
                 if (dsp) { nsparsify += dsp; P->nsparsify += dsp; changed = 1, nch++; } else sp_idle = 1; }
             /* (each while its last call found something: a call that found nothing is not repeated, a full scan each time) */
-            const int dd = pd_idle ? 0 : pair_dominated(&w, P);
-            pd_idle = 1;            /* (once: a second call found little and cost as much: osa-60, LP, 0.11 s for none) */
-            if (dd) { ndomp += dd; changed = 1, nch++; }
             const int dz = zf_idle ? 0 : zero_cost_free(&w, P, rowdropsrc);
             if (dz) { nzfree += dz; changed = 1, nch++; } else zf_idle = 1;
             if (nch == nch_p) par_clean = nch;
@@ -2379,16 +2446,23 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
              * a column whose other rows were all dependent is then alone in its row, and the passes reduce it (a slack
              * column, a singleton). satellites2-25 (LP): 589 equations of a network are sums of the short rows each of its
              * 8,129 columns also sits in; dropped at the very end, those columns stayed, and 11,664 of 17,997 rows stayed
-             * equations (Gurobi: 2,663 of 16,697). BRISK_SXPRE_DEPREPASS=0: the dependent equations once at the end, no
-             * passes after them */
-            static int deprep = -1; if (deprep < 0) { const char *e_ = getenv("BRISK_SXPRE_DEPREPASS"); deprep = !(e_ && atoi(e_) == 0); }
-            if (deprep && !depdone && !SXPRE_STOPPED() && !(getenv("BRISK_SXPRE_DEPROWS") && atoi(getenv("BRISK_SXPRE_DEPROWS")) == 0)) {
+             * equations (Gurobi: 2,663 of 16,697) */
+            if (!depdone && !SXPRE_STOPPED()) {
                 depdone = 1;
+                /* (24 November 2026) the passes again only when the dropped equations are worth a pass, by the measure the stop of
+                 * the passes uses (above): at least a thousandth of the rows and columns left, or of the entries in the rows left
+                 * (a row of a wide problem holds many columns). A network's balance equations have one dependent row per
+                 * component: on netlarge6 (LP, 8,000 rows, 15 million columns) that one row brought two more passes, 20 of the
+                 * presolve's 32 s, for 535 dominated columns. BRISK_SXPRE_DEPFRAC: the fraction (a test; 0: always again) */
+                static double dpf_ = -1; if (dpf_ < 0) { const char *e_ = getenv("BRISK_SXPRE_DEPFRAC"); dpf_ = e_ ? atof(e_) : 1e-3; }
+                double ent0 = 0, ent1 = 0; int act1 = 0;
+                for (int i = 0; i < m; i++) if (w.rowon[i]) ent0 += w.rlen[i];
                 const int nd_ = dependent_rows(&w, P);
                 ndeprow += nd_;
-                if (nd_ > 0) { nch++; prev_changed = 1; parstall = 0; continue; }
+                for (int i = 0; i < m; i++) if (w.rowon[i]) { ent1 += w.rlen[i]; act1++; }
+                for (int j = 0; j < n; j++) act1 += w.colon[j];
+                if (nd_ > 0 && ((double)nd_ >= dpf_ * act1 || ent0 - ent1 >= dpf_ * ent0)) { nch++; prev_changed = 1; parstall = 0; continue; }
             }
-            if (aggb_late && !aggb_phase && !SXPRE_STOPPED()) { aggb_phase = 1; nch++; prev_changed = 0; parstall = 0; continue; }   /* (the bounded substitution now, then the passes again) */
             /* (12 November 2026) the substitution through an inequality row with no net fill likewise waits until the other steps
              * find nothing more: taken early, it changed rows that the singleton rows and the doubleton equations would have
              * removed (neos4, LP: 3,939 x 3,825 left before, 5,182 x 4,555 with it early, 1,404 -> 1,528 iterations) */
@@ -2397,10 +2471,9 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
                 /* (only when some column can qualify: one infinite bound, at most 8 entries, in a one-sided row that bounds it
                  * on that side; otherwise the passes are not run again for nothing) */
                 int cand_ = 0;
-                /* (with BRISK_SXPRE_AGGINETC=1 a column of cost zero is no candidate: it is never substituted) */
-                const int aggic_ = !(getenv("BRISK_SXPRE_AGGINETC") && atoi(getenv("BRISK_SXPRE_AGGINETC")) == 0);
+                /* (a column of cost zero is no candidate: it is never substituted) */
                 for (int j = 0; j < n && !cand_; j++) {
-                    if (!w.colon[j] || w.ccnt[j] < 2 || w.ccnt[j] > 8 || (aggic_ && w.c[j] == 0)) continue;
+                    if (!w.colon[j] || w.ccnt[j] < 2 || w.ccnt[j] > 8 || w.c[j] == 0) continue;
                     const int li = w.l[j] <= -PHUGE, ui = w.u[j] >= PHUGE;
                     if (li == ui) continue;
                     for (int p = 0; p < w.clen[j] && !cand_; p++) {
@@ -2419,10 +2492,10 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         prev_changed = changed;
     }
     /* (28 October 2026) the dependent equations, once at the end (dependent_rows above), when the passes did not */
-    if (status == 0 && !depdone && !SXPRE_STOPPED() && !(getenv("BRISK_SXPRE_DEPROWS") && atoi(getenv("BRISK_SXPRE_DEPROWS")) == 0)) ndeprow = dependent_rows(&w, P);
+    if (status == 0 && !depdone && !SXPRE_STOPPED()) ndeprow = dependent_rows(&w, P);
     /* (15 November 2026) the free columns that are combinations of other free columns with the same costs, fixed at 0 (dependent_free_cols) */
     int ndepfree = 0;
-    if (status == 0 && !SXPRE_STOPPED() && !(getenv("BRISK_SXPRE_DEPFREECOL") && atoi(getenv("BRISK_SXPRE_DEPFREECOL")) == 0)) ndepfree = dependent_free_cols(&w, P);
+    if (status == 0 && !SXPRE_STOPPED()) ndepfree = dependent_free_cols(&w, P);
     PT(10);
     run_close(P);
     /* the reduced problem */
@@ -2466,9 +2539,11 @@ static int sxpre_presolve_m(const LpProb *L, LpProb *R, SxPre **out, int verbose
         if (ptimes) fprintf(stderr, "  [presolve times: set-up %.4f, rows %.4f, columns %.4f, dominated %.4f, cost-tight rows %.4f, doubletons %.4f, aggregator %.4f, activity %.4f, implied-redundant rows %.4f, parallel %.4f, other %.4f, reduced problem %.4f s]\n",
                             tt[0], tt[1], tt[2], tt[3], tt[4], tt[5], tt[6], tt[7], tt[8], tt[9], tt[10], tt[11]);
         if (verbose && n_aggexact) printf("presolve: %ld substitutions by the exact count of their fill\n", n_aggexact);
-        if (verbose) printf("presolve: %d of %d rows and %d of %d columns left (%d singleton rows, %d fixed columns, %d by dual fixing, %d column singletons in equations, %d in inequalities their cost makes tight, %d slack columns, %d column singletons whose cost moved to their row and bounds to its range, %d doubleton equations, %d substituted columns (%d with their bounds kept by their row), %d inequality rows dropped by a change of variables (a column bounded by the row taken as its slack), %d dominated columns, %d columns dominated by another, %d columns of cost zero removed with their rows (always satisfiable), %d parallel rows, %d parallel columns, %d forcing and %d redundant rows, %d empty, %d sides of ranged rows dropped, %d rows made equations by a cost, %d rows redundant by implied bounds, %d dependent equations, %d equations replaced by their difference with another, %d negligible entries dropped, %d free columns fixed at 0 as combinations of other free columns with the same costs)\n",
-                            mr, m, nr, n, nsing, nfix, ndual, nfree, ntight, nslack, ncostsing, ndbl, nagg, naggb, naggi, ndom, ndomp, nzfree, npar, nparc, nforce, nred, nempty, nside, ntightrow, nimplred, ndeprow, nsparsify, nnegl, ndepfree);
+        if (verbose) printf("presolve: %d of %d rows and %d of %d columns left (%d singleton rows, %d fixed columns, %d by dual fixing, %d column singletons in equations, %d in inequalities their cost makes tight, %d slack columns, %d column singletons whose cost moved to their row and bounds to its range, %d doubleton equations, %d substituted columns (%d with their bounds kept by their row), %d inequality rows dropped by a change of variables (a column bounded by the row taken as its slack), %d dominated columns, %d columns dominated by another, %d columns of cost zero removed with their rows (always satisfiable), %d parallel rows, %d parallel columns, %d forcing and %d redundant rows, %d empty, %d sides of ranged rows dropped, %d rows made equations by a cost, %d rows redundant by implied bounds, %d dependent equations, %d equations replaced by their difference with another, %d negligible entries dropped, %d free columns fixed at 0 as combinations of other free columns with the same costs, %d doubleton equations between free variables written as two columns)\n",
+                            mr, m, nr, n, nsing, nfix, ndual, nfree, ntight, nslack, ncostsing, ndbl, nagg, naggb, naggi, ndom, ndomp, nzfree, npar, nparc, nforce, nred, nempty, nside, ntightrow, nimplred, ndeprow, nsparsify, nnegl, ndepfree, nsplit);
         if (getenv("BRISK_SXPRE_STATS")) presolved_stats(R);
+        { const char *wf_ = getenv("BRISK_SXPRE_WRITE"); if (wf_) presolved_write(R, wf_); }
+        if (getenv("BRISK_SXPRE_EXIT")) { fflush(stdout); exit(0); }   /* (a diagnostic: stop after the presolve) */
     }
     if (naggi && getenv("SXDBG")) printf("presolve: substitutions through an inequality: %d; the row's other columns boxed without cost: none %d, one %d, two or more %d\n", naggi, naggi_bz[0], naggi_bz[1], naggi_bz[2]);
     for (int j = 0; j < n; j++) if (!win_pool(&w, w.ci[j])) { free(w.ci[j]); free(w.cv[j]); }
@@ -2519,6 +2594,7 @@ void sxpre_restrict(const SxPre *P, const double *x, const double *y, double *xr
         case R_PARCOL: xo[I[0]] += D[0] * xo[I[1]]; break;
         case R_PARROW: yo[I[0]] += D[0] * yo[I[1]]; break;
         case R_ROWDIFF: yo[I[0]] += D[0] * yo[I[1]]; break;      /* (the inverse of the postsolve's y_r -= t y_s) */
+        case R_ROWSCALE: yo[I[0]] /= D[0]; break;
         case R_COSTSING: yo[I[0]] -= D[1] / D[0]; break;
         case R_AGGI: {          /* x_j' = x_j - (rhs - s) / a */
             const int cnt = I[2];
@@ -2547,15 +2623,22 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
     const int m = P->m, n = P->n;
     char *rowpres = xcalloc(m + 1, 1);
     double *rrun = xcalloc(m + 1, sizeof(double));     /* (a run's row rest: R_SLACKREST, R_SLACK2) */
+    int *pdrow = NULL, *pdst = NULL; double *pda = NULL;   /* (per column: a singleton row that may have to hold it, R_SINGROW) */
     for (int i = 0; i < m; i++) { y[i] = 0; rst[i] = SX_BASIC; }
     for (int j = 0; j < n; j++) { x[j] = 0; cst[j] = SX_LOWER; }
     for (int k = 0; k < P->mr; k++) { const int i = P->rmap[k]; y[i] = yr ? yr[k] : 0; rst[i] = rstr[k]; rowpres[i] = 1; }
     for (int k = 0; k < P->nr; k++) { const int j = P->cmap[k]; x[j] = xr[k]; cst[j] = cstr[k]; }
-    if (getenv("BRISK_LPDUALDBG")) { int cntr[32] = {0}; for (int r = 0; r < P->nrec; r++) if (P->rtype[r] < 32) cntr[P->rtype[r]]++;
-        fprintf(stderr, "[duals] the simplex presolve's records:"); for (int t = 1; t < 32; t++) if (cntr[t]) fprintf(stderr, " %d:%d", t, cntr[t]); fprintf(stderr, "\n"); }
+    const int jtr = getenv("BRISK_SXPRE_TRACE") ? atoi(getenv("BRISK_SXPRE_TRACE")) : -1; double xtr = jtr >= 0 && jtr < n ? x[jtr] : 0; int rtr = -1;   /* (a diagnostic: the records that change x[jtr]) */
+    if (jtr >= 0 && jtr < n) fprintf(stderr, "   [postsolve trace of column %d: from the reduced problem %.6g]\n", jtr, xtr);
+    const int itr = getenv("BRISK_SXPRE_RTRACE") ? atoi(getenv("BRISK_SXPRE_RTRACE")) : -1; double ytr = itr >= 0 && itr < m ? y[itr] : 0; int str_ = itr >= 0 && itr < m ? rst[itr] : 0;   /* (a diagnostic: the records that change y[itr] or its status) */
+    if (itr >= 0 && itr < m) fprintf(stderr, "   [postsolve trace of row %d: from the reduced problem y %.6g, status %d, present %d]\n", itr, ytr, str_, rowpres[itr]);
     for (int r = P->nrec - 1; r >= 0; r--) {
         const int *I = P->ibuf + P->ristart[r];
         const double *D = P->dbuf + P->rdstart[r];
+        if (itr >= 0 && itr < m && (y[itr] != ytr || rst[itr] != str_)) { fprintf(stderr, "   [postsolve trace: record %d of type %d set y[%d] = %.6g, status %d (first integers %d %d %d %d)]\n", r + 1, P->rtype[r + 1], itr, y[itr], rst[itr], P->ibuf[P->ristart[r + 1]], P->ibuf[P->ristart[r + 1] + 1], P->ibuf[P->ristart[r + 1] + 2], P->ibuf[P->ristart[r + 1] + 3]); ytr = y[itr]; str_ = rst[itr]; }
+        if (jtr >= 0 && jtr < n && x[jtr] != xtr) { fprintf(stderr, "   [postsolve trace: record %d of type %d set x[%d] = %.6g (first integers %d %d %d)]\n", rtr, P->rtype[rtr], jtr, x[jtr], P->ibuf[P->ristart[rtr]], P->ibuf[P->ristart[rtr] + 1], P->ibuf[P->ristart[rtr] + 2]); xtr = x[jtr]; }
+        rtr = r;
+        if (jtr >= 0 && P->rtype[r] == R_AGG && I[1] == jtr) { fprintf(stderr, "   [postsolve trace: row %d, a %.6g, rhs %.6g:", I[0], D[0], D[1]); for (int t = 0; t < I[2]; t++) fprintf(stderr, " %g * x%d (%.6g)", D[2 + t], I[3 + t], x[I[3 + t]]); fprintf(stderr, "]\n"); }
         switch (P->rtype[r]) {
         case R_EMPTYROW: case R_REDROW: {
             const int i = I[0];
@@ -2601,13 +2684,12 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
                 if (fabs(bl) < PHUGE) { const double v = (bl - s) / a; if (lo <= -PHUGE || v > lo + 1e-12 * (1 + fabs(lo))) { lo = v; ilo = i; slo = sl; } }
                 if (fabs(bu) < PHUGE) { const double v = (bu - s) / a; if (hi >= PHUGE || v < hi - 1e-12 * (1 + fabs(hi))) { hi = v; ihi = i; shi = su; } }
             }
-            /* (7 November 2026; BRISK_SXPRE_ZFREEBND, on by default since that day; 0: off) x_j at its own upper bound when no row bounds it below that and its
+            /* (7 November 2026) x_j at its own upper bound when no row bounds it below that and its
              * lower bound is not feasible: the same reduced cost (zero), its rows basic with zero duals, x_j nonbasic, so the
              * basis keeps the reduced problem's basic columns. The largest lower bound alone made x_j basic at a value that
              * the rows' other columns decide: on a zero objective (lectsched-1, MILP: big-M rows -103 x_j <= -2 - s) a
              * fraction where its bound 1 is as good, 1,070 of the 1,338 fractional columns of the postsolved point */
-            static int zfb = -1; if (zfb < 0) { const char *e_ = getenv("BRISK_SXPRE_ZFREEBND"); zfb = !(e_ && atoi(e_) == 0); }   /* (on by default since 7 November 2026: the default route, 4 threads, 23 problem LPs 1.004, 40 development LPs 1.012, 46 rescaled copies 1.005, the iterations the same on 108 of 109; lectsched-1's root LP, MILP, fewer fractional columns, ISSUES 842); BRISK_SXPRE_ZFREEBND=0: off */
-            if (zfb && ilo >= 0 && ihi < 0 && uj < PHUGE && uj == P->u[j] && lo <= uj + 1e-9 * (1 + fabs(uj))) { x[j] = uj; cst[j] = fixstat(uj, lj, uj, P->l[j], P->u[j]); break; }
+            if (ilo >= 0 && ihi < 0 && uj < PHUGE && uj == P->u[j] && lo <= uj + 1e-9 * (1 + fabs(uj))) { x[j] = uj; cst[j] = fixstat(uj, lj, uj, P->l[j], P->u[j]); break; }
             if (lo > -PHUGE) { x[j] = lo; if (ilo < 0) cst[j] = fixstat(lo, lj, uj, P->l[j], P->u[j]); else { cst[j] = SX_BASIC; rst[ilo] = slo; } }
             else if (hi < PHUGE) { x[j] = hi; if (ihi < 0) cst[j] = fixstat(hi, lj, uj, P->l[j], P->u[j]); else { cst[j] = SX_BASIC; rst[ihi] = shi; } }
             else { x[j] = 0; cst[j] = SX_ZERO; }
@@ -2630,12 +2712,23 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
                 if (atl && zt >= -tz) act = -1;          /* at the row's lower */
                 else if (atu && zt <= tz) act = 1;       /* at the row's upper */
                 else if (atl || atu) {                   /* held by the column's own bound, if it is there */
-                    if (zt < 0 && P->u[j] < PHUGE && fabs(x[j] - P->u[j]) <= 1e-9 * (1 + fabs(P->u[j]))) cst[j] = P->l[j] == P->u[j] ? SX_FIXED : SX_UPPER;
-                    else if (zt > 0 && P->l[j] > -PHUGE && fabs(x[j] - P->l[j]) <= 1e-9 * (1 + fabs(P->l[j]))) cst[j] = P->l[j] == P->u[j] ? SX_FIXED : SX_LOWER;
+                    const int ownu = P->u[j] < PHUGE && fabs(x[j] - P->u[j]) <= 1e-9 * (1 + fabs(P->u[j]));
+                    const int ownl = P->l[j] > -PHUGE && fabs(x[j] - P->l[j]) <= 1e-9 * (1 + fabs(P->l[j]));
+                    if (zt < 0 && ownu) cst[j] = P->l[j] == P->u[j] ? SX_FIXED : SX_UPPER;
+                    else if (zt > 0 && ownl) cst[j] = P->l[j] == P->u[j] ? SX_FIXED : SX_LOWER;
+                    /* (25 November 2026) at the row's bound and at no bound of its own, with a reduced cost of the wrong
+                     * sign: another record undone later may hold the column there (a second singleton row from the other
+                     * side: piperout-08, LP). When none does, only this row can: noted, and taken up after the last
+                     * record (below) */
+                    else if (!ownl && !ownu) {
+                        if (!pdrow) { pdrow = xmalloc(sizeof(int) * ((size_t)n + 1)); for (int q = 0; q < n; q++) pdrow[q] = -1; pda = xmalloc(sizeof(double) * ((size_t)n + 1)); pdst = xmalloc(sizeof(int) * ((size_t)n + 1)); }
+                        pdrow[j] = i; pda[j] = a; pdst[j] = (fromrow & 4) ? SX_FIXED : atl == (a > 0) ? SX_LOWER : SX_UPPER;
+                    }
                 }
             }
             if (act) {
                 y[i] = zt / a;
+                { static int ybig = -1, shown = 0; static double ythr = 1e8; if (ybig < 0) { const char *e_ = getenv("BRISK_SXPRE_YBIG"); ybig = e_ != NULL; if (e_ && atof(e_) > 0) ythr = atof(e_); } if (ybig && fabs(y[i]) > ythr && shown < (ythr < 1e8 ? 60 : 6)) { shown++; fprintf(stderr, "   [singleton row %d (record %d): column %d, x %.9g, entry %g, reduced cost %.6g, act %d, bounds given [%g, %g], status of the column %d]\n", i, r, j, x[j], a, zt, act, nl, nu, cst[j]); } }
                 cst[j] = SX_BASIC;
                 /* (fixed only if the row was an equation when it was removed: an equation as read whose slack column had
                  * made it a range is at one of its bounds; "fixed" sent the slack's postsolve to the wrong bound, and on
@@ -2704,11 +2797,14 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
             }
             break; }
         case R_ROWDIFF: y[I[0]] -= D[0] * y[I[1]]; break;
+        case R_ROWSCALE: y[I[0]] *= D[0]; break;      /* (the reduced row is f times the row: its dual f times smaller) */
+        case R_TIGHTROW: if (rst[I[0]] == SX_FIXED) rst[I[0]] = I[1] == 1 ? SX_LOWER : SX_UPPER; break;      /* (the side the row was made an equation at) */
         case R_PARROW: {
             const int i = I[0], k = I[1];
             const double lam = D[0], li = D[1], ui = D[2], lk = D[3], uk = D[4];
             rowpres[k] = 1;
             int st = rst[i];
+            if (itr >= 0 && (i == itr || k == itr)) fprintf(stderr, "   [postsolve trace: parallel rows %d (kept) and %d: lambda %.6g, the kept row's sides [%.9g, %.9g], the other's [%.9g, %.9g] (as read: [%.9g, %.9g] and [%.9g, %.9g]), status %d, y %.3e]\n", i, k, lam, li, ui, lk, uk, P->rl[i], P->ru[i], P->rl[k], P->ru[k], st, y[i]);
             if (st == SX_FIXED) {
                 if (li == ui) st = -1;                                    /* row i's own equation */
                 else if (lk == uk) st = -2;                               /* row k's */
@@ -2857,6 +2953,53 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
                 cst[j] = SX_BASIC;
             }
             break; }
+        case R_SPLITDBL: {
+            /* (17 November 2026) a (s+ - s-) + b (p+ - p-) = 0 with s in this row alone: v_s = -(b / a) v_p on one side. The
+             * row's dual from the reduced costs at that point, d_j(y) = e_j - g_j y (e_j: the cost less the other rows' duals,
+             * g_j: the entry in this row): a column strictly inside its bounds is basic (d_j = 0, at most one is new); else
+             * one already basic sets y and a column with d_j(y) = 0 enters; else y at an end of the interval the columns'
+             * sides allow, and the column that set that end is basic */
+            const int i = I[0], sp = I[1], sm = I[2], pp = I[3], pm = I[4];
+            const double a = D[0], b = D[1];
+            const int *Ic = I + 5; const double *Dc = D + 6;
+            const double esp = zt_rec(P, sp, &Ic, &Dc, y, rowpres), esm = zt_rec(P, sm, &Ic, &Dc, y, rowpres);
+            const double epp = zt_rec(P, pp, &Ic, &Dc, y, rowpres), epm = zt_rec(P, pm, &Ic, &Dc, y, rowpres);
+            const double vs = -(b / a) * (x[pp] - x[pm]);
+            x[sp] = vs > 0 ? vs : 0; x[sm] = vs < 0 ? -vs : 0;
+            if (D[2] < PHUGE && x[sp] > D[2]) x[sp] = D[2];
+            if (D[3] < PHUGE && x[sm] > D[3]) x[sm] = D[3];
+            rowpres[i] = 1; rst[i] = SX_FIXED;
+            const int jv[4] = { sp, sm, pp, pm };
+            const double g[4] = { a, -a, b, -b }, e[4] = { esp, esm, epp, epm }, uu[4] = { D[2], D[3], D[4], D[5] };
+            int side[4], bas = -1, forced = -1;   /* side: -1 at 0, 1 at the upper bound, 0 inside */
+            for (int q = 0; q < 4; q++) {
+                const double v = x[jv[q]], tl = 1e-9 * (1 + (uu[q] < PHUGE ? fabs(uu[q]) : 0));
+                side[q] = v <= tl ? -1 : uu[q] < PHUGE && v >= uu[q] - tl ? 1 : 0;
+                if (q >= 2 && cst[jv[q]] == SX_BASIC) bas = q;
+                else if (side[q] == 0) forced = q;
+            }
+            double yi = 0; int nb = -1;
+            if (forced >= 0) { yi = e[forced] / g[forced]; nb = forced; }
+            else if (bas >= 0) {
+                yi = e[bas] / g[bas]; double best = PINF;
+                for (int q = 0; q < 4; q++) if (q != bas) { const double d = fabs(e[q] - g[q] * yi); if (d < best) { best = d; nb = q; } }
+            } else {
+                double lo = -PINF, hi = PINF; int qlo = -1, qhi = -1;
+                for (int q = 0; q < 4; q++) {     /* at 0: d >= 0; at the upper bound: d <= 0 */
+                    const double r = e[q] / g[q];
+                    const int up = (side[q] < 0) == (g[q] > 0);   /* y <= r */
+                    if (up) { if (r < hi) { hi = r; qhi = q; } } else { if (r > lo) { lo = r; qlo = q; } }
+                }
+                if (qlo >= 0) { yi = lo; nb = qlo; } else if (qhi >= 0) { yi = hi; nb = qhi; } else { yi = e[0] / g[0]; nb = 0; }
+            }
+            y[i] = yi;
+            for (int q = 0; q < 4; q++) {
+                const int j = jv[q];
+                if (q == nb) cst[j] = SX_BASIC;
+                else if (q >= 2 && cst[j] == SX_BASIC) continue;
+                else cst[j] = fixstat(x[j], 0, uu[q], P->l[j], P->u[j]);
+            }
+            break; }
         case R_FORCING: {
             const int i = I[0], side = I[1], cnt = I[2];
             /* y_i >= 0 at the lower side (side +1), <= 0 at the upper; each column dual feasible at its bound */
@@ -2882,11 +3025,48 @@ void sxpre_postsolve(const SxPre *P, const double *xr, const double *yr, const i
      * equation by the presolve (a row the cost makes tight, 27.7), its records' status "fixed" or the side of the equation.
      * It is at the side it has; a ranged row at the side its dual's sign says (physiciansched6-2, LP: 15 rows at the
      * wrong side, the final check 1,532 iterations) */
+    /* (25 November 2026) a ranged row is at the side its activity is at; the dual's sign decides only between two sides at
+     * the same distance. By the sign alone a dual of exactly zero named the lower side: decomp2 (LP), 98 rows in [0, 1]
+     * made equations at 1 by a cost, all with a dual of zero, came back "at the lower side" with an activity of 1, and
+     * the problem as read took 102 iterations from that basis. The activities are computed only when such a row exists */
+    /* (25 November 2026) a column left nonbasic at the bound a singleton row gave it and at none of its own, its reduced
+     * cost of the wrong sign for that bound by the solve's dual accuracy: the row holds it (the column basic, the row's dual
+     * the reduced cost over the entry, wrong by that rounding). Left as it was, the column was a nonbasic variable at no
+     * bound and the basis did not give the postsolved point: physiciansched3-3 (LP), one column at 0.5 in [0, 1] with a
+     * reduced cost of -5.7e-9, and the problem as read started from 13,800 primal infeasibilities of up to 600 (21,743
+     * iterations in 72 s without an end) */
+    if (pdrow) for (int j = 0; j < n; j++) {
+        const int i = pdrow[j];
+        if (i < 0 || cst[j] == SX_BASIC || rst[i] != SX_BASIC) continue;
+        if ((P->l[j] > -PHUGE && fabs(x[j] - P->l[j]) <= 1e-9 * (1 + fabs(P->l[j]))) || (P->u[j] < PHUGE && fabs(x[j] - P->u[j]) <= 1e-9 * (1 + fabs(P->u[j])))) continue;
+        double d = P->c[j];
+        for (int q = P->Ap[j]; q < P->Ap[j + 1]; q++) d -= P->Ax[q] * y[P->Ai[q]];
+        y[i] = d / pda[j]; cst[j] = SX_BASIC; rst[i] = pdst[j];
+    }
+    free(pdrow); free(pda); free(pdst);
+    double *axr = NULL;
+    for (int i = 0; i < m && !axr; i++) {
+        if (rst[i] == SX_BASIC || P->rl[i] == P->ru[i] || P->rl[i] <= -PHUGE || P->ru[i] >= PHUGE) continue;
+        if (rst[i] == SX_FIXED) axr = xcalloc((size_t)m + 1, sizeof(double));
+    }
+    if (axr) for (int j = 0; j < n; j++) { const double xj = x[j]; if (xj != 0) for (int q = P->Ap[j]; q < P->Ap[j + 1]; q++) axr[P->Ai[q]] += P->Ax[q] * xj; }
     for (int i = 0; i < m; i++) {
         if (rst[i] == SX_BASIC || P->rl[i] == P->ru[i]) continue;
         const int nolo = P->rl[i] <= -PHUGE, noup = P->ru[i] >= PHUGE;
-        if (rst[i] == SX_FIXED || (rst[i] == SX_LOWER && nolo) || (rst[i] == SX_UPPER && noup))
-            rst[i] = nolo ? SX_UPPER : noup ? SX_LOWER : y[i] >= 0 ? SX_LOWER : SX_UPPER;
+        if (rst[i] == SX_FIXED || (rst[i] == SX_LOWER && nolo) || (rst[i] == SX_UPPER && noup)) {
+            const double dl = axr && !nolo && !noup ? fabs(axr[i] - P->rl[i]) : 0, du = axr && !nolo && !noup ? fabs(axr[i] - P->ru[i]) : 0;
+            rst[i] = nolo ? SX_UPPER : noup ? SX_LOWER : dl < du ? SX_LOWER : du < dl ? SX_UPPER : y[i] >= 0 ? SX_LOWER : SX_UPPER;
+        }
+    }
+    free(axr);
+    /* (23 November 2026) the columns fixed because their bounds differ by less than the rows' accuracy: each at the bound its
+     * reduced cost points to (c_j - a_j' y, the problem as a minimization: negative, the upper bound) */
+    for (int k = 0; k < P->nnarrow; k++) {
+        const int j = P->narrow[k];
+        if (cst[j] != SX_LOWER && cst[j] != SX_FIXED) continue;
+        double d = P->c[j];
+        for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) d -= P->Ax[p] * y[P->Ai[p]];
+        if (d < 0) { x[j] = P->u[j]; cst[j] = SX_UPPER; } else { x[j] = P->l[j]; cst[j] = SX_LOWER; }
     }
     free(rowpres); free(rrun);
 }
@@ -3041,270 +3221,6 @@ static int lines_equitable(int k, const int *start, const int *idx, const double
     free(rep); free(a); free(b);
     return ok;
 }
-/* a key of a pair of values (as main.c's lp_bounds_key: both values' bits mixed into a finite double) */
-static double canon_key(double lo, double hi) {
-    double l = lo > -1e30 ? lo : -INFINITY, h = hi < 1e30 ? hi : INFINITY;
-    if (l == 0) l = 0;
-    if (h == 0) h = 0;
-    unsigned long long a, b; memcpy(&a, &l, 8); memcpy(&b, &h, 8);
-    unsigned long long z = (a * 0x9e3779b97f4a7c15ull) ^ ((b + 0x632be59bd9b4e019ull) * 0xbf58476d1ce4e5b9ull);
-    z ^= z >> 29; z &= 0x3fffffffffffffffull;
-    double v; memcpy(&v, &z, 8);
-    return v;
-}
-/* (7 November 2026) the problem as read on the scaling that does not depend on the input's (lpsolve.c, lp_canon_scale), its
- * values equal up to the rounding of that scaling made equal (lp_snap_values; the two sides of a row together, the two
- * bounds of a column together), for the folding check; 0 when the pattern (the signs, the zero and infinite data) has too
- * many classes or the scaling does not converge. S shares L's pattern and names; its Ax, rl (ru = rl + m), c, l (u = l + n)
- * are its own */
-static double canon_sgn(double v) { return v == 0 ? 0.0 : fabs(v) >= 1e29 ? (v > 0 ? 3.0 : -3.0) : v > 0 ? 1.0 : -1.0; }
-/* the order of doubles as unsigned keys (the sign bit flipped for positives, all bits for negatives; -0 as +0) */
-static inline unsigned long long canon_okey(double v) { if (v == 0) v = 0.0; unsigned long long u; memcpy(&u, &v, 8); return (u >> 63) ? ~u : (u | 0x8000000000000000ull); }
-/* idx (k) sorted by key (least significant byte first, stable; the passes whose byte is the same in every key skipped) */
-static void canon_radix(const unsigned long long *key, int k, int *idx) {
-    int *tmp = malloc(sizeof(int) * ((size_t)k + 1)); size_t cnt[256];
-    for (int t = 0; t < k; t++) idx[t] = t;
-    for (int sh = 0; sh < 64; sh += 8) {
-        memset(cnt, 0, sizeof cnt);
-        for (int t = 0; t < k; t++) cnt[(key[t] >> sh) & 255]++;
-        int one = 0; for (int b = 0; b < 256; b++) if (cnt[b] == (size_t)k) one = 1;
-        if (one) continue;
-        size_t s = 0; for (int b = 0; b < 256; b++) { const size_t c = cnt[b]; cnt[b] = s; s += c; }
-        for (int t = 0; t < k; t++) { const int e = idx[t]; tmp[cnt[(key[e] >> sh) & 255]++] = e; }
-        memcpy(idx, tmp, sizeof(int) * (size_t)k);
-    }
-    free(tmp);
-}
-/* group numbers of k values: sorted, a group goes on while two neighbours differ by at most tol relative (chains); zeros,
- * and values of 1e29 or more in size, by their sign. The groups number at most the values left distinct by lp_snap_values
- * at the same tol (which leaves the members of a group wider than 8 tol apart), so a count of classes on them is at most
- * the count on the snapped values */
-static unsigned long long canon_mix(unsigned long long x);
-static void canon_groups(const double *v, int k, double tol, int *gid) {
-    /* zeros group 0, +-infinite (1e29 or more) groups 1 and 2; the distinct finite nonzero values (a hash set: values repeat
-     * often) sorted and chained from 3 on, and every value given its distinct value's group */
-    int nk = 0;
-    for (int t = 0; t < k; t++) { if (v[t] == 0) gid[t] = 0; else if (v[t] >= 1e29) gid[t] = 1; else if (v[t] <= -1e29) gid[t] = 2; else nk++; }
-    if (nk == 0) return;
-    size_t cap = 16; while (cap < 2 * (size_t)nk) cap <<= 1;
-    int *slot = malloc(sizeof(int) * cap); for (size_t h = 0; h < cap; h++) slot[h] = -1;
-    double *w = malloc(sizeof(double) * ((size_t)nk + 1)); int nd = 0;
-    int *dv = malloc(sizeof(int) * ((size_t)k + 1));      /* (each value's distinct number) */
-    for (int t = 0; t < k; t++) {
-        if (v[t] == 0 || fabs(v[t]) >= 1e29) continue;
-        unsigned long long u; memcpy(&u, &v[t], 8);
-        size_t h = (size_t)(canon_mix(u) & (cap - 1));
-        while (slot[h] >= 0 && w[slot[h]] != v[t]) h = (h + 1) & (cap - 1);
-        if (slot[h] < 0) { slot[h] = nd; w[nd++] = v[t]; }
-        dv[t] = slot[h];
-    }
-    free(slot);
-    unsigned long long *key = malloc(sizeof(unsigned long long) * ((size_t)nd + 1)); int *idx = malloc(sizeof(int) * ((size_t)nd + 1)), *dg = malloc(sizeof(int) * ((size_t)nd + 1));
-    for (int q = 0; q < nd; q++) key[q] = canon_okey(w[q]);
-    canon_radix(key, nd, idx);
-    int g = 3;
-    for (int q = 0; q < nd; q++) {
-        if (q > 0) { const double x = w[idx[q - 1]], y = w[idx[q]];
-            if (!(x == y || ((x > 0) == (y > 0) && y - x <= tol * fmax(fabs(x), fabs(y))))) g++; }
-        dg[idx[q]] = g;
-    }
-    for (int t = 0; t < k; t++) if (v[t] != 0 && fabs(v[t]) < 1e29) gid[t] = dg[dv[t]];
-    free(key); free(idx); free(dg); free(w); free(dv);
-}
-/* the number of distinct values (a hash set of open addressing; the order of the values does not matter) */
-static long canon_ndistinct_u(unsigned long long *v, int k) {
-    if (k <= 0) return 0;
-    size_t cap = 16; while (cap < 2 * (size_t)k) cap <<= 1;
-    unsigned long long *hs = malloc(sizeof(unsigned long long) * cap); unsigned char *used = calloc(cap, 1);
-    long d = 0;
-    for (int t = 0; t < k; t++) {
-        size_t h = (size_t)(canon_mix(v[t]) & (cap - 1));
-        while (used[h] && hs[h] != v[t]) h = (h + 1) & (cap - 1);
-        if (!used[h]) { used[h] = 1; hs[h] = v[t]; d++; }
-    }
-    free(hs); free(used);
-    return d;
-}
-static unsigned long long canon_mix(unsigned long long x) { x += 0x9e3779b97f4a7c15ull; x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull; x = (x ^ (x >> 27)) * 0x94d049bb133111ebull; return x ^ (x >> 31); }
-/* the classes by the sides (rows) and by the costs and bounds (columns) of the data scaled by rs, cs, grouped at tol: the
- * classes the refinement starts from, or fewer (canon_groups) */
-static long canon_start_classes(const LpProb *L, const double *rs, const double *cs, double tol) {
-    const int m = L->m, n = L->n, mx = m > n ? m : n;
-    double *v = malloc(sizeof(double) * (2 * (size_t)mx + 1)); int *g = malloc(sizeof(int) * (2 * (size_t)mx + 1)), *gc = malloc(sizeof(int) * ((size_t)n + 1));
-    unsigned long long *key = malloc(sizeof(unsigned long long) * ((size_t)mx + 1));
-    for (int i = 0; i < m; i++) { v[i] = fabs(L->rl[i]) < 1e29 ? rs[i] * L->rl[i] : L->rl[i]; v[m + i] = fabs(L->ru[i]) < 1e29 ? rs[i] * L->ru[i] : L->ru[i]; }
-    canon_groups(v, 2 * m, tol, g);
-    for (int i = 0; i < m; i++) key[i] = canon_mix((unsigned long long)g[i] * 0x100000001b3ull) ^ canon_mix(~(unsigned long long)g[m + i]);
-    long ncls = canon_ndistinct_u(key, m);
-    for (int j = 0; j < n; j++) v[j] = cs[j] * L->c[j];
-    canon_groups(v, n, tol, gc);
-    for (int j = 0; j < n; j++) { v[j] = fabs(L->l[j]) < 1e29 ? L->l[j] / cs[j] : L->l[j]; v[n + j] = fabs(L->u[j]) < 1e29 ? L->u[j] / cs[j] : L->u[j]; }
-    canon_groups(v, 2 * n, tol, g);
-    for (int j = 0; j < n; j++) key[j] = canon_mix((unsigned long long)gc[j] * 0x100000001b3ull) ^ canon_mix((unsigned long long)g[j] * 0x9e3779b97f4a7c15ull + 7) ^ canon_mix(~(unsigned long long)g[n + j]);
-    ncls += canon_ndistinct_u(key, n);
-    free(v); free(g); free(gc); free(key);
-    return ncls;
-}
-/* (7 November 2026, later) a lower bound on the classes of the scaled partition from quantities that no scaling of the rows
- * and columns changes, computed from the data as given (no scaling solved): for an entry a_ij of row i and column j and a
- * finite side s_i of the row (the lower one when both are finite: the other follows from the ratio), t_ij = s_i c_j / a_ij (row
- * i multiplied by r_i and column j by d_j: (r s)(d c)/(r a d)); for a
- * column, c_j l_j, c_j u_j and l_j / u_j; for a row, rl_i / ru_i; and the ratios c_j / a_ij within a row over the row's
- * largest, s_i / a_ij within a column over the column's largest. Two rows of one class of the scaled partition have equal
- * scaled sides and, entry by entry, equal scaled entries and costs, hence the same multiset of t_ij; two columns of one
- * class likewise (and equal products). So the classes of rows keyed by their sides' signs, their ratio and the multiset of
- * their t_ij (grouped at tol), and of columns keyed by the signs of their data, the products, the ratio and their t_ij, are
- * at most the classes of any equitable partition on the scaled data: when they exceed stop (m + n), no fold. One pass over
- * the entries (n3707, LP: 10,151 such classes as its scaled sides show, found without the scaling) */
-static long canon_invariant_classes(const LpProb *L, double tol, int **codes, unsigned long long **rko, unsigned long long **cko, int lite) {
-    const int m = L->m, n = L->n, nz = L->Ap[n];
-    double tci[8] = {0}; tci[0] = omp_get_wtime();
-    double *tl = malloc(sizeof(double) * ((size_t)nz + 1)); int *gl = malloc(sizeof(int) * ((size_t)nz + 1));
-#define CI_FIN(v) ((v) != 0 && fabs(v) < 1e29)
-    if (lite) for (int k = 0; k < nz; k++) { gl[k] = 0; tl[k] = 0.0; }    /* (lite: the entries by their signs only, below) */
-    if (!lite) {
-    for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) {
-        const int i = L->Ai[k]; const double a = L->Ax[k], s = CI_FIN(L->rl[i]) ? L->rl[i] : CI_FIN(L->ru[i]) ? L->ru[i] : 0.0;   /* (the other side: the row's ratio, below) */
-        tl[k] = a != 0 && s != 0 ? s * L->c[j] / a : 0.0;
-    }
-    tci[1] = omp_get_wtime();
-    canon_groups(tl, nz, tol, gl);
-    tci[2] = omp_get_wtime();
-    /* the ratios within a row, c_j / a_ij over the row's largest (the row's scale cancels, each column's in its own term),
-     * and within a column, s_i / a_ij over the column's largest */
-    {   double *rmx = calloc((size_t)m + 1, sizeof(double)), *cmx = calloc((size_t)n + 1, sizeof(double)), *tw = malloc(sizeof(double) * ((size_t)nz + 1));
-        int *g2 = malloc(sizeof(int) * ((size_t)nz + 1));
-        for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) {
-            const int i = L->Ai[k]; const double a = L->Ax[k], s = CI_FIN(L->rl[i]) ? L->rl[i] : CI_FIN(L->ru[i]) ? L->ru[i] : 0.0;
-            if (a != 0 && L->c[j] != 0) rmx[i] = fmax(rmx[i], fabs(L->c[j] / a));
-            if (a != 0 && s != 0) cmx[j] = fmax(cmx[j], fabs(s / a));
-        }
-        for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) { const int i = L->Ai[k]; tw[k] = L->Ax[k] != 0 && L->c[j] != 0 && rmx[i] > 0 ? L->c[j] / L->Ax[k] / rmx[i] : 0.0; }
-        tci[3] = omp_get_wtime();
-        canon_groups(tw, nz, tol, g2);
-        tci[4] = omp_get_wtime();
-        for (int k = 0; k < nz; k++) gl[k] = (int)(canon_mix(((unsigned long long)gl[k] << 32) ^ (unsigned long long)g2[k]) & 0x3fffffff);
-        for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) { const int i = L->Ai[k]; const double s = CI_FIN(L->rl[i]) ? L->rl[i] : CI_FIN(L->ru[i]) ? L->ru[i] : 0.0;
-            tw[k] = L->Ax[k] != 0 && s != 0 && cmx[j] > 0 ? s / L->Ax[k] / cmx[j] : 0.0; }
-        canon_groups(tw, nz, tol, g2);
-        for (int k = 0; k < nz; k++) gl[k] = (int)(canon_mix(((unsigned long long)gl[k] << 32) ^ (unsigned long long)g2[k] ^ 0x9e37ull) & 0x3fffffff);
-        free(rmx); free(cmx); free(tw); free(g2);
-    }
-    }
-    for (int k = 0; k < nz; k++) if (L->Ax[k] < 0) gl[k] ^= 0x40000000;     /* (the entry's sign) */
-    free(tl);
-    const int mx = m > n ? m : n;
-    double *v = malloc(sizeof(double) * (3 * (size_t)mx + 1)); int *g = malloc(sizeof(int) * (3 * (size_t)mx + 1));
-    unsigned long long *rk = calloc((size_t)m + 1, sizeof(unsigned long long)), *ck = calloc((size_t)n + 1, sizeof(unsigned long long));
-    for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) {
-        const unsigned long long e = canon_mix((unsigned long long)gl[k] * 0x100000001b3ull);
-        rk[L->Ai[k]] += canon_mix(e ^ 0x51ed27ull); ck[j] += canon_mix(e ^ 0x2545f4914f6cdd1dull);
-    }
-    /* the rows' sides: signs, and the ratio */
-    for (int i = 0; i < m; i++) v[i] = CI_FIN(L->rl[i]) && CI_FIN(L->ru[i]) ? L->rl[i] / L->ru[i] : 0.0;
-    canon_groups(v, m, tol, g);
-    for (int i = 0; i < m; i++) rk[i] = canon_mix(rk[i] ^ canon_mix((unsigned long long)g[i] * 0x9e3779b97f4a7c15ull + (unsigned long long)(3 + canon_sgn(L->rl[i])) * 7 + (unsigned long long)(3 + canon_sgn(L->ru[i]))));
-    /* the columns: signs, the two products, the ratio */
-    for (int j = 0; j < n; j++) { v[j] = CI_FIN(L->l[j]) ? L->c[j] * L->l[j] : 0.0; v[n + j] = CI_FIN(L->u[j]) ? L->c[j] * L->u[j] : 0.0; v[2 * n + j] = CI_FIN(L->l[j]) && CI_FIN(L->u[j]) ? L->l[j] / L->u[j] : 0.0; }
-    canon_groups(v, 3 * n, tol, g);
-    for (int j = 0; j < n; j++) ck[j] = canon_mix(ck[j] ^ canon_mix((unsigned long long)g[j] * 0x100000001b3ull) ^ canon_mix((unsigned long long)g[n + j] * 0x9e3779b97f4a7c15ull + 1)
-                                              ^ canon_mix((unsigned long long)g[2 * n + j] * 0xbf58476d1ce4e5b9ull + 2) ^ (unsigned long long)((3 + canon_sgn(L->c[j])) * 49 + (3 + canon_sgn(L->l[j])) * 7 + (3 + canon_sgn(L->u[j]))));
-#undef CI_FIN
-    free(v); free(g);
-    const long ncls = canon_ndistinct_u(rk, m) + canon_ndistinct_u(ck, n);
-    if (getenv("BRISK_LPFOLDPROF") && !lite) printf("[invariant classes: values %.3f, their grouping %.3f, the ratios %.3f, their grouping %.3f, the rest %.3f s]\n", tci[1] - tci[0], tci[2] - tci[1], tci[3] - tci[2], tci[4] - tci[3], omp_get_wtime() - tci[4]);
-    if (codes) *codes = gl; else free(gl);
-    if (rko) *rko = rk; else free(rk);
-    if (cko) *cko = ck; else free(ck);
-    return ncls;
-}
-/* (7 November 2026, later) the checks in order, each a necessary condition for a fold: (1) the classes by the quantities no
- * scaling changes (canon_invariant_classes: one pass over the entries, no scaling solved), then the refinement started from
- * them with the entries labelled by theirs (it refines the partition of the pattern, the signs and the zero and infinite
- * data, which the scaled partition refines too, and it is itself coarser than the scaled partition); (2) the scaling, and the
- * classes the refinement would start from (the scaled sides, costs and bounds, grouped: canon_start_classes); then the
- * scaled problem is built.
- * (A loose scaling first, the conjugate gradient method to 1e-3, was tried as a cheaper rejection and dropped: its factors
- * are 1e-2 to 1e-1 off in their logarithms, the grouping it needs merges the scaled sides into a few dozen groups, 72
- * against 10,151 on n3707 (LP), and it rejects nothing.) Every step is sequential and in a fixed order: the decision does
- * not depend on the threads. */
-static int canon_core(const LpProb *L, LpProb *S, double **rso, double **cso, double stop, int verbose) {
-    const int m = L->m, n = L->n, nz = L->Ap[n];
-    const double t0 = omp_get_wtime();
-    const double tol = getenv("BRISK_LPFOLDSCALETOL") ? atof(getenv("BRISK_LPFOLDSCALETOL")) : 1e-9;
-    /* (7 November 2026, evening; BRISK_LPFOLDSCALELITE=1, off) the cheapest refinement first: the rows and columns keyed by
-     * their own scale-free data (the sides' ratio, the products and ratio of cost and bounds, the signs) and the entries by
-     * their signs alone, a refinement that the full one below refines; the entries' scale-free values (three groupings of all
-     * the entries) only when it leaves enough classes (square47, LP, 27 million entries: those values 2.0 s, which delayed
-     * the interior-point method behind the dual simplex method beside it) */
-    static int fcost = -1; if (fcost < 0) fcost = getenv("BRISK_LPFOLDSCALELITE") && atoi(getenv("BRISK_LPFOLDSCALELITE")) > 0;
-    for (int lite = fcost ? 1 : 0; lite >= 0; lite--) {   int *code = NULL; unsigned long long *rk = NULL, *ck = NULL;
-        const long nci = canon_invariant_classes(L, tol, &code, &rk, &ck, lite);
-        if (verbose) printf("   [the folding on the scaled data: %ld classes by the quantities no scaling changes (%.4fs)]\n", nci, omp_get_wtime() - t0);
-        if ((double)nci > stop * ((double)m + n)) { free(code); free(rk); free(ck); return 0; }
-        /* the refinement from them: the entries labelled by their codes (sign included), the rows and columns started from
-         * their keys; it refines the partition of the pattern (signs, zero and infinite data), and every class of the
-         * scaled partition lies within one of its classes */
-        double *sx = malloc(sizeof(double) * ((size_t)nz + 1)), *hb = malloc(sizeof(double) * ((size_t)m + 1)), *hc = malloc(sizeof(double) * ((size_t)n + 1));
-        int *rcl = malloc(sizeof(int) * ((size_t)m + 1)), *ccl = malloc(sizeof(int) * ((size_t)n + 1)), nr = m, nc = n;
-        for (int k = 0; k < nz; k++) sx[k] = (double)(code[k] + 1);
-        for (int i = 0; i < m; i++) hb[i] = (double)(rk[i] >> 12);
-        for (int j = 0; j < n; j++) hc[j] = (double)(ck[j] >> 12);
-        free(code); free(rk); free(ck);
-        const int f = lp_fold_partition_stop(m, n, 0, L->Ap, L->Ai, sx, hb, hc, NULL, rcl, ccl, &nr, &nc, stop);
-        free(sx); free(hb); free(hc); free(rcl); free(ccl);
-        if (verbose) printf("   [the folding on the scaled data: their refinement%s %d row and %d column classes (%.4fs)]\n", lite ? " (the entries by their signs)" : "", f ? nr : m, f ? nc : n, omp_get_wtime() - t0);
-        if (!(f && (double)nr + nc <= stop * ((double)m + n))) return 0;
-    }
-    double *rs = malloc(sizeof(double) * ((size_t)m + 1)), *cs = malloc(sizeof(double) * ((size_t)n + 1));
-    int its = 0; double rr = 0;
-    const int ok = lp_canon_scale(m, n, L->Ap, L->Ai, L->Ax, L->rl, L->ru, L->c, L->l, L->u, rs, cs, &its, &rr);
-    if (verbose) printf("   [the folding on the scaled data: the scaling %d conjugate gradient steps, relative residual %.1e (%.4fs)]\n", its, rr, omp_get_wtime() - t0);
-    if (!ok) { free(rs); free(cs); return 0; }
-    {   const long ncls = canon_start_classes(L, rs, cs, tol);
-        if (verbose) printf("   [the folding on the scaled data: %ld classes by the scaled sides, costs and bounds (%.4fs)]\n", ncls, omp_get_wtime() - t0);
-        if ((double)ncls > stop * ((double)m + n)) { free(rs); free(cs); return 0; }
-    }
-    *S = *L;
-    S->Ax = malloc(sizeof(double) * ((size_t)nz + 1)); S->rl = malloc(sizeof(double) * (2 * (size_t)m + 1)); S->c = malloc(sizeof(double) * ((size_t)n + 1)); S->l = malloc(sizeof(double) * (2 * (size_t)n + 1));
-    S->ru = S->rl + m; S->u = S->l + n;
-    for (int i = 0; i < m; i++) { S->rl[i] = fabs(L->rl[i]) < 1e29 ? rs[i] * L->rl[i] : L->rl[i]; S->ru[i] = fabs(L->ru[i]) < 1e29 ? rs[i] * L->ru[i] : L->ru[i]; }
-    for (int j = 0; j < n; j++) { S->c[j] = cs[j] * L->c[j]; S->l[j] = fabs(L->l[j]) < 1e29 ? L->l[j] / cs[j] : L->l[j]; S->u[j] = fabs(L->u[j]) < 1e29 ? L->u[j] / cs[j] : L->u[j]; }
-    lp_snap_values(S->rl, 2 * m, tol); lp_snap_values(S->c, n, tol); lp_snap_values(S->l, 2 * n, tol);
-    for (int j = 0; j < n; j++) for (int k = L->Ap[j]; k < L->Ap[j + 1]; k++) S->Ax[k] = rs[L->Ai[k]] * L->Ax[k] * cs[j];
-    lp_snap_values(S->Ax, nz, tol);
-    if (rso) *rso = rs; else free(rs);
-    if (cso) *cso = cs; else free(cs);
-    return 1;
-}
-int sxpre_canon_problem(const LpProb *L, LpProb *S, double stop, int verbose) { return canon_core(L, S, NULL, NULL, stop, verbose); }
-/* (7 November 2026, later) the scaled problem computed once per problem as read and shared by the threads that ask for it
- * (main.c's folding check of the problem as read and the dual simplex jobs' sym_first): the first to ask computes it under
- * the lock, the others wait for it and take the same result. Whoever computes, the result is the same (canon_core is
- * deterministic); only the waiting depends on the schedule. A problem other than the one the object was made for (another
- * size or other data: a job's dual problem) is not served */
-void sxpre_canon_init(SxCanon *C, const LpProb *L, double stop) { memset(C, 0, sizeof *C); pthread_mutex_init(&C->mu, NULL); C->L = L; C->stop = stop; C->on = 1; }
-static int canon_same(const LpProb *a, const LpProb *b) {
-    if (a == b) return 1;
-    if (a->m != b->m || a->n != b->n || a->Ap[a->n] != b->Ap[b->n]) return 0;
-    const int m = a->m, n = a->n, nz = a->Ap[n];
-    return !memcmp(a->Ap, b->Ap, sizeof(int) * (n + 1)) && !memcmp(a->Ai, b->Ai, sizeof(int) * nz) && !memcmp(a->Ax, b->Ax, sizeof(double) * nz)
-        && !memcmp(a->rl, b->rl, sizeof(double) * m) && !memcmp(a->ru, b->ru, sizeof(double) * m) && !memcmp(a->c, b->c, sizeof(double) * n)
-        && !memcmp(a->l, b->l, sizeof(double) * n) && !memcmp(a->u, b->u, sizeof(double) * n);
-}
-int sxpre_canon_get(SxCanon *C, const LpProb *L, const LpProb **S, const double **rs, const double **cs, int verbose) {
-    if (!C || !C->on || !canon_same(C->L, L)) return -1;     /* (-1: not served; the caller computes its own) */
-    pthread_mutex_lock(&C->mu);
-    if (!C->done) { C->ok = canon_core(C->L, &C->S, &C->rs, &C->cs, C->stop, verbose); C->done = 1; }
-    pthread_mutex_unlock(&C->mu);
-    if (C->ok) { if (S) *S = &C->S; if (rs) *rs = C->rs; if (cs) *cs = C->cs; }
-    return C->ok;
-}
-void sxpre_canon_free(SxCanon *C) {
-    if (!C || !C->on) return;
-    if (C->ok) { free(C->S.Ax); free(C->S.rl); free(C->S.c); free(C->S.l); free(C->rs); free(C->cs); }
-    pthread_mutex_destroy(&C->mu); C->on = 0;
-}
 /* the classes of one side (rows or columns): sizes, the key every member had when the class was formed, and the lines
  * whose class changed in the last split */
 typedef struct { int ncls, cap; int *size; unsigned long long *key; int *cnt; int *chg, nchg; } Refine;
@@ -3316,28 +3232,19 @@ static void ref_init(Refine *R, int k, const unsigned long long *key) {
     if (k > 0) { R->size[0] = k; R->key[0] = 0x5bd1e995ULL; }   /* (a key no line has: the first split moves all) */
 }
 static void ref_free(Refine *R) { free(R->size); free(R->key); free(R->cnt); free(R->chg); }
-static _Thread_local const int *g_rcls; static _Thread_local const unsigned long long *g_rkey;   /* (per thread, ISSUES 454) */
-static int cmp_aff(const void *a, const void *b) {
-    const int i = *(const int *)a, j = *(const int *)b;
-    if (g_rcls[i] != g_rcls[j]) return g_rcls[i] < g_rcls[j] ? -1 : 1;
-    if (g_rkey[i] != g_rkey[j]) return g_rkey[i] < g_rkey[j] ? -1 : 1;
-    return i < j ? -1 : i > j;
-}
 /* split the classes of the touched lines (a, na; their keys already new): in a class, the touched lines whose key is the
  * class' key stay, the others form new classes by key; when every member of a class is touched and none has its key,
  * the first group keeps the class */
 static void ref_split(Refine *R, int *cls, const unsigned long long *key, int *a, int na) {
     R->nchg = 0;
     if (na == 0) return;
-    static int oldsort = -1; if (oldsort < 0) oldsort = getenv("BRISK_SXSYMQSORT") != NULL;   /* (the qsort as before) */
-    if (oldsort) { g_rcls = cls; g_rkey = key; qsort(a, na, sizeof(int), cmp_aff); }
-    else {
+    {
         RefKey *v = xmalloc(sizeof(RefKey) * (size_t)na);
         for (int t = 0; t < na; t++) {
             const unsigned i = (unsigned)a[t]; const unsigned long long k = key[i];
             v[t].a = ((unsigned long long)(unsigned)cls[i] << 32) | (k >> 32); v[t].b = (k << 32) | i;
         }
-        rk_sort(v, na);
+        rk_sort_long(v, na);
         for (int t = 0; t < na; t++) a[t] = (int)(unsigned)(v[t].b & 0xffffffffULL);
         free(v);
     }
@@ -3349,8 +3256,7 @@ static void ref_split(Refine *R, int *cls, const unsigned long long *key, int *a
         const int all = R->cnt[c] == R->size[c];
         /* (23 October 2026) when every member is touched, the largest group keeps c (Hopcroft's rule: only the lines
          * that move are propagated, the smaller parts); otherwise the members not touched keep it with its key */
-        static int large = -1; if (large < 0) large = !(getenv("BRISK_SXSYMLARGE") && atoi(getenv("BRISK_SXSYMLARGE")) == 0);
-        if (all && large) {
+        if (all) {
             int best = -1; unsigned long long kb = 0;
             for (int g = t; g < e; ) {
                 int h = g; while (h < e && key[a[h]] == key[a[g]]) h++;
@@ -3380,9 +3286,65 @@ static void ref_split(Refine *R, int *cls, const unsigned long long *key, int *a
         t = e;
     }
 }
+/* (23 November 2026, a test: BRISK_SXSYMTOL=tol) values that differ by rounding made equal before the classes are sought
+ * (lp_snap_values, lpsolve.c): data written to a file with ten digits can differ in the last one between lines that are images
+ * of each other (cont1 and cont11, LPs: right-hand sides 0.0164419597 and 0.0164419598 at symmetric grid points; with the
+ * values compared exactly no class has two members, with these made equal the classes are 15,350 x 5,151 of 120,395 x
+ * 40,398). The classes are those of the data so changed, the problem on the classes takes the values as given (V): its
+ * solution carried back is a point of the problem within that rounding, and the crossover and the simplex method that
+ * follow work on the problem as given */
+static double *dcopy(const double *v, long n) { double *w = xmalloc(sizeof(double) * (size_t)(n + 1)); memcpy(w, v, sizeof(double) * (size_t)n); return w; }
+static int sym_core0(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget, const LpProb *V, double maxcls, int *stopped, int *exact);
 static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget, const LpProb *V, double maxcls) {
+    /* (1 December 2026) One search in the usual case. The classes of the data as given are wanted first, and those of the
+     * data with the values that differ by rounding made equal only when the former cannot be used; the two searches ran
+     * in that order, so an LP without classes paid for both (dlr1, LP: 0.44 s twice on the presolved problem and 2.0 s
+     * twice on the problem as read). The search on the changed data now runs first: its classes are unions of the classes
+     * of the data as given at every round (equal values stay equal), so when it ends without classes that can be used
+     * (too many, or none with two members) the data as given have none either, and that is the end. When it finds classes,
+     * they are tested on the data as given (the lines of a class the same, entry by entry): if they pass they are the
+     * classes of the data as given (the coarsest partition of the changed data, which the data as given cannot coarsen);
+     * if not, the data as given are searched as before and their classes preferred. A search stopped by its budget says
+     * nothing about the other, which then runs as before. */
+    const double symtol = lp_snap_tol();
+    if (symtol <= 0 || V || A0->m == 0 || A0->n == 0) {
+        const int r0 = sym_core0(A0, Q, out, verbose, budget, V, maxcls, NULL, NULL);
+        if (getenv("BRISK_SXSYM_EXIT")) { fflush(stdout); exit(0); }   /* (a diagnostic: stop after the search for classes) */
+        return r0; }
+    const int m = A0->m, n = A0->n; const long nz = A0->Ap[n];
+    LpProb S = *A0;
+    S.rl = dcopy(A0->rl, m); S.ru = dcopy(A0->ru, m); S.c = dcopy(A0->c, n); S.l = dcopy(A0->l, n); S.u = dcopy(A0->u, n); S.Ax = dcopy(A0->Ax, nz);
+    /* (the two sides of the rows together, and the two bounds of the columns: an equation's sides stay equal) */
+    double *w = xmalloc(sizeof(double) * (size_t)(2 * (m > n ? m : n) + 1));
+    long moved = 0;
+    memcpy(w, S.rl, sizeof(double) * (size_t)m); memcpy(w + m, S.ru, sizeof(double) * (size_t)m); moved += lp_snap_values(w, 2L * m, symtol); memcpy(S.rl, w, sizeof(double) * (size_t)m); memcpy(S.ru, w + m, sizeof(double) * (size_t)m);
+    memcpy(w, S.l, sizeof(double) * (size_t)n); memcpy(w + n, S.u, sizeof(double) * (size_t)n); moved += lp_snap_values(w, 2L * n, symtol); memcpy(S.l, w, sizeof(double) * (size_t)n); memcpy(S.u, w + n, sizeof(double) * (size_t)n);
+    free(w);
+    moved += lp_snap_values(S.c, n, symtol); moved += lp_snap_values(S.Ax, nz, symtol);
+    int r;
+    if (!moved) r = sym_core0(A0, Q, out, verbose, budget, NULL, maxcls, NULL, NULL);
+    else {
+        int stopped = 0, exact = 0;
+        r = sym_core0(&S, Q, out, verbose, budget, A0, maxcls, &stopped, &exact);
+        if (((r && !exact) || (!r && stopped)) && !SXPRE_STOPPED()) {      /* the data as given, whose classes come first */
+            LpProb Q0; SxSym *M0 = NULL;
+            if (sym_core0(A0, &Q0, &M0, verbose, budget, NULL, maxcls, NULL, NULL)) {
+                if (r) { lp_free(Q); sxpre_sym_free(*out); }
+                *Q = Q0; *out = M0; r = 1; exact = 1;
+            }
+        }
+        if (verbose && r && !exact) printf("symmetry: the classes are those of the data with %ld values that differ by rounding (at most %.0e) made equal\n", moved, symtol);
+        if (getenv("BRISK_SXSYMDBG")) fprintf(stderr, "[symmetry snap: %ld values made equal, %d x %d, used %d (the classes of the data as given: %d)]\n", moved, m, n, r, exact);
+    }
+    free(S.rl); free(S.ru); free(S.c); free(S.l); free(S.u); free(S.Ax);
+    if (getenv("BRISK_SXSYM_EXIT")) { fflush(stdout); exit(0); }
+    return r;
+}
+static int sym_core0(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget, const LpProb *V, double maxcls, int *stopped, int *exact) {
     const int m = A0->m, n = A0->n;
     *out = NULL;
+    if (stopped) *stopped = 0;
+    if (exact) *exact = 0;
     if (m == 0 || n == 0) return 0;
     const double tsym0_ = verbose ? omp_get_wtime() : 0;   /* (12 November 2026: the search's time in its verbose line) */
     const int nz = A0->Ap[n];
@@ -3390,7 +3352,14 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
     unsigned long long *rk = xmalloc(sizeof(unsigned long long) * (m + 1)), *ck = xmalloc(sizeof(unsigned long long) * (n + 1));
     for (int i = 0; i < m; i++) rk[i] = mix64(dbits(A0->rl[i]) ^ mix64(dbits(A0->ru[i])));
     for (int j = 0; j < n; j++) ck[j] = mix64(dbits(A0->c[j]) ^ mix64(dbits(A0->l[j]) ^ mix64(dbits(A0->u[j]))));
-    const double ratio = getenv("BRISK_SXSYM") ? atof(getenv("BRISK_SXSYM")) : 0.7;   /* (experiments) */
+    /* (2 December 2026) the classes are used up to 0.8 of the problem's rows and columns (0.7 before; BRISK_SXSYM=r: another
+     * limit, a test). Between 0.7 and 0.8 the problem on the classes still pays: tpl-tub-ws1617 (LP of Mittelmann's set; classes
+     * 0.74 of the size) 99.2 -> 60.0 s on a benchmarker's host and 87.8 -> 53.0 s here, its sibling tpl-tub-ss16 (LP of
+     * MIPLIB 2017, not used in development; 0.72) 73.8 -> 37.3 s (287,427 -> 136,374 pushes of the crossover); the 76 LPs
+     * of the development scan with classes between 0.7 and 0.9: no status changed, 0.973 of the time on the 14 that use
+     * classes in some arm, the others within the spread of single runs. At 0.9 s82 (LP) lost 25 % and neos-2075418-temuka
+     * (LP) 52 % (bench/lp_fable/bm1/symlimit_1202 on lp-bench-1; bench/lp_fable/sym/sibling_1202) */
+    const double ratio = getenv("BRISK_SXSYM") ? atof(getenv("BRISK_SXSYM")) : 0.8;
     /* the refinement, incremental: a line's key is recomputed only when the class of one of its neighbours changed,
      * and only the classes holding such lines are split (their other members keep the class' key) */
     Refine Rr, Rc;
@@ -3400,15 +3369,17 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
     int rounds = 0;
     /* the classes by the data: every line touched */
     for (int i = 0; i < m; i++) alist[i] = i;
+    const int sdbg_ = getenv("BRISK_SXSYMDBG") != NULL; double ts_ = omp_get_wtime();
+    #define SYM_T(what) do { if (sdbg_) { const double t_ = omp_get_wtime(); fprintf(stderr, "  [symmetry: %s %.3f s]\n", what, t_ - ts_); ts_ = t_; } } while (0)
+    SYM_T("the keys of the data");
     ref_split(&Rr, rc, rk, alist, m);
     for (int j = 0; j < n; j++) alist[j] = j;
     ref_split(&Rc, cc, ck, alist, n);
+    SYM_T("the classes by the data");
     /* (23 October 2026) the refinement only splits classes: when the classes by the data alone are already too many,
      * nothing of use can follow (lp_transport_1000, LP, 1,000,000 columns of distinct costs: 0.5 s for the rounds, twice
      * since the problem as read is tried too, sym_first) */
-    /* (12 November 2026) the caller's limit on the classes (below), off with BRISK_SXSYMCAP=0 */
-    static int capon = -1; if (capon < 0) { const char *e_ = getenv("BRISK_SXSYMCAP"); capon = !(e_ && atoi(e_) == 0); }
-    if (!capon) maxcls = 0;
+    /* (12 November 2026) the caller's limit on the classes (below) */
     if ((double)(Rr.ncls + Rc.ncls) > ratio * (m + n) || (maxcls > 0 && (double)(Rr.ncls + Rc.ncls) > maxcls)) {
         if (verbose) printf("symmetry: %d x %d in classes %d x %d by the data (not used)\n", m, n, Rr.ncls, Rc.ncls);
         ref_free(&Rr); ref_free(&Rc); free(alist); free(amark); free(rc); free(cc); free(rk); free(ck);
@@ -3421,6 +3392,7 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
     { int *f = xmalloc(sizeof(int) * (m + 1)); memcpy(f, rp, sizeof(int) * m);
       for (int j = 0; j < n; j++) for (int p = A0->Ap[j]; p < A0->Ap[j + 1]; p++) { const int q = f[A0->Ai[p]]++; ri[q] = j; rv[q] = A0->Ax[p]; }
       free(f); }
+    SYM_T("the matrix by rows");
     int first = 1, overbudget = 0, capped = 0; double work = 0;
     for (;;) {
         rounds++;
@@ -3430,12 +3402,15 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
         else for (int t = 0; t < Rc.nchg; t++) { const int j = Rc.chg[t]; for (int p = A0->Ap[j]; p < A0->Ap[j + 1]; p++) { const int i = A0->Ai[p]; if (!amark[i]) { amark[i] = 1; alist[na++] = i; } } }
         for (int t = 0; t < na; t++) { const int i = alist[t]; amark[i] = 0; unsigned long long h = 0; for (int p = rp[i]; p < rp[i + 1]; p++) h += mix64(((unsigned long long)cc[ri[p]] << 32) ^ mix64(dbits(rv[p]))); rk[i] = h; work += rp[i + 1] - rp[i] + 1; }
         ref_split(&Rr, rc, rk, alist, na);
+        SYM_T("the rows' keys and classes");
         /* columns next to rows that changed class */
         na = 0;
         if (first) { for (int j = 0; j < n; j++) alist[na++] = j; }
         else for (int t = 0; t < Rr.nchg; t++) { const int i = Rr.chg[t]; for (int p = rp[i]; p < rp[i + 1]; p++) { const int j = ri[p]; if (!amark[j]) { amark[j] = 1; alist[na++] = j; } } }
         for (int t = 0; t < na; t++) { const int j = alist[t]; amark[j] = 0; unsigned long long h = 0; for (int p = A0->Ap[j]; p < A0->Ap[j + 1]; p++) h += mix64(((unsigned long long)rc[A0->Ai[p]] << 32) ^ mix64(dbits(A0->Ax[p]))); ck[j] = h; work += A0->Ap[j + 1] - A0->Ap[j] + 1; }
+        if (sdbg_) { const double t_ = omp_get_wtime(); fprintf(stderr, "  [symmetry: the columns' keys %.3f s]\n", t_ - ts_); ts_ = t_; }
         ref_split(&Rc, cc, ck, alist, na);
+        SYM_T("the columns' classes");
         first = 0;
         if (getenv("BRISK_SXSYMDBG")) fprintf(stderr, "  [symmetry round %d: %d + %d classes of %d + %d (%.3f of the size; caps %.0f, %.0f), %.3f s]\n", rounds, Rr.ncls, Rc.ncls, m, n, (double)(Rr.ncls + Rc.ncls) / (m + n), ratio * (m + n), maxcls, omp_get_wtime() - tsym0_);
         if (Rc.nchg == 0) break;     /* (the rows were refined against these column classes: stable) */
@@ -3451,6 +3426,7 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
     int nr = Rr.ncls, nc = Rc.ncls;
     ref_free(&Rr); ref_free(&Rc); free(alist); free(amark);
     int use = !overbudget && !capped && (double)(nr + nc) <= ratio * (m + n) && (nr < m || nc < n);
+    if (stopped) *stopped = overbudget;
     if (use) {
         const int e1 = lines_equitable(m, rp, ri, rv, rc, cc, nr), e2 = lines_equitable(n, A0->Ap, A0->Ai, A0->Ax, cc, rc, nc);
         if (getenv("SXDBG")) printf("symmetry check: rows %d columns %d\n", e1, e2);
@@ -3463,6 +3439,20 @@ static int sym_core(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, doubl
         for (int i = 0; i < m && use; i++) { const int r = rr[rc[i]]; if (r < 0) rr[rc[i]] = i; else if (A0->rl[i] != A0->rl[r] || A0->ru[i] != A0->ru[r]) use = 0; }
         for (int j = 0; j < n && use; j++) { const int r = cr[cc[j]]; if (r < 0) cr[cc[j]] = j; else if (A0->c[j] != A0->c[r] || A0->l[j] != A0->l[r] || A0->u[j] != A0->u[r]) use = 0; }
         free(rr); free(cr);
+    }
+    if (use && exact && V && V != A0) {      /* are these the classes of the data V too? The lines of each class the same in V, entry by entry */
+        double *rvv = xmalloc(sizeof(double) * (nz + 1)); int *f = xmalloc(sizeof(int) * (m + 1)); memcpy(f, rp, sizeof(int) * m);
+        for (int j = 0; j < n; j++) for (int p = V->Ap[j]; p < V->Ap[j + 1]; p++) rvv[f[V->Ai[p]]++] = V->Ax[p];
+        free(f);
+        int ex = lines_equitable(m, rp, ri, rvv, rc, cc, nr) && lines_equitable(n, V->Ap, V->Ai, V->Ax, cc, rc, nc);
+        free(rvv);
+        int *rr = xmalloc(sizeof(int) * (nr + 1)), *cr = xmalloc(sizeof(int) * (nc + 1));
+        for (int c = 0; c < nr; c++) rr[c] = -1;
+        for (int c = 0; c < nc; c++) cr[c] = -1;
+        for (int i = 0; i < m && ex; i++) { const int r = rr[rc[i]]; if (r < 0) rr[rc[i]] = i; else if (V->rl[i] != V->rl[r] || V->ru[i] != V->ru[r]) ex = 0; }
+        for (int j = 0; j < n && ex; j++) { const int r = cr[cc[j]]; if (r < 0) cr[cc[j]] = j; else if (V->c[j] != V->c[r] || V->l[j] != V->l[r] || V->u[j] != V->u[r]) ex = 0; }
+        free(rr); free(cr);
+        *exact = ex;
     }
     if (verbose) printf("symmetry: %d x %d in classes %d x %d after %d rounds%s (%.3f s)\n", m, n, nr, nc, rounds, use ? "" : " (not used)", omp_get_wtime() - tsym0_);
     if (use) {
@@ -3523,42 +3513,5 @@ void sxpre_sym_lift(const SxSym *M, const double *xq, const double *yq, double *
     free(sz);
 }
 void sxpre_sym_free(SxSym *M) { if (!M) return; free(M->rcls); free(M->ccls); free(M->rs); free(M->cs); free(M); }
-/* (7 November 2026) BRISK_LPFOLDSCALE=1: when the data as given have no symmetry of use, the partition of the data on the
- * scaling that does not depend on the input's (sxpre_canon_problem; lpsolve.c, lp_canon_scale): the problem on the classes
- * is then that of the scaled data, and its point is carried back through the scaling (x_j = cs_j x~_j, y_i = rs_i y~_i).
- * Tried on the problem as read only (sym_first), after sxpre_symmetry finds nothing there */
 int sxpre_symmetry(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget) { return sym_core(A0, Q, out, verbose, budget, NULL, 0); }
 int sxpre_symmetry_cap(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget, double maxcls) { return sym_core(A0, Q, out, verbose, budget, NULL, maxcls); }
-int sxpre_symmetry_canon(const LpProb *A0, LpProb *Q, SxSym **out, int verbose, double budget, SxCanon *shared) {
-    static int fsc = -1; if (fsc < 0) fsc = getenv("BRISK_LPFOLDSCALE") && atoi(getenv("BRISK_LPFOLDSCALE")) > 0;
-    if (!fsc || A0->m == 0 || A0->n == 0 || SXPRE_STOPPED()) return 0;
-    const double ratio = getenv("BRISK_SXSYM") ? atof(getenv("BRISK_SXSYM")) : 0.7;
-    const int m = A0->m, n = A0->n;
-    const LpProb *Sp = NULL; const double *rs0 = NULL, *cs0 = NULL;
-    LpProb S; double *rso = NULL, *cso = NULL;
-    const int g = sxpre_canon_get(shared, A0, &Sp, &rs0, &cs0, verbose && getenv("BRISK_LPDBG"));
-    if (g < 0) { if (!canon_core(A0, &S, &rso, &cso, fmin(ratio, 0.5), verbose && getenv("BRISK_LPDBG"))) return 0; Sp = &S; rs0 = rso; cs0 = cso; }
-    else if (g == 0) return 0;
-    /* (7 November 2026, evening; BRISK_LPFOLDSCALEQV=1, off) the problem on the classes from the scaled values before the
-     * grouping (sym_core's V) */
-    static int fqv = -1; if (fqv < 0) fqv = getenv("BRISK_LPFOLDSCALEQV") && atoi(getenv("BRISK_LPFOLDSCALEQV")) > 0;
-    LpProb U; int hasu = 0;
-    if (fqv) {
-        U = *A0; const int nz = A0->Ap[n]; hasu = 1;
-        U.Ax = xmalloc(sizeof(double) * (nz + 1)); U.rl = xmalloc(sizeof(double) * (2 * m + 1)); U.ru = U.rl + m; U.c = xmalloc(sizeof(double) * (n + 1)); U.l = xmalloc(sizeof(double) * (2 * n + 1)); U.u = U.l + n;
-        for (int j = 0; j < n; j++) for (int k = A0->Ap[j]; k < A0->Ap[j + 1]; k++) U.Ax[k] = rs0[A0->Ai[k]] * A0->Ax[k] * cs0[j];
-        for (int i = 0; i < m; i++) { U.rl[i] = fabs(A0->rl[i]) < 1e29 ? rs0[i] * A0->rl[i] : A0->rl[i]; U.ru[i] = fabs(A0->ru[i]) < 1e29 ? rs0[i] * A0->ru[i] : A0->ru[i]; }
-        for (int j = 0; j < n; j++) { U.c[j] = cs0[j] * A0->c[j]; U.l[j] = fabs(A0->l[j]) < 1e29 ? A0->l[j] / cs0[j] : A0->l[j]; U.u[j] = fabs(A0->u[j]) < 1e29 ? A0->u[j] / cs0[j] : A0->u[j]; }
-    }
-    const int r = sym_core(Sp, Q, out, verbose, budget, hasu ? &U : NULL, 0);
-    if (hasu) { free(U.Ax); free(U.rl); free(U.c); free(U.l); }
-    if (r) {
-        double *rs = xmalloc(sizeof(double) * (m + 1)), *cs = xmalloc(sizeof(double) * (n + 1));
-        memcpy(rs, rs0, sizeof(double) * m); memcpy(cs, cs0, sizeof(double) * n);
-        (*out)->rs = rs; (*out)->cs = cs;
-        snprintf(Q->name, sizeof Q->name, "classes (scaled)");
-        if (verbose) printf("symmetry: on the scaled data%s\n", g > 0 ? " (shared with the folding check of the problem as read)" : "");
-    }
-    if (g < 0) { free(S.Ax); free(S.rl); free(S.c); free(S.l); free(rso); free(cso); }
-    return r;
-}

@@ -292,11 +292,6 @@ static int psd_nullspace_tol(const SpSym *A, int n, int smax, double zrel, doubl
         else k++;
         if (fabs(ev[i]) > ztol) nzmin = fmin(nzmin, fabs(ev[i])); else zmax = fmax(zmax, fabs(ev[i]));
     }
-    if (gapf > 0 && getenv("BRISK_CFDBG")) {
-        printf("   [clique face eigen test: order %d, emax %.3e, zero %d, neg %d, pos %d, smallest nonzero %.3e;", s, emax, k, neg, pos_, nzmin / emax);
-        for (int i = 0; i < s && i < 12; i++) printf(" %.2e", ev[i] / emax);
-        printf(" ...]\n");
-    }
     if (emax == 0 || (neg && pos_) || (gapf > 0 && nzmin < gapf * fmax(zmax, 1e-16 * emax))) { free(T); free(ev); return 0; }
     *sgn = neg ? -1.0 : 1.0;
     double *N = malloc(sizeof(double) * (size_t)s * (k ? k : 1));
@@ -454,8 +449,7 @@ static int ex_update(double old, double vi, double vj, double d, double *out) {
 }
 static int psd_terms(const SpSym *A, int n, int smax, double *sgn, PsdTerms *out) {
     const int s = A->nr;
-    static int off = -1; if (off < 0) { const char *e = getenv("BRISK_FRTERMS"); off = e && atoi(e) == 0; }
-    if (s < 2 || s > smax || off) return 0;
+    if (s < 2 || s > smax) return 0;
     if (!semidef_quick(A, n)) return 0;
     int *pos = malloc(sizeof(int) * n);
     for (int i = 0; i < n; i++) pos[i] = -1;
@@ -824,9 +818,9 @@ static int lf_exact_face(const Problem *P, const Block *B, const int *rt, int nr
         if (ct[a] < 1e-12 * cm || d[a] == 0) { pn[a] = 0; qd[a] = 1; ex[a] = 0; continue; }
         const double fr = frexp(d[a], &ex[a]);           /* d_a = fr 2^ex, |fr| in [1/2, 1) */
         qd[a] = lf_rat(fr, 4096, 1e-9, &pn[a]);
-        if (!qd[a]) { ok = 0; if (getenv("BRISK_LFDBG")) printf("   [lifted face: d_%d = %.17g has no small rational]\n", a, d[a]); break; }
+        if (!qd[a]) { ok = 0; break; }
         const long g = lf_gcd(Q, qd[a]); Q = Q / g * qd[a];
-        if (Q > (1L << 24)) { ok = 0; if (getenv("BRISK_LFDBG")) printf("   [lifted face: common denominator above 2^24]\n"); }
+        if (Q > (1L << 24)) { ok = 0; }
     }
     free(ct);
     if (ok) {
@@ -838,7 +832,7 @@ static int lf_exact_face(const Problem *P, const Block *B, const int *rt, int nr
             Pa[a] = ldexp((double)iv, ex[a]);
         }
         LfExp bd = { 0 }; for (int a = 0; a < nr; a++) lfx_addprod(&bd, Pa[a], P->b[B->con[rt[a]]]);
-        if (lfx_sign(&bd) != 0) { ok = 0; if (getenv("BRISK_LFDBG")) printf("   [lifted face: b'd = %.3e exactly nonzero (Q %ld)]\n", bd.n ? bd.v[bd.n - 1] : 0.0, Q); }
+        if (lfx_sign(&bd) != 0) { ok = 0; }
         free(bd.v);
         const long npos = (long)s * (s + 1) / 2;
         LfExp *W = ok ? calloc((size_t)npos, sizeof(LfExp)) : NULL;
@@ -852,13 +846,13 @@ static int lf_exact_face(const Problem *P, const Block *B, const int *rt, int nr
             int ph = pos[h]; double best = -1;
             for (int q = 0; q < s; q++) { const LfExp *Wq = &W[LF_Q(q, q)]; const double x = Wq->n ? Wq->v[Wq->n - 1] : 0.0; if (x > best) { best = x; ph = q; } }
             const LfExp *Whh = &W[LF_Q(ph, ph)];
-            if (lfx_sign(Whh) <= 0) { ok = 0; if (getenv("BRISK_LFDBG")) printf("   [lifted face: W_hh not positive]\n"); }
+            if (lfx_sign(Whh) <= 0) { ok = 0; }
             LfExp L = { 0 }, R = { 0 };
             for (int c = 0; c < s && ok; c++) for (int r = 0; r <= c && ok; r++) {
                 lfx_mul(&L, &W[LF_Q(r, c)], Whh);
                 lfx_mul(&R, &W[LF_Q(ph, r)], &W[LF_Q(ph, c)]);
                 for (int i = 0; i < R.n; i++) lfx_add(&L, -R.v[i]);
-                if (lfx_sign(&L) != 0) { ok = 0; if (getenv("BRISK_LFDBG")) printf("   [lifted face: W not of rank one at (%d,%d): %.3e]\n", r, c, L.n ? L.v[L.n - 1] : 0.0); }
+                if (lfx_sign(&L) != 0) { ok = 0; }
             }
             #undef LF_Q
             free(L.v); free(R.v);
@@ -876,8 +870,7 @@ static int lf_exact_face(const Problem *P, const Block *B, const int *rt, int nr
 double g_lf_time = 0;     /* (the detection's time, for BRISK_LFSCAN) */
 int g_lf_near = 0;        /* (the candidates that passed the floating-point test but not the exact proof: near-faces, not removed) */
 int lifted_faces(Problem *P, int verbose) {
-    static int off = -1; if (off < 0) { const char *e = getenv("BRISK_LIFTFACE"); off = e && atoi(e) == 0; }
-    if (off || !P->ps || !P->orig || P->m < 3) return 0;
+    if (!P->ps || !P->orig || P->m < 3) return 0;
     const double tlf0 = wtime();
     const int m0 = P->m;
     int *nb = calloc((size_t)m0 + 1, sizeof(int));          /* blocks in which a constraint has entries */
@@ -1041,7 +1034,7 @@ int lifted_faces(Problem *P, int verbose) {
                     exact = origok && vv > 0 && rn <= 1e-11 * vv && fabs(bd) <= 1e-11 * fmax(bs, vv);
                     /* (the floating-point test above only selects candidates; the face is accepted on its exact proof) */
                     const int near = exact;
-                    if (exact && !(getenv("BRISK_LFNOPROOF") && atoi(getenv("BRISK_LFNOPROOF")))) exact = lf_exact_face(P, B, rt, nr, pos, sup, s, h, d);
+                    if (exact) exact = lf_exact_face(P, B, rt, nr, pos, sup, s, h, d);
                     if (near && !exact) g_lf_near++;
                     if (verbose >= 2) printf("   lifted face candidate: block %d, row %d, |supp| %d, %d constraints inside: residual %.1e of |v|^2, b'd %.1e of %.1e%s\n",
                                              k, h, s, nr, rn / vv, fabs(bd), fmax(bs, vv), exact ? " (exact)" : "");
@@ -1186,7 +1179,7 @@ static int cf_eig(int k, double *A, double *w) {
 int g_cf_vectors = 0, g_cf_sets = 0;   /* (the last detection's face vectors and fixed sets, for the log) */
 int clique_faces(Problem *P, int verbose) {
     static int off = -1; if (off < 0) { const char *e = getenv("BRISK_CLIQUEFACE"); off = !(e && atoi(e) != 0); }   /* (off by default until judged on the sets; ISSUES 745) */
-    static double tol = -1; if (tol < 0) tol = getenv("BRISK_CFTOL") ? atof(getenv("BRISK_CFTOL")) : 1e-9;
+    static const double tol = 1e-9;   /* the clique faces' numerical tolerance */
     g_cf_vectors = g_cf_sets = 0;
     if (off || !P->ps || !P->orig || P->m < 3) return 0;
     const double t0 = wtime();
@@ -1529,7 +1522,7 @@ static int face_dependent_rows(const Problem *P, const Block *B, int tskip, cons
         int p = -1; double best = -1;
         for (int a = 0; a < m; a++) if (!isp[a] && d0[a] > 0 && dr[a] / d0[a] > best) { best = dr[a] / d0[a]; p = a; }
         if (p < 0) break;
-        static double prel = -1; if (prel < 0) prel = getenv("BRISK_CFPIV") ? atof(getenv("BRISK_CFPIV")) : 1e-10;
+        static const double prel = 1e-10;   /* the smallest relative pivot of the face's dependent constraints */
         if (best < prel) { stopmax = best; break; }
         FDR_STEP(p);
         last = best;
@@ -1542,7 +1535,7 @@ static int face_dependent_rows(const Problem *P, const Block *B, int tskip, cons
          * pivot (kept) while its own relative pivot is above 1e-14 (swissroll: one at 1.3e-8 of the scale) */
         double bsc = 0;
         for (int a = 0; a < m; a++) if (d0[a] > 0) bsc = fmax(bsc, fabs(P->b[B->con[ti[a]]]) / sqrt(d0[a]));
-        static double crel = -1; if (crel < 0) crel = getenv("BRISK_CFCTOL") ? atof(getenv("BRISK_CFCTOL")) : 1e-8;
+        static const double crel = 1e-8;   /* a right-hand side follows the others within this (relative to the scale) */
         const double ctol = crel * (bsc > 0 ? bsc : 1.0);
         double *z = malloc(sizeof(double) * (m + 1));
         for (;;) {
@@ -1666,7 +1659,7 @@ int facial_reduction(Problem *P, int verbose) {
                         kind = B->type != BLK_LP && psd_nullspace_tol(&B->A[t], B->n, 3000, 1e-12, 1e3, &sg, &cfS, &cfs, &cfN, &cfk, &cfU) ? 5 : -1;
                     if (kind < 0) { ok = 0; if (verbose >= 1) printf("presolve: faces fixed by small index sets: the combined constraint's rank is not clear (no gap): not applied\n"); }
                     else {
-                        ncfdrop = getenv("BRISK_CFNODEP") ? 0 : face_dependent_rows(P, B, t, cfS, cfs, cfN, cfk, cbp, dead, &cfdrop, verbose);
+                        ncfdrop = face_dependent_rows(P, B, t, cfS, cfs, cfN, cfk, cbp, dead, &cfdrop, verbose);
                         if (ncfdrop < 0) { ok = 0; kind = -1; ncfdrop = 0; }
                     }
                 }
@@ -1702,11 +1695,6 @@ int facial_reduction(Problem *P, int verbose) {
                  * Navier-Stokes moment relaxation: depth 16, the moments lost; depth 1, every moment rebuilt) */
                 extern int g_fr_maxdepth;
                 if (g_fr_maxdepth > 0 && clev[i] + 1 > g_fr_maxdepth) { free(cfS); free(cfN); free(cfU); free(cfdrop); continue; }
-            }
-            if (getenv("BRISK_FRKINDS")) {   /* (diagnosis, 9 November 2026: each reduction's level and the test of each part: 0 rank one, 1 one-signed diagonal, 2 LP of one sign, 3 eigenvalues, 4 exact rank-one terms, 5 the clique faces' numerical face) */
-                fprintf(stderr, "   [FRKINDS row %d (file row %d) level %d parts", i, P->orig[i], clev[i] + 1);
-                for (int q = 0; q < np; q++) fprintf(stderr, " %d:%d", parts[2 * q] + 1, parts[2 * q + 1]);
-                fprintf(stderr, "]\n");
             }
             {   /* (9 November 2026) a certificate is exact when every part passed an exact test: a one-signed diagonal (1), an LP
                  * part of one sign (2), exact rank-one terms (4), or no part at all; rank one within a tolerance (0), eigenvalues (3)
@@ -1892,9 +1880,9 @@ static int cmp_depent(const void *a, const void *b) {
  * positions are too many for a counting sort (a block of order 100,001 has 5e9 positions; r2_reglmi_N100k, SDP with
  * SOCP: 10 million entries, 1.6 s in qsort) it takes a few passes over the entries. Falls back to qsort without memory. */
 static void dep_sort(DepEnt **pE, size_t ne, int con_sorted) {
-    DepEnt *a = *pE, *b = malloc(sizeof(DepEnt) * (ne + 1));
+    DepEnt *a = *pE, *b = brisk_try_malloc(sizeof(DepEnt) * (ne + 1));
     enum { DB = 17, DN = 1 << DB };
-    size_t *cnt = malloc(sizeof(size_t) * (DN + 1));
+    size_t *cnt = brisk_try_malloc(sizeof(size_t) * (DN + 1));
     if (!b || !cnt) { free(b); free(cnt); qsort(a, ne, sizeof(DepEnt), cmp_depent); return; }
     uint64_t kmax = 0; unsigned cmax = 0;
     for (size_t q = 0; q < ne; q++) { if (a[q].key > kmax) kmax = a[q].key; if ((unsigned)a[q].con > cmax) cmax = (unsigned)a[q].con; }
@@ -1927,8 +1915,8 @@ static int dep_dense_screen(const Problem *P, double tol, size_t ne) {
     size_t R = 0;
     for (int k = 0; k < P->nblk; k++) { const size_t n = (size_t)P->blk[k].n; R += P->blk[k].type == BLK_SDP ? n * (n + 1) / 2 : n; }
     if (R == 0 || (double)ne < 0.25 * (double)m * (double)R || 8.0 * (double)m * ((double)R + m) > 0.1 * brisk_mem_limit()) return 0;
-    double *Ad = calloc((size_t)m * R + 1, sizeof(double)), *G = calloc((size_t)m * m + 1, sizeof(double));
-    size_t *off = malloc(sizeof(size_t) * ((size_t)P->nblk + 1));
+    double *Ad = brisk_try_calloc((size_t)m * R + 1, sizeof(double)), *G = brisk_try_calloc((size_t)m * m + 1, sizeof(double));
+    size_t *off = brisk_try_malloc(sizeof(size_t) * ((size_t)P->nblk + 1));
     if (!Ad || !G || !off) { free(Ad); free(G); free(off); return 0; }   /* (0: not run) */
     { size_t o = 0; for (int k = 0; k < P->nblk; k++) { off[k] = o; const size_t n = (size_t)P->blk[k].n; o += P->blk[k].type == BLK_SDP ? n * (n + 1) / 2 : n; } }
     #pragma omp parallel for schedule(dynamic, 1)
@@ -1973,7 +1961,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
     int *cmap = NULL; double *bb = NULL;
     size_t ne = 0;
     for (int k = 0; k < P->nblk; k++) for (int t = 0; t < P->blk[k].ncon; t++) ne += (size_t)P->blk[k].A[t].nnz;
-    {   const int sc = getenv("BRISK_DEPNOSCREEN") ? 0 : dep_dense_screen(P, tol, ne);
+    {   const int sc = dep_dense_screen(P, tol, ne);
         if (sc == 1) {
             if (verbose >= 2) printf("presolve: no dependent constraints (the Gram matrix of the dense rows, scaled to unit diagonal, has lambda_min > %.0e; %.2fs)\n", 10.0 * tol, wtime() - t0);
             return 0;
@@ -1987,12 +1975,11 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
          * the full test (values, merged duplicates, the Gram matrix of the core) is not needed. A D-optimal design (SDP with
          * SOCP, 18.8 million entries): the full test 2.0 s, its arrays of 24 bytes an entry twice. A constraint has at most
          * one entry at a position (its matrix in one block), so no merge is needed here. Only where the positions are not
-         * many more than the entries (the counting sort's condition below). BRISK_DEPLIGHT=0: the full test always */
-        static int dl = -1; if (dl < 0) { const char *e = getenv("BRISK_DEPLIGHT"); dl = !(e && atoi(e) == 0); }
+         * many more than the entries (the counting sort's condition below) */
         size_t R = 0;
         size_t *off = malloc(sizeof(size_t) * ((size_t)P->nblk + 1));
         for (int k = 0; k < P->nblk; k++) { off[k] = R; const size_t n = (size_t)P->blk[k].n; R += P->blk[k].type == BLK_SDP ? n * (n + 1) / 2 : n; }
-        if (dl && R <= 4 * ne + ((size_t)1 << 20) && R < ((size_t)1 << 31) && ne < ((size_t)1 << 31)) {
+        if (R <= 4 * ne + ((size_t)1 << 20) && R < ((size_t)1 << 31) && ne < ((size_t)1 << 31)) {
             unsigned *pp = calloc(R + 2, sizeof(unsigned));          /* per position: start of its constraints */
             unsigned *crp = calloc((size_t)m + 2, sizeof(unsigned)); /* per constraint: start of its positions */
             #define DL_POS(k_, S_, e_) (off[k_] + (P->blk[k_].type == BLK_SDP ? (size_t)(S_)->col[e_] * ((size_t)(S_)->col[e_] + 1) / 2 + (size_t)(S_)->row[e_] : (size_t)(S_)->row[e_]))
@@ -2029,7 +2016,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
                 for (unsigned q = crp[r]; q < crp[r + 1]; q++) { const unsigned d2 = cpos[q]; if (--pc[d2] == 1) stk[ns++] = d2; }
             }
             free(pp); free(crp); free(pcon); free(cpos); free(pc); free(aside); free(stk); free(off);
-            if (getenv("BRISK_DEPDBG")) printf("   [dependent constraints, light peeling: %d of %d set aside; %.2fs]\n", naside, m, wtime() - t0);
             if (naside == m) { if (verbose >= 2) printf("presolve: no dependent constraints (each constraint alone at some position once the others are set aside)\n"); return 0; }
         } else free(off);
     }
@@ -2106,7 +2092,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         int mc = 0;
         for (int i = 0; i < m; i++) if (!aside[i]) mc++;
         free(gq); free(cnt); free(gp); free(crp); free(cri); free(stk);
-        if (getenv("BRISK_DEPDBG")) printf("   [dependent constraints: %d of %d set aside (alone at a position), core %d; %.2fs]\n", m - mc, m, mc, wtime() - t0);
         if (mc == 0) { free(aside); free(E); if (verbose >= 2) printf("presolve: no dependent constraints (each constraint alone at some position once the others are set aside)\n"); return 0; }
         int *nw = malloc(sizeof(int) * (m + 1)); cmap = malloc(sizeof(int) * (mc + 1)); bb = malloc(sizeof(double) * (mc + 1));
         int c = 0;
@@ -2166,7 +2151,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
             a = z;
         }
         free(ph); free(prp); free(pe);
-        if (getenv("BRISK_DEPDBG")) printf("   [dependent constraints: %d multiples of another, %d inconsistent; %.2fs]\n", npar, nparbad, wtime() - t0);
         if (nparbad > 0) {
             *ninc = nparbad;
             if (verbose >= 0) printf("presolve: %d equality constraint%s multiples of others with different right-hand sides: the constraints are inconsistent and the problem has no feasible point\n", nparbad, nparbad > 1 ? "s are" : " is");
@@ -2200,7 +2184,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         ng++; q = q1;
     }
     gs[ng] = ne;
-    const double budget = getenv("BRISK_DEPWORK") ? atof(getenv("BRISK_DEPWORK")) : 2e9;
+    const double budget = 2e9;   /* the work budget of forming the Gram matrix (pairs of entries) */
     int removed = 0;
     int *rp = NULL, *ri = NULL, *deg = NULL, **nbr = NULL, *pool = NULL, *mark = NULL;
     double *acc = NULL, *d0 = NULL, *piv = NULL, *x = NULL, *u = NULL, *wk = NULL, *Gacc = NULL, *Adv = NULL;
@@ -2226,21 +2210,19 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
      * pairs of entries (a random SDP with 1,500 constraints in three blocks of order 150, forming work 2.9e8: the pattern
      * 0.91 s and the values 0.46 s, on one thread, for a pattern 99 % full). The columns on the threads, each written by
      * one thread and summed in the same order as before (the same values at any thread count). */
-    if (!dense && (double)work >= 0.25 * mm * (mm - 1.0) && 8.0 * mm * mm <= 0.1 * brisk_mem_limit() && !getenv("BRISK_DEPNOACC")) {
+    if (!dense && (double)work >= 0.25 * mm * (mm - 1.0) && 8.0 * mm * mm <= 0.1 * brisk_mem_limit()) {
         /* (zeroed on one thread before the parallel loop: the threads' first touches of a fresh array fault its pages
          * at the same time, and with little work a column that cost 15 ns a product, against 1 ns; poly_slack_n32,
          * a control LMI with 2,016 core constraints) */
-        Gacc = malloc(sizeof(double) * (size_t)m * m);
+        Gacc = brisk_try_malloc(sizeof(double) * (size_t)m * m);
         if (!Gacc) goto out;
         memset(Gacc, 0, sizeof(double) * (size_t)m * m);
-        const double ta0 = wtime();
         #pragma omp parallel for schedule(dynamic, 8)
         for (int i = 0; i < m; i++) {
             double *col = Gacc + (size_t)i * m;
             for (int p = rp[i]; p < rp[i + 1]; p++) { const DepEnt *ei = &E[ri[p]]; const int g = colof[ri[p]];
                 for (size_t q = gs[g]; q < gs[g + 1]; q++) if (E[q].con >= i) col[E[q].con] += ei->v * E[q].v; }
         }
-        const double ta1 = wtime();
         /* the upper triangle from the lower by tiles (each column then holds the whole row: the lists below are read
          * from one column each, contiguously; a list filled from both triangles costs a cache miss an entry, 0.1 s for
          * a full pattern of a million entries) */
@@ -2255,7 +2237,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
             for (int j = 0; j < m; j++) if (j != i && col[j] != 0) c++;
             deg[i] = c; }
         for (int i = 0; i < m; i++) tot += (size_t)deg[i];
-        if (getenv("BRISK_DEPDBG")) printf("   [... dense accumulation %.3fs, transpose and pattern %.3fs]\n", ta1 - ta0, wtime() - ta1);
     }
     else if (dense) { for (int i = 0; i < m; i++) deg[i] = m - 1; tot = (size_t)m * (size_t)(m - 1); }
     else for (int i = 0; i < m; i++) {
@@ -2266,7 +2247,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
     }
     const size_t fillcap = (size_t)(0.1 * brisk_mem_limit() / 8.0);
     if (tot > fillcap) goto out;
-    const double fcap = getenv("BRISK_DEPFLOPS") ? atof(getenv("BRISK_DEPFLOPS")) : 2e10;
+    const double fcap = 2e10;   /* the flop budget of factoring the Gram matrix */
     {   /* 24 October 2026: the factor holds at least the pattern, nnz(L) >= tot/2 + m in any order, and its flops (the sum
          * of the squared column counts) are at least nnz(L)^2 / m (Cauchy-Schwarz): over the flop budget the ordering is
          * not computed (pglib_opf_case13659_pegase, SDP: a core of 17,467 constraints, the bound 1.5e11; the analysis took
@@ -2290,8 +2271,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
               for (size_t q = gs[g]; q < gs[g + 1]; q++) { const int j = E[q].con; if (mark[j] != i) { mark[j] = i; nbr[i][c++] = j; } } }
           o += (size_t)c;
       } }
-    const int dbg = getenv("BRISK_DEPDBG") != NULL;
-    if (dbg) printf("   [dependent constraints: %zu entries, %zu positions, forming work %.3g, pattern %zu%s; %.2fs]\n", ne, ng, work, tot, Gacc ? " (from the values accumulated as dense)" : "", wtime() - t0);
     /* (AMD alone, as for the LP's normal equations: one factorization does not repay the search for a better ordering;
      * a pattern of AC-OPF's moment relaxation, 4,517 constraints and 40 % dense: 0.63 -> 0.2 s) */
     /* (a pattern at least a quarter full is factored as dense: the identity order, the values gathered from a dense
@@ -2300,11 +2279,10 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
     const int dpat = !dense && (double)tot >= 0.25 * mm * (mm - 1.0) && 8.0 * mm * mm <= 0.1 * brisk_mem_limit();
     int *idp = NULL;
     if (dpat) { idp = malloc(sizeof(int) * ((size_t)m + 1)); for (int i = 0; i < m; i++) idp[i] = i; schol_set_perm(idp); }
-    const int oamd = schol_set_amd(getenv("BRISK_DEPAMD") ? atoi(getenv("BRISK_DEPAMD")) : 2);
+    const int oamd = schol_set_amd(2);   /* (2: the AMD ordering alone, above) */
     S = schol_analyze_adj(m, deg, nbr, fillcap);
     schol_set_amd(oamd);
     if (dpat) { schol_set_perm(NULL); free(idp); }
-    if (dbg && S) printf("   [... analysis: factor %zu entries, %.3g flops; %.2fs]\n", schol_nnz(S), schol_flops(S), wtime() - t0);
     if (!S) { if (verbose >= 2) printf("presolve: dependent constraints not checked (the factor of the Gram matrix exceeds its memory budget)\n"); goto out; }
     if (schol_flops(S) > fcap) { if (verbose >= 2) printf("presolve: dependent constraints not checked (factoring the Gram matrix: %.2g flops > %.2g)\n", schol_flops(S), fcap); goto out; }
     /* the values */
@@ -2315,7 +2293,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         for (size_t q = 0; q < ne; q++) Ad[(size_t)E[q].con + (size_t)colof[q] * m] = E[q].v;
         const int ngi = (int)ng; const double one = 1.0, zero = 0.0;
         BL(dsyrk_)("L", "N", &m, &ngi, &one, Ad, &m, &zero, Gd, &m);
-        if (getenv("BRISK_DEPDENSEV") && atoi(getenv("BRISK_DEPDENSEV")) == 0) free(Ad); else Adv = Ad;   /* (kept for the verification below) */
+        Adv = Ad;   /* (kept for the verification below) */
         for (int i = 0; i < m; i++) d0[i] = Gd[(size_t)i * m + i];
         schol_gather_dense(S, Gd);
         free(Gd);
@@ -2347,10 +2325,8 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         schol_add(S, (size_t)i, (size_t)i, acc[i]); acc[i] = 0;
         for (int c = 0; c < deg[i]; c++) { const int j = nbr[i][c]; if (j > i) schol_add(S, (size_t)j, (size_t)i, acc[j]); acc[j] = 0; }
     }
-    if (dbg) printf("   [... values: %.2fs]\n", wtime() - t0);
     schol_set_tinypiv(S, tol);
     if (schol_factor(S, 0.0)) goto out;
-    if (dbg) printf("   [... factor: %.2fs]\n", wtime() - t0);
     piv = malloc(sizeof(double) * m);
     schol_pivots(S, piv);
     dead = calloc((size_t)m + 1, 1);
@@ -2369,10 +2345,10 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
      * span the others are checked against, which can hide a dependence but not create one). */
     {
         const double vwork = (double)nf * 2.0 * (2.0 * (double)ne + (double)ng + 2.0 * (double)schol_nnz(S));
-        const double vbud = getenv("BRISK_DEPVWORK") ? atof(getenv("BRISK_DEPVWORK")) : 1e10;
+        const double vbud = 1e10;   /* the work budget of the verification */
         if (vwork > vbud) { free(flag); if (verbose >= 2) printf("presolve: %d constraints flagged as dependent, not verified (work %.2g > %.2g); kept\n", nf, vwork, vbud); goto out; }
     }
-    static double stol = -1; if (stol < 0) stol = getenv("BRISK_DEPSIN") ? atof(getenv("BRISK_DEPSIN")) : 1e-9;
+    static const double stol = 1e-9;   /* a constraint is dependent when its sine to the span of the others is below this */
     u = malloc(sizeof(double) * (ng + 1));
     double bsc = 0;
     for (int i = 0; i < m; i++) if (d0[i] > 0) bsc = fmax(bsc, fabs(bb[i]) / sqrt(d0[i]));
@@ -2402,7 +2378,6 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         for (int p_ = rp[i]; p_ < rp[(i) + 1]; p_++) uu[rcl[p_]] = rv[p_]; \
         if (xc) for (size_t q_ = 0; q_ < ne; q_++) if (!flag[E[q_].con]) uu[colof[q_]] -= E[q_].v * (xc)[E[q_].con]; } while (0)
     char *ok = malloc((size_t)ch + 1);
-    double t_solve = 0;
     double *Afl = NULL, *Vres = NULL;
     if (Adv && (double)nfl * ng * 8.0 > 2e9) { free(Adv); Adv = NULL; }
     if (Adv) {   /* the flagged rows a_i (positions by candidate), then those rows zeroed: Adv is A_K */
@@ -2425,7 +2400,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
                 for (int c = 0; c < nc; c++) if (ok[c]) memset(Vres + (size_t)c * ng, 0, sizeof(double) * ng);
                 {   const int ngi = (int)ng, nci = nc; const double one = 1.0, zero = 0.0;
                     BL(dgemm_)("N", "N", &m, &nci, &ngi, &one, Adv, &m, Vres, &ngi, &zero, g, &m); }       /* g = A_K v */
-                { const double ts_ = wtime(); schol_solve_many_t(S, g, nc, wk); t_solve += wtime() - ts_; }
+                schol_solve_many_t(S, g, nc, wk);
                 for (int c = 0; c < nc; c++) {
                     if (ok[c]) continue;
                     double *xc = x + (size_t)c * m, *gc = g + (size_t)c * m;
@@ -2468,7 +2443,7 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
                     }
                 }
             }
-            { const double ts_ = wtime(); schol_solve_many_t(S, g, nc, wk); t_solve += wtime() - ts_; }
+            schol_solve_many_t(S, g, nc, wk);
             #pragma omp parallel num_threads(nth) if (nth > 1 && nc > 1)
             {
                 int tid = 0;
@@ -2505,11 +2480,9 @@ int remove_dependent_rows(Problem *P, int verbose, double tol, int *ninc) {
         }
     }
     free(ok); free(rv); free(rcl); free(ubuf); free(snc); free(relc); free(Afl); free(Vres); free(Adv); Adv = NULL;
-    if (getenv("BRISK_DEPDBG")) printf("   [... verification: solves %.2fs]\n", t_solve);
     #undef DEP_RESID
     free(fl);
     free(g); free(flag);
-    if (getenv("BRISK_DEPDBG")) printf("   [... verified: %d of %d flagged dependent (largest sine %.1e), %d kept (smallest sine %.1e), %d inconsistent; %.2fs]\n", nd, nf, sdep, nkeep, skeep, nbad, wtime() - t0);
     if (nbad > 0) {
         *ninc = nbad;
         if (verbose >= 0) printf("presolve: %d equality constraint%s linear combinations of others with different right-hand sides: the constraints are inconsistent and the problem has no feasible point\n", nbad, nbad > 1 ? "s are" : " is");
@@ -2704,7 +2677,7 @@ int lpface_scan(const Problem *P, int maxlev, int verbose) {
     for (int k = 0; k < nb; k++) dead[k] = calloc((size_t)P->blk[k].n + 1, 1);
     double c0 = (double)m * m * m / 3.0;
     for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) c0 += 10.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
-    const char *e = getenv("BRISK_LPFACEW"); const double sh = e ? atof(e) : 0.005, budget = sh * 20.0 * c0;
+    const double sh = 0.005, budget = sh * 20.0 * c0;   /* (sh: the share of the solve's estimated cost the search may spend) */
     double used = 0; long itsum = 0; int st = 0;
     for (int lev = 1; maxlev < 0 || lev <= maxlev; lev++) {
         if (lev > 1 && used >= budget) { g_lpface_stop = 2; break; }

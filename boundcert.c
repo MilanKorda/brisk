@@ -296,7 +296,6 @@ static double gram_lammin_lower_sparse(const PSOrig *O, int exact) {
             fesetround(FE_DOWNWARD);
             const double bnd = c - err;
             fesetround(FE_TONEAREST);
-            if (getenv("BRISK_BOUNDDBG")) printf("   [sparse Gram bound: m %d, nnz(G) %zu, nnz(L) %zu, lambda_min ~ %.3e, shift %.3e, error terms %.2e %.2e %.2e -> %.3e]\n", m, nz + (size_t)m, schol_nnz(S), lam, c, e1, e2, dG, bnd);
             if (bnd > best) best = bnd;
             if (bnd > 0) break;
         }
@@ -312,7 +311,7 @@ static double gram_lammin_lower_sparse(const PSOrig *O, int exact) {
  * constraints are taken, -inf for a subset. */
 static double gram_lammin_lower(const PSOrig *O, int exact, int nr, const int *rows) {
     const int m = O->m;
-    if (nr > 6000 || (getenv("BRISK_GRAMSPARSE") && rows == NULL && nr == m)) return rows == NULL && nr == m ? gram_lammin_lower_sparse(O, exact) : -INFINITY;
+    if (nr > 6000) return rows == NULL && nr == m ? gram_lammin_lower_sparse(O, exact) : -INFINITY;
     int *pos = malloc(sizeof(int) * (m + 1));
     for (int i = 0; i < m; i++) pos[i] = -1;
     if (rows) for (int a = 0; a < nr; a++) pos[rows[a]] = a;
@@ -786,10 +785,10 @@ static int prior_propagate(const PSOrig *O, int exact, int verbose, double *yl, 
     const double t0 = wtime();
     for (int i = 0; i < m; i++) { yl[i] = -INFINITY; yu[i] = INFINITY; }
     for (int k = 0; k < O->nblk; k++) { const int n = abs(O->bs[k]); for (int i = 0; i < n; i++) zdiag[k][i] = INFINITY; }
-    size_t *ord = malloc(sizeof(size_t) * (O->nnz + 1));
-    PrPos *P = malloc(sizeof(PrPos) * (O->nnz + 1));
-    int *tc = malloc(sizeof(int) * (O->nnz + 1));
-    double *tlo = malloc(sizeof(double) * (O->nnz + 1)), *thi = malloc(sizeof(double) * (O->nnz + 1));
+    size_t *ord = brisk_try_malloc(sizeof(size_t) * (O->nnz + 1));
+    PrPos *P = brisk_try_malloc(sizeof(PrPos) * (O->nnz + 1));
+    int *tc = brisk_try_malloc(sizeof(int) * (O->nnz + 1));
+    double *tlo = brisk_try_malloc(sizeof(double) * (O->nnz + 1)), *thi = brisk_try_malloc(sizeof(double) * (O->nnz + 1));
     if (!ord || !P || !tc || !tlo || !thi) {          /* (the review, 19 October 2026: allocations checked) no bounds */
         free(ord); free(P); free(tc); free(tlo); free(thi);
         if (verbose > 1) printf("     a-priori bounds: out of memory\n");
@@ -819,10 +818,10 @@ static int prior_propagate(const PSOrig *O, int exact, int verbose, double *yl, 
         a = e;
     }
     free(ord);
-    double *mn_dn = malloc(sizeof(double) * kmax), *mx_up = malloc(sizeof(double) * kmax);
-    double *mn_up = malloc(sizeof(double) * kmax), *mx_dn = malloc(sizeof(double) * kmax);
-    double *rmin = malloc(sizeof(double) * kmax), *rmax = malloc(sizeof(double) * kmax);
-    PrPair *pr = malloc(sizeof(PrPair) * (np + 1));
+    double *mn_dn = brisk_try_malloc(sizeof(double) * kmax), *mx_up = brisk_try_malloc(sizeof(double) * kmax);
+    double *mn_up = brisk_try_malloc(sizeof(double) * kmax), *mx_dn = brisk_try_malloc(sizeof(double) * kmax);
+    double *rmin = brisk_try_malloc(sizeof(double) * kmax), *rmax = brisk_try_malloc(sizeof(double) * kmax);
+    PrPair *pr = brisk_try_malloc(sizeof(PrPair) * (np + 1));
     if (!mn_dn || !mx_up || !mn_up || !mx_dn || !rmin || !rmax || !pr) {
         free(P); free(tc); free(tlo); free(thi); free(mn_dn); free(mx_up); free(mn_up); free(mx_dn); free(rmin); free(rmax); free(pr);
         for (int k = 0; k < O->nblk; k++) { const int n = abs(O->bs[k]); for (int i = 0; i < n; i++) zdiag[k][i] = INFINITY; }
@@ -1138,8 +1137,8 @@ static double prior_eval_d(const PSOrig *O, const double *y, int exact, double *
  * terms of the size of lambda_i in them, not in all n (a shift of the whole diagonal raised the residual term as
  * much as it removed of the eigenvalue term). Xp: n x n, both triangles; 0 on a failure of the eigensolver. */
 static int prior_repair_block(int n, const double *X, double lb, double *Xp) {
-    int *e = malloc(sizeof(int) * (n + 1));
-    double *W = malloc(sizeof(double) * (size_t)n * n), *ev = malloc(sizeof(double) * (n + 1));
+    int *e = brisk_try_malloc(sizeof(int) * (n + 1));
+    double *W = brisk_try_malloc(sizeof(double) * (size_t)n * n), *ev = brisk_try_malloc(sizeof(double) * (n + 1));
     if (!e || !W || !ev) { free(e); free(W); free(ev); return 0; }
     double wmax = 0;
     for (int j = 0; j < n; j++) { const double d = X[j + (size_t)j * n]; e[j] = d > 0 && isfinite(d) ? (int)lround(0.5 * log2(d)) : 0; }
@@ -1151,7 +1150,7 @@ static int prior_repair_block(int n, const double *X, double lb, double *Xp) {
     int lwork = -1, liwork = -1, info = 0, iwq = 0; double wq = 0;
     BL(dsyevd_)("V", "U", &n, W, &n, ev, &wq, &lwork, &iwq, &liwork, &info);
     lwork = (int)wq + 1; liwork = iwq + 1;
-    double *work = malloc(sizeof(double) * lwork); int *iwork = malloc(sizeof(int) * liwork);
+    double *work = brisk_try_malloc(sizeof(double) * lwork); int *iwork = brisk_try_malloc(sizeof(int) * liwork);
     if (work && iwork) BL(dsyevd_)("V", "U", &n, W, &n, ev, work, &lwork, iwork, &liwork, &info); else info = -1;
     free(work); free(iwork);
     if (info != 0) { free(e); free(W); free(ev); return 0; }
@@ -1178,10 +1177,10 @@ int brisk_prior_bound(const PSOrig *O, int side, double **X1, double **X2, const
     if (reason && rlen) reason[0] = 0;
     if (side == 1) {
         if (!X1 && !X2) { if (reason) snprintf(reason, rlen, "no X"); return 0; }
-        double *yl = malloc(sizeof(double) * (m + 1)), *yu = malloc(sizeof(double) * (m + 1));
+        double *yl = brisk_try_malloc(sizeof(double) * (m + 1)), *yu = brisk_try_malloc(sizeof(double) * (m + 1));
         double **zd = calloc(O->nblk + 1, sizeof(double *));
         int okm = yl && yu && zd;
-        for (int k = 0; okm && k < O->nblk; k++) okm = (zd[k] = malloc(sizeof(double) * (abs(O->bs[k]) + 1))) != NULL;
+        for (int k = 0; okm && k < O->nblk; k++) okm = (zd[k] = brisk_try_malloc(sizeof(double) * (abs(O->bs[k]) + 1))) != NULL;
         if (!okm) {
             free(yl); free(yu);
             if (zd) for (int k = 0; k < O->nblk; k++) free(zd[k]);
@@ -1190,7 +1189,7 @@ int brisk_prior_bound(const PSOrig *O, int side, double **X1, double **X2, const
             return 0;
         }
         prior_propagate(O, exact, verbose, yl, yu, zd);
-        double *lbk = malloc(sizeof(double) * (O->nblk + 1));
+        double *lbk = brisk_try_malloc(sizeof(double) * (O->nblk + 1));
         for (int c = 0; c < 2; c++) {
             double **X = c == 0 ? X1 : X2;
             if (!X) continue;
@@ -1204,12 +1203,10 @@ int brisk_prior_bound(const PSOrig *O, int side, double **X1, double **X2, const
              * same point's <C,X> is 0.98893 and 1.5.5's PSD point gave 0.98893415. X' (prior_repair_block on each block
              * with lambda_min(S X~ S) >= lb_k < 0, the negative entries of linear blocks set to 0) trades that term for
              * small changes of <C,X> and of the residual. X' is evaluated as any candidate (outward rounding, its own
-             * rigorous lambda_min), so the smaller of the two bounds is as rigorous as either. BRISK_PRIORSHIFT=0: off */
-            static int shift_on = -1;
-            if (shift_on < 0) { const char *e = getenv("BRISK_PRIORSHIFT"); shift_on = !(e && atoi(e) == 0); }
+             * rigorous lambda_min), so the smaller of the two bounds is as rigorous as either. */
             int need = 0;
             for (int k = 0; lbk && k < O->nblk; k++) need |= lbk[k] < 0;
-            if (!shift_on || !need) continue;
+            if (!need) continue;
             double **Xp = bound_alloc_blocks(O);
             if (!Xp) continue;
             for (int k = 0; k < O->nblk; k++) {

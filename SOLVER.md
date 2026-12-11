@@ -1,4 +1,4 @@
-# BRISK 1.7: the solver in detail
+# BRISK 1.7.2: the solver in detail
 
 BRISK solves block-diagonal semidefinite programs with LP blocks:
 
@@ -27,13 +27,15 @@ are routed the same way.
 ## Linear programs (MPS) and CBF files
 
 `./brisk problem.mps` reads a linear program in MPS format (free or fixed), presolves it and
-solves it by an interior-point method for linear programs (upper bounds kept as bounds, normal
-equations); with two threads or more, the dual simplex method runs beside it on one thread (on a problem
-with many more rows than columns and four threads or more (five elsewhere than on Linux), two dual simplex methods, one on the problem and
-one on its dual) and the first to finish gives the result (`-lpmethod 1`: the interior-point method alone);
-infeasible and unbounded problems are handed to the SOCP solver, which returns the
-certificate. `-x file` writes x of the problem as read. The solution is an interior one (a basic one when the
-simplex method finished first);
+solves it to an optimal basic solution: the dual simplex method and an interior-point method for linear
+programs (upper bounds kept as bounds, normal equations) followed by a crossover to an optimal basic solution run
+at the same time, and the first to finish gives the result (when the memory left does not hold both methods at
+once, the dual simplex method runs first and briefly, then the interior-point method alone). `-crossover 0` returns the interior-point method's
+solution without a crossover (optimal, not necessarily basic), with the dual simplex method beside it on one thread
+(on a problem with many more rows than columns and four threads or more (five elsewhere than on Linux), two dual
+simplex methods, one on the problem and one on its dual); `-lpmethod 1`: the interior-point method alone, without a
+crossover unless `-crossover 1`; infeasible and unbounded problems are handed to the SOCP solver, which returns the
+certificate. `-x file` writes x of the problem as read.
 `-lpmethod 2` and `3` (the dual and the primal simplex method), `4` (the interior-point method
 followed by a crossover) and `5` (chosen automatically between 2 and 4) return an optimal basic
 solution. `./brisk problem.cbf` (or `.cbf.gz`) reads the conic benchmark format of CBLIB for
@@ -43,9 +45,13 @@ linear and second-order cone problems; integer variables are relaxed.
 
 `./brisk problem.qps` reads a convex quadratic program in the QPS format (an MPS file with a
 QUADOBJ, QMATRIX or QSECTION section): min ½ x'Hx + c'x subject to linear rows with ranges and
-bounds on x. It is solved by the dual active-set method of Goldfarb and Idnani when it is small
-and H is positive definite (as in model predictive control), and by an interior-point method for
-QPs otherwise (`-qpas` and `-qpipm` choose the method). Infeasible and unbounded QPs are reported
+bounds on x. A strictly convex QP with a diagonal quadratic term and only equality rows (at most
+128) is tried first by Newton's method on its dual, kept when it meets the tolerance. Otherwise a QP
+is solved first by the dual active-set method of Goldfarb and Idnani when it is
+small (as the QPs of model predictive control often are) or when its set-up costs less than the
+interior-point method's estimated work, and by an interior-point method for QPs otherwise, or when
+that work runs out or the active-set method does not end optimal (`-qpas` and `-qpipm` choose the
+method). Infeasible and unbounded QPs are reported
 with a certificate, and a QP that is not convex is refused. A QPS file with QCMATRIX sections
 (convex quadratic constraints) is solved by the SOCP solver, each quadratic constraint a
 second-order cone, and its point is polished to the QCQP's own optimality conditions. The same
@@ -54,6 +60,21 @@ solvers are called by `brisk.solve_qp` and `brisk.solve_file` (Python), `brisk.B
 QP and re-solve it after changes of its bounds and costs from the previous active set, and
 `brisk.SocpModel` and `brisk_socp_create` do the same for an SOCP, warm-started from the previous
 point. The QP solver is also called from Julia (`Brisk.solve_qp`, `Brisk.QpModel`, JuMP) and MATLAB/Octave (`brisk_qp`, `BriskQpModel`).
+
+For model predictive control, the MPC model holds a linear MPC problem given by its stages (for k < N the stage cost
+½ [x;u]'[Q S'; S R][x;u] + q'x + r'u, the dynamics x_{k+1} = A_k x_k + B_k u_k + b_k, bounds on x_k and u_k, rows
+gl ≤ C_k x_k + D_k u_k ≤ gu; a terminal cost and bounds at stage N; soft constraints with linear and quadratic slack
+weights; numbers of states, inputs and rows that may change from stage to stage) and solves it for each new initial state,
+returning the first input and, on request, the predicted trajectories and the multipliers. Two methods solve it, each
+warm-started from the previous step: the active-set method on the condensed problem (the states eliminated) and the
+stage-wise interior-point method, whose Newton systems are solved by the Riccati recursion; by default BRISK chooses
+between them and revises the choice from the work of the warm solves (`-mpcas`, `-mpcipm`: that method). It is
+`brisk.MpcModel` (Python), `Brisk.MpcModel` (Julia), `BriskMpcModel` (MATLAB/Octave) and the C functions
+`brisk_mpc_create`, `brisk_mpc_set`, `brisk_mpc_size`, `brisk_mpc_solve`, `brisk_mpc_get` and `brisk_mpc_destroy`
+(below). A QP model (`brisk.QpModel`, `brisk_qp_create`, ...) whose QP has the form of a linear MPC problem (the initial
+state fixed by equality rows of one entry, the dynamics as equality rows, the cost and the inequality rows stage by
+stage) recognizes it at its first solve and solves it through the MPC model, under its own choice of method and under
+`-qpipm`; `-qpmpc 0` turns this off.
 
 ## Interfaces
 
@@ -65,7 +86,29 @@ point. The QP solver is also called from Julia (`Brisk.solve_qp`, `Brisk.QpModel
   a MathOptInterface optimizer, plus direct calls on SDPA files or data.
 - **MATLAB / Octave** ([matlab/README.md](matlab/README.md)): a MEX interface taking SeDuMi
   data (`brisk_sedumi(A, b, c, K)`) or SDPA data (`brisk_sdpa`).
-- **C:** the shared library `libbrisk` (`make libbrisk`, interface in `capi.c`).
+- **C:** the shared library `libbrisk` (`make libbrisk`, interface in `capi.c`; the MPC model in `mpc.c`). The MPC
+  model's functions, declared in the header `brisk_mpc.h` (`#include "brisk_mpc.h"`; each function documented there;
+  a complete program: `examples/mpc/mpc_example.c`):
+
+  ```c
+  void *brisk_mpc_create(int N, const int *nx, const int *nu, const int *ng, int nopt, const char *const *opts);
+  int   brisk_mpc_set(void *h, const char *field, int k, const double *v);
+  int   brisk_mpc_size(void *h, const char *field, int k, int *rows, int *cols);
+  int   brisk_mpc_solve(void *h, const double *x0, double *u0, double *info);
+  int   brisk_mpc_get(void *h, const char *field, int k, double *v);
+  void  brisk_mpc_destroy(void *h);
+  ```
+
+  `nx` has N + 1 entries, `nu` N, `ng` N + 1 (`NULL`: no rows); options `-tol`, `-maxit`, `-v`, `-mpcas`, `-mpcipm`.
+  `brisk_mpc_set` takes a field (`A`, `B`, `b`, `Q`, `S`, `R`, `q`, `r`, `xl`, `xu`, `ul`, `uu`, `C`, `D`, `gl`, `gu`,
+  `zl`, `zu`, `Zl`, `Zu`; matrices dense, by columns) at stage `k`, with `k = -1` one value for every stage that has
+  the field and `k = -2` one value each, stacked in stage order; it returns 0, 1 for an unknown field or stage (or, with
+  `k = -1`, a field whose size differs between the stages), 2 for an entry that is not a number. `brisk_mpc_solve` writes u_0 and `info[9]`: `info[0]` the status (0 optimal, 1 primal infeasible, 2 dual infeasible, 3 the iteration limit, 4 numerical difficulties, 5 solved to reduced accuracy, 6 the time limit, whatever the method),
+  `info[1]` the iterations, `info[2]` the objective, `info[3..5]` the errors, `info[6]` the time, `info[7]` the method
+  (1 the active-set method on the condensed problem, 5 the stage-wise interior-point method, 2 the general QP solver's
+  interior-point method), `info[8]` 1 when the solve was interrupted; it returns 0 solved, 1 not, < 0 a failure. `brisk_mpc_get` gives, after a solve, stage `k`'s `u`, `x`, `sl`, `su` (the slacks), `lam` (the
+  constraints' multipliers) or `pi` (the dynamics' multipliers), `k = -2` every stage's stacked; `brisk_mpc_size` gives
+  a field's size at stage `k`.
 
 ## Running
 
@@ -79,7 +122,9 @@ For example, `-chordal 0` turns the chordal decomposition off, and `-sym none` t
 reduction.
 
 **Accuracy:**
-- `-acc low|default|high` sets the tolerance to 1e-6 / 1e-8 / 1e-10. `-tol` sets it directly.
+- `-acc low|default|high` sets the tolerance to 1e-6 / 1e-8 / 1e-10. `-tol` sets it directly. Without either, a point
+  of a semidefinite program within 1e-7 counts as optimal (no re-solve is started for it), and the SOCP solver stops at
+  1e-7 when its last iterations need double-double arithmetic.
   For a second-order cone program, `-acc low` also stops at the limit of double precision and returns the best point
   at reduced accuracy. At the default and high accuracy the solve goes on: on the normal equations when every free
   variable could be substituted away (their matrix is then positive definite), otherwise in double-double arithmetic.

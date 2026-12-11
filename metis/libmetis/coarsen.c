@@ -8,7 +8,6 @@
 \version\verbatim $Id: coarsen.c 20398 2016-11-22 17:17:12Z karypis $ \endverbatim
 */
 
-
 #include "metislib.h"
 
 #define UNMATCHEDFOR2HOP  0.10  /* The fraction of unmatched vertices that triggers 2-hop */
@@ -78,7 +77,6 @@ graph_t *CoarsenGraph(ctrl_t *ctrl, graph_t *graph)
   return graph;
 }
 
-
 /*************************************************************************/
 /*! This function takes a graph and creates a sequence of nlevels coarser 
     graphs, where nlevels is an input parameter.
@@ -144,7 +142,6 @@ graph_t *CoarsenGraphNlevels(ctrl_t *ctrl, graph_t *graph, idx_t nlevels)
   return graph;
 }
 
-
 /*************************************************************************/
 /*! This function finds a matching by randomly selecting one of the 
     unmatched adjacent vertices. 
@@ -187,7 +184,6 @@ idx_t Match_RM(ctrl_t *ctrl, graph_t *graph)
     degrees[i] = (bnum > avgdegree ? avgdegree : bnum);
   }
   BucketSortKeysInc(ctrl, nvtxs, avgdegree, degrees, tperm, perm);
-
 
   /* Traverse the vertices and compute the matching */
   for (cnvtxs=0, last_unmatched=0, pi=0; pi<nvtxs; pi++) {
@@ -261,7 +257,6 @@ idx_t Match_RM(ctrl_t *ctrl, graph_t *graph)
   if (!ctrl->no2hop && nunmatched > UNMATCHEDFOR2HOP*nvtxs) 
     cnvtxs = Match_2Hop(ctrl, graph, perm, match, cnvtxs, nunmatched);
 
-
   /* match the final unmatched vertices with themselves and reorder the vertices 
      of the coarse graph for memory-friendly contraction */
   for (cnvtxs=0, i=0; i<nvtxs; i++) {
@@ -283,7 +278,6 @@ idx_t Match_RM(ctrl_t *ctrl, graph_t *graph)
 
   return cnvtxs;
 }
-
 
 /**************************************************************************/
 /*! This function finds a matching using the HEM heuristic. The vertices 
@@ -327,7 +321,6 @@ idx_t Match_SHEM(ctrl_t *ctrl, graph_t *graph)
     degrees[i] = (bnum > avgdegree ? avgdegree : bnum);
   }
   BucketSortKeysInc(ctrl, nvtxs, avgdegree, degrees, tperm, perm);
-
 
   /* Traverse the vertices and compute the matching */
   for (cnvtxs=0, last_unmatched=0, pi=0; pi<nvtxs; pi++) {
@@ -407,7 +400,6 @@ idx_t Match_SHEM(ctrl_t *ctrl, graph_t *graph)
   if (!ctrl->no2hop && nunmatched > UNMATCHEDFOR2HOP*nvtxs) 
     cnvtxs = Match_2Hop(ctrl, graph, perm, match, cnvtxs, nunmatched);
 
-
   /* match the final unmatched vertices with themselves and reorder the vertices 
      of the coarse graph for memory-friendly contraction */
   for (cnvtxs=0, i=0; i<nvtxs; i++) {
@@ -430,7 +422,6 @@ idx_t Match_SHEM(ctrl_t *ctrl, graph_t *graph)
   return cnvtxs;
 }
 
-
 /*************************************************************************/
 /*! This function matches the unmatched vertices using a 2-hop matching 
     that involves vertices that are two hops away from each other. */
@@ -448,7 +439,6 @@ idx_t Match_2Hop(ctrl_t *ctrl, graph_t *graph, idx_t *perm, idx_t *match,
 
   return cnvtxs;
 }
-
 
 /*************************************************************************/
 /*! This function matches the unmatched vertices whose degree is less than
@@ -526,7 +516,6 @@ idx_t Match_2HopAny(ctrl_t *ctrl, graph_t *graph, idx_t *perm, idx_t *match,
   *r_nunmatched = nunmatched;
   return cnvtxs;
 }
-
 
 /*************************************************************************/
 /*! This function matches the unmatched vertices whose degree is less than
@@ -616,191 +605,6 @@ idx_t Match_2HopAll(ctrl_t *ctrl, graph_t *graph, idx_t *perm, idx_t *match,
   return cnvtxs;
 }
 
-
-/*************************************************************************/
-/*! This function finds a matching by selecting an adjacent vertex based
-    on the Jaccard coefficient of the adjaceny lists.
- */
-/**************************************************************************/
-idx_t Match_JC(ctrl_t *ctrl, graph_t *graph)
-{
-  idx_t i, pi, ii, iii, j, jj, jjj, jjinc, k, nvtxs, ncon, cnvtxs, maxidx, 
-        last_unmatched, avgdegree, bnum;
-  idx_t *xadj, *vwgt, *adjncy, *adjwgt, *maxvwgt;
-  idx_t *match, *cmap, *degrees, *perm, *tperm, *vec, *marker;
-  idx_t mytwgt, xtwgt, ctwgt;
-  real_t bscore, score;
-
-  WCOREPUSH;
-
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_startcputimer(ctrl->MatchTmr));
-
-  nvtxs  = graph->nvtxs;
-  ncon   = graph->ncon;
-  xadj   = graph->xadj;
-  vwgt   = graph->vwgt;
-  adjncy = graph->adjncy;
-  adjwgt = graph->adjwgt;
-  cmap   = graph->cmap;
-
-  maxvwgt  = ctrl->maxvwgt;
-
-  match   = iset(nvtxs, UNMATCHED, iwspacemalloc(ctrl, nvtxs));
-  perm    = iwspacemalloc(ctrl, nvtxs);
-  tperm   = iwspacemalloc(ctrl, nvtxs);
-  degrees = iwspacemalloc(ctrl, nvtxs);
-
-  irandArrayPermute(nvtxs, tperm, nvtxs/8, 1);
-
-  avgdegree = 4.0*(xadj[nvtxs]/nvtxs);
-  for (i=0; i<nvtxs; i++) {
-    bnum = sqrt(1+xadj[i+1]-xadj[i]);
-    degrees[i] = (bnum > avgdegree ? avgdegree : bnum);
-  }
-  BucketSortKeysInc(ctrl, nvtxs, avgdegree, degrees, tperm, perm);
-
-  /* point to the wspace vectors that are not needed any more */
-  vec    = tperm;
-  marker = degrees;
-  iset(nvtxs, -1, vec);
-  iset(nvtxs, -1, marker);
-
-  for (cnvtxs=0, last_unmatched=0, pi=0; pi<nvtxs; pi++) {
-    i = perm[pi];
-
-    if (match[i] == UNMATCHED) {  /* Unmatched */
-      maxidx = i;
-
-      if ((ncon == 1 ? vwgt[i] < maxvwgt[0] : ivecle(ncon, vwgt+i*ncon, maxvwgt))) {
-        /* Deal with island vertices. Find a non-island and match it with. 
-           The matching ignores ctrl->maxvwgt requirements */
-        if (xadj[i] == xadj[i+1]) {
-          last_unmatched = gk_max(pi, last_unmatched)+1;
-          for (; last_unmatched<nvtxs; last_unmatched++) {
-            j = perm[last_unmatched];
-            if (match[j] == UNMATCHED) {
-              maxidx = j;
-              break;
-            }
-          }
-        }
-        else {
-          if (ncon == 1) {
-            /* Find a max JC pair, subject to maxvwgt constraints */
-            if (xadj[i+1]-xadj[i] < avgdegree) {
-              marker[i] = i;
-              bscore = 0.0;
-              mytwgt = 0;
-              for (j=xadj[i]; j<xadj[i+1]; j++) {
-                mytwgt += 1;//adjwgt[j];
-                vec[adjncy[j]] = 1;//adjwgt[j];
-              }
-
-              /* single constraint pairing */
-#ifdef XXX
-              for (j=xadj[i]; j<xadj[i+1]; j++) {
-                ii = adjncy[j];
-                if (marker[ii] == i || match[ii] != UNMATCHED || vwgt[i]+vwgt[ii] > maxvwgt[0])
-                  continue;
-
-                ctwgt = xtwgt = 0;
-                for (jj=xadj[ii]; jj<xadj[ii+1]; jj++) {
-                  xtwgt += adjwgt[jj];
-                  if (vec[adjncy[jj]] > 0)
-                    ctwgt += vec[adjncy[jj]] + adjwgt[jj];
-                  else if (adjncy[jj] == i) {
-                    ctwgt += adjwgt[jj];
-                    xtwgt -= adjwgt[jj];
-                  }
-                }
-
-                score = 1.0*ctwgt/(mytwgt+xtwgt-ctwgt);
-                if (score > bscore) {
-                  bscore = score;
-                  maxidx = ii;
-                }
-                marker[ii] = i;
-              }
-#endif
-
-              for (j=xadj[i]; j<xadj[i+1]; j++) {
-                ii = adjncy[j];
-                for (jj=xadj[ii]; jj<xadj[ii+1]; jj++) {
-                  iii = adjncy[jj];
-  
-                  if (marker[iii] == i || match[iii] != UNMATCHED || vwgt[i]+vwgt[iii] > maxvwgt[0])
-                    continue;
-  
-                  ctwgt = xtwgt = 0;
-                  for (jjj=xadj[iii]; jjj<xadj[iii+1]; jjj++) {
-                    xtwgt += 1;//adjwgt[jjj];
-                    if (vec[adjncy[jjj]] > 0)
-                      ctwgt += 2;//vec[adjncy[jjj]] + adjwgt[jjj];
-                    else if (adjncy[jjj] == i) 
-                      ctwgt += 10*adjwgt[jjj];
-                  }
-  
-                  score = 1.0*ctwgt/(mytwgt+xtwgt);
-                  //printf("%"PRIDX" %"PRIDX" %"PRIDX" %.4f\n", mytwgt, xtwgt, ctwgt, score);
-                  if (score > bscore) {
-                    bscore = score;
-                    maxidx = iii;
-                  }
-                  marker[iii] = i;
-                }
-              }
-  
-              /* reset vec array */
-              for (j=xadj[i]; j<xadj[i+1]; j++) 
-                vec[adjncy[j]] = -1;
-            }
-          }
-          else {
-            /* multi-constraint version */
-            for (j=xadj[i]; j<xadj[i+1]; j++) {
-              k = adjncy[j];
-              if (match[k] == UNMATCHED && 
-                  ivecaxpylez(ncon, 1, vwgt+i*ncon, vwgt+k*ncon, maxvwgt)) {
-                maxidx = k;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (maxidx != UNMATCHED) {
-        cmap[i]  = cmap[maxidx] = cnvtxs++;
-        match[i] = maxidx;
-        match[maxidx] = i;
-      }
-    }
-  }
-
-
-  /* match the final unmatched vertices with themselves and reorder the vertices 
-     of the coarse graph for memory-friendly contraction */
-  for (cnvtxs=0, i=0; i<nvtxs; i++) {
-    if (match[i] == UNMATCHED) {
-      match[i] = i;
-      cmap[i]  = cnvtxs++;
-    }
-    else {
-      if (i <= match[i]) 
-        cmap[i] = cmap[match[i]] = cnvtxs++;
-    }
-  }
-
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->MatchTmr));
-
-  CreateCoarseGraph(ctrl, graph, cnvtxs, match);
-
-  WCOREPOP;
-
-  return cnvtxs;
-}
-
-
 /*************************************************************************/
 /*! This function prints various stats for each graph during coarsening 
  */
@@ -816,7 +620,6 @@ void PrintCGraphStats(ctrl_t *ctrl, graph_t *graph)
     printf(" %8"PRIDX":%8"PRIDX, ctrl->maxvwgt[i], graph->tvwgt[i]);
   printf(" ]\n");
 }
-
 
 /*************************************************************************/
 /*! This function creates the coarser graph. Depending on the size of the
@@ -906,7 +709,6 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
       if (dovsize)
         cvsize[cnvtxs] += vsize[u];
     }
-
 
     /* take care of the edges */ 
     if ((xadj[v+1]-xadj[v] + xadj[u+1]-xadj[u]) < (mask>>2)) { /* use mask */
@@ -1005,7 +807,6 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
         dtable[cadjncy[j]] = -1;  
     }
 
-
     /* Determine the median weight of the incident edges, which will be used
        to keep an edge (u, v) iff wgt(u, v) >= min(medianewgts[u], medianewgts[v]) */
     if (dropedges) {
@@ -1024,7 +825,6 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
     cnedges         += nedges;
     cxadj[++cnvtxs]  = cnedges;
   }
-
 
   /* compact the adjacency structure of the coarser graph to keep only +ve edges */
   if (dropedges) { 
@@ -1069,7 +869,6 @@ void CreateCoarseGraph(ctrl_t *ctrl, graph_t *graph, idx_t cnvtxs,
   WCOREPOP;
 }
 
-
 /*************************************************************************/
 /*! Setup the various arrays for the coarse graph 
  */
@@ -1103,7 +902,6 @@ graph_t *SetupCoarseGraph(graph_t *graph, idx_t cnvtxs, int dovsize)
 
   return cgraph;
 }
-
 
 /*************************************************************************/
 /*! This function re-adjusts the amount of memory that was allocated if

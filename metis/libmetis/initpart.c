@@ -14,54 +14,6 @@
 #include "metislib.h"
 
 /*************************************************************************/
-/*! This function computes the initial bisection of the coarsest graph */
-/*************************************************************************/
-void Init2WayPartition(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, 
-         idx_t niparts) 
-{
-  mdbglvl_et dbglvl;
-
-  ASSERT(graph->tvwgt[0] >= 0);
-
-  dbglvl = ctrl->dbglvl;
-  IFSET(ctrl->dbglvl, METIS_DBG_REFINE, ctrl->dbglvl -= METIS_DBG_REFINE);
-  IFSET(ctrl->dbglvl, METIS_DBG_MOVEINFO, ctrl->dbglvl -= METIS_DBG_MOVEINFO);
-
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_startcputimer(ctrl->InitPartTmr));
-
-  switch (ctrl->iptype) {
-    case METIS_IPTYPE_RANDOM:
-      if (graph->ncon == 1)
-        RandomBisection(ctrl, graph, ntpwgts, niparts);
-      else
-        McRandomBisection(ctrl, graph, ntpwgts, niparts);
-      break;
-
-    case METIS_IPTYPE_GROW:
-      if (graph->nedges == 0)
-        if (graph->ncon == 1)
-          RandomBisection(ctrl, graph, ntpwgts, niparts);
-        else
-          McRandomBisection(ctrl, graph, ntpwgts, niparts);
-      else
-        if (graph->ncon == 1)
-          GrowBisection(ctrl, graph, ntpwgts, niparts);
-        else
-          McGrowBisection(ctrl, graph, ntpwgts, niparts);
-      break;
-
-    default:
-      gk_errexit(SIGERR, "Unknown initial partition type: %d\n", ctrl->iptype);
-  }
-
-  IFSET(ctrl->dbglvl, METIS_DBG_IPART, printf("Initial Cut: %"PRIDX"\n", graph->mincut));
-  IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->InitPartTmr));
-  ctrl->dbglvl = dbglvl;
-
-}
-
-
-/*************************************************************************/
 /*! This function computes the initial separator of the coarsest graph */
 /*************************************************************************/
 void InitSeparator(ctrl_t *ctrl, graph_t *graph, idx_t niparts) 
@@ -103,7 +55,6 @@ void InitSeparator(ctrl_t *ctrl, graph_t *graph, idx_t niparts)
   ctrl->dbglvl = dbglvl;
 
 }
-
 
 /*************************************************************************/
 /*! This function computes a bisection of a graph by randomly assigning
@@ -179,7 +130,6 @@ void RandomBisection(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts,
   WCOREPOP;
 }
 
-
 /*************************************************************************/
 /*! This function takes a graph and produces a bisection by using a region
     growing algorithm. The resulting bisection is refined using FM.
@@ -220,7 +170,6 @@ void GrowBisection(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts,
 
     pwgts[1] = graph->tvwgt[0];
     pwgts[0] = 0;
-
 
     queue[0] = irandInRange(nvtxs);
     touched[queue[0]] = 1;
@@ -315,114 +264,6 @@ void GrowBisection(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts,
   WCOREPOP;
 }
 
-
-/*************************************************************************/
-/*! This function takes a multi-constraint graph and computes a bisection 
-    by randomly assigning the vertices and then refining it. The resulting
-    partition is returned in graph->where.
-*/
-/**************************************************************************/
-void McRandomBisection(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, 
-         idx_t niparts)
-{
-  idx_t i, ii, j, k, nvtxs, ncon, from, bestcut=0, mincut, inbfs, qnum;
-  idx_t *bestwhere, *where, *perm, *counts;
-  idx_t *vwgt;
-
-  WCOREPUSH;
-
-  nvtxs = graph->nvtxs;
-  ncon  = graph->ncon;
-  vwgt  = graph->vwgt;
-
-  Allocate2WayPartitionMemory(ctrl, graph);
-  where = graph->where;
-
-  bestwhere = iwspacemalloc(ctrl, nvtxs);
-  perm      = iwspacemalloc(ctrl, nvtxs);
-  counts    = iwspacemalloc(ctrl, ncon);
-
-  for (inbfs=0; inbfs<2*niparts; inbfs++) {
-    irandArrayPermute(nvtxs, perm, nvtxs/2, 1);
-    iset(ncon, 0, counts);
-
-    /* partition by splitting the queues randomly */
-    for (ii=0; ii<nvtxs; ii++) {
-      i        = perm[ii];
-      qnum     = iargmax(ncon, vwgt+i*ncon,1);
-      where[i] = (counts[qnum]++)%2;
-    }
-
-    Compute2WayPartitionParams(ctrl, graph);
-
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-    Balance2Way(ctrl, graph, ntpwgts);
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-    Balance2Way(ctrl, graph, ntpwgts);
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-
-    if (inbfs == 0 || bestcut >= graph->mincut) {
-      bestcut = graph->mincut;
-      icopy(nvtxs, where, bestwhere);
-      if (bestcut == 0)
-        break;
-    }
-  }
-
-  graph->mincut = bestcut;
-  icopy(nvtxs, bestwhere, where);
-
-  WCOREPOP;
-}
-
-
-/*************************************************************************/
-/*! This function takes a multi-constraint graph and produces a bisection 
-    by using a region growing algorithm. The resulting partition is 
-    returned in graph->where.
-*/
-/*************************************************************************/
-void McGrowBisection(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, 
-         idx_t niparts)
-{
-  idx_t i, j, k, nvtxs, ncon, from, bestcut=0, mincut, inbfs;
-  idx_t *bestwhere, *where;
-
-  WCOREPUSH;
-
-  nvtxs = graph->nvtxs;
-
-  Allocate2WayPartitionMemory(ctrl, graph);
-  where = graph->where;
-
-  bestwhere = iwspacemalloc(ctrl, nvtxs);
-
-  for (inbfs=0; inbfs<2*niparts; inbfs++) {
-    iset(nvtxs, 1, where);
-    where[irandInRange(nvtxs)] = 0;
-
-    Compute2WayPartitionParams(ctrl, graph);
-
-    Balance2Way(ctrl, graph, ntpwgts);
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-    Balance2Way(ctrl, graph, ntpwgts);
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-
-    if (inbfs == 0 || bestcut >= graph->mincut) {
-      bestcut = graph->mincut;
-      icopy(nvtxs, where, bestwhere);
-      if (bestcut == 0)
-        break;
-    }
-  }
-
-  graph->mincut = bestcut;
-  icopy(nvtxs, bestwhere, where);
-
-  WCOREPOP;
-}
-
-
 /*************************************************************************/
 /* This function takes a graph and produces a tri-section into left, right,
    and separator using a region growing algorithm. The resulting separator
@@ -452,7 +293,6 @@ void GrowBisectionNode(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts,
 
   onemaxpwgt = ctrl->ubfactors[0]*graph->tvwgt[0]*0.5;
   oneminpwgt = (1.0/ctrl->ubfactors[0])*graph->tvwgt[0]*0.5;
-
 
   /* Allocate refinement memory. Allocate sufficient memory for both edge and node */
   graph->pwgts  = imalloc(3, "GrowBisectionNode: pwgts");
@@ -547,75 +387,6 @@ void GrowBisectionNode(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts,
         inbfs, graph->pwgts[0], graph->pwgts[1], graph->pwgts[2], bestcut); 
     */
     
-    if (inbfs == 0 || bestcut > graph->mincut) {
-      bestcut = graph->mincut;
-      icopy(nvtxs, where, bestwhere);
-    }
-  }
-
-  graph->mincut = bestcut;
-  icopy(nvtxs, bestwhere, where);
-
-  WCOREPOP;
-}
-
-
-/*************************************************************************/
-/* This function takes a graph and produces a tri-section into left, right,
-   and separator using a region growing algorithm. The resulting separator
-   is refined using node FM.
-   The resulting partition is returned in graph->where.
-*/
-/**************************************************************************/
-void GrowBisectionNode2(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, 
-         idx_t niparts)
-{
-  idx_t i, j, k, nvtxs, bestcut=0, mincut, inbfs;
-  idx_t *xadj, *where, *bndind, *bestwhere;
-
-  WCOREPUSH;
-
-  nvtxs  = graph->nvtxs;
-  xadj   = graph->xadj;
-
-  /* Allocate refinement memory. Allocate sufficient memory for both edge and node */
-  graph->pwgts  = imalloc(3, "GrowBisectionNode: pwgts");
-  graph->where  = imalloc(nvtxs, "GrowBisectionNode: where");
-  graph->bndptr = imalloc(nvtxs, "GrowBisectionNode: bndptr");
-  graph->bndind = imalloc(nvtxs, "GrowBisectionNode: bndind");
-  graph->id     = imalloc(nvtxs, "GrowBisectionNode: id");
-  graph->ed     = imalloc(nvtxs, "GrowBisectionNode: ed");
-  graph->nrinfo = (nrinfo_t *)gk_malloc(nvtxs*sizeof(nrinfo_t), "GrowBisectionNode: nrinfo");
-  
-  bestwhere = iwspacemalloc(ctrl, nvtxs);
-
-  where  = graph->where;
-  bndind = graph->bndind;
-
-  for (inbfs=0; inbfs<niparts; inbfs++) {
-    iset(nvtxs, 1, where);
-    if (inbfs > 0)
-      where[irandInRange(nvtxs)] = 0;
-
-    Compute2WayPartitionParams(ctrl, graph);
-    General2WayBalance(ctrl, graph, ntpwgts);
-    FM_2WayRefine(ctrl, graph, ntpwgts, ctrl->niter);
-
-    /* Construct and refine the vertex separator */
-    for (i=0; i<graph->nbnd; i++) {
-      j = bndind[i];
-      if (xadj[j+1]-xadj[j] > 0) /* ignore islands */
-        where[j] = 2;
-    }
-
-    Compute2WayNodePartitionParams(ctrl, graph); 
-    FM_2WayNodeRefine2Sided(ctrl, graph, 4);
-
-    /*
-    printf("ISep: [%"PRIDX" %"PRIDX" %"PRIDX" %"PRIDX"] %"PRIDX"\n", 
-        inbfs, graph->pwgts[0], graph->pwgts[1], graph->pwgts[2], bestcut); 
-    */
-
     if (inbfs == 0 || bestcut > graph->mincut) {
       bestcut = graph->mincut;
       icopy(nvtxs, where, bestwhere);

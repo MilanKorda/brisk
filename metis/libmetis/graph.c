@@ -10,7 +10,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************/
 /*! This function sets up the graph from the user input */
 /*************************************************************************/
@@ -52,7 +51,6 @@ graph_t *SetupGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t ncon, idx_t *xadj,
     graph->invtvwgt[i] = 1.0/(graph->tvwgt[i] > 0 ? graph->tvwgt[i] : 1);
   }
 
-
   if (ctrl->objtype == METIS_OBJTYPE_VOL) { 
     /* Setup the vsize */
     if (vsize) {
@@ -81,7 +79,6 @@ graph_t *SetupGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t ncon, idx_t *xadj,
     }
   }
 
-
   /* setup various derived info */
   SetupGraph_tvwgt(graph);
 
@@ -92,7 +89,6 @@ graph_t *SetupGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t ncon, idx_t *xadj,
 
   return graph;
 }
-
 
 /*************************************************************************/
 /*! Set's up the tvwgt/invtvwgt info */
@@ -112,7 +108,6 @@ void SetupGraph_tvwgt(graph_t *graph)
   }
 }
 
-
 /*************************************************************************/
 /*! Set's up the label info */
 /*************************************************************************/
@@ -126,7 +121,6 @@ void SetupGraph_label(graph_t *graph)
   for (i=0; i<graph->nvtxs; i++)
     graph->label[i] = i;
 }
-
 
 /*************************************************************************/
 /*! Setup the various arrays for the split graph */
@@ -156,7 +150,6 @@ graph_t *SetupSplitGraph(graph_t *graph, idx_t snvtxs, idx_t snedges)
   return sgraph;
 }
 
-
 /*************************************************************************/
 /*! This function creates and initializes a graph_t data structure */
 /*************************************************************************/
@@ -170,7 +163,6 @@ graph_t *CreateGraph(void)
 
   return graph;
 }
-
 
 /*************************************************************************/
 /*! This function initializes a graph_t data structure */
@@ -205,7 +197,6 @@ void InitGraph(graph_t *graph)
   graph->free_adjncy = 1;
   graph->free_adjwgt = 1;
 
-
   /* memory for the partition/refinement structure */
   graph->where     = NULL;
   graph->pwgts     = NULL;
@@ -222,7 +213,6 @@ void InitGraph(graph_t *graph)
   graph->finer     = NULL;
 
 }
-
 
 /*************************************************************************/
 /*! This function frees the memory storing the structure of the graph */
@@ -242,7 +232,6 @@ void FreeSData(graph_t *graph)
     gk_free((void **)&graph->adjwgt, LTERM);
 }
 
-
 /*************************************************************************/
 /*! This function frees the refinement/partition memory stored in a graph */
 /*************************************************************************/
@@ -254,13 +243,11 @@ void FreeRData(graph_t *graph)
   if ((void *)graph->ckrinfo == (void *)graph->vkrinfo)
     graph->ckrinfo = NULL;
 
-
   /* free partition/refinement structure */
   gk_free((void **)&graph->where, &graph->pwgts, &graph->id, &graph->ed, 
       &graph->bndptr, &graph->bndind, &graph->nrinfo, &graph->ckrinfo, 
       &graph->vkrinfo, LTERM);
 }
-
 
 /*************************************************************************/
 /*! This function deallocates any memory stored in a graph */
@@ -282,7 +269,6 @@ void FreeGraph(graph_t **r_graph)
 
   *r_graph = NULL;
 }
-
 
 /*************************************************************************/
 /*! This function writes the key contents of the graph on disk and frees
@@ -361,7 +347,6 @@ error:
   gk_rmpath(outfile);
   graph->ondisk = 0;
 }
-
 
 /*************************************************************************/
 /*! This function reads the key contents of a graph from the disk */

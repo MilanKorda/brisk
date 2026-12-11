@@ -11,17 +11,25 @@
 
 typedef struct { int con, blk, i, j; double v; } Trip;
 
+int brisk_par_nfail = 0, brisk_par_code = 1;     /* (8 December 2026) the failures inside parallel regions (brisk.h, brisk_par_fail) */
+#if defined(BRISK_LIBRARY) && defined(_OPENMP)
+_Thread_local jmp_buf *brisk_par_jb = NULL;      /* (and the guard of a piece of work inside a region, BRISK_PAR_GUARD) */
+_Thread_local int brisk_par_jlv = 0;
+#endif
+
+/* (8 December 2026, the C library's audit, ISSUES 978) xmalloc and xcalloc inside a parallel region under BRISK_PAR_GUARD
+ * (the low-rank factorizations of the constraint matrices, lowrank_block): a failure ends that piece of work and is raised
+ * after the region (brisk.h, brisk_par_fatal); everywhere else exit, as before */
 static void *xmalloc(size_t n) {
     void *p = malloc(n ? n : 1);
-    if (!p) { fprintf(stderr, "brisk: out of memory (%zu bytes)\n", n); exit(1); }
+    if (!p) { fprintf(stderr, "brisk: out of memory (%zu bytes)\n", n); brisk_par_fatal(1); }
     return p;
 }
 static void *xcalloc(size_t n, size_t s) {
     void *p = calloc(n ? n : 1, s);
-    if (!p) { fprintf(stderr, "brisk: out of memory\n"); exit(1); }
+    if (!p) { fprintf(stderr, "brisk: out of memory\n"); brisk_par_fatal(1); }
     return p;
 }
-
 /* 5.12: decimal numbers whose digits fit 2^53 with a power of ten of at most 22 converted exactly
  * by one multiplication or division (Clinger's fast path: both operands exact, one correctly
  * rounded operation), the rest by strtod; 0 when the token is not of that form. The same doubles
@@ -61,8 +69,7 @@ static int next_num(char **pp, double *out) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) { *pp = p; return 0; }
         char *e;
-        { static int fn = -1; if (fn < 0) fn = !getenv("BRISK_NOFASTNUM");
-          if (fn && fast_num(p, &e, out)) { *pp = e; return 1; } }
+        if (fast_num(p, &e, out)) { *pp = e; return 1; }
         double v = strtod(p, &e);
         if (e != p && (*e == '\0' || isspace((unsigned char)*e))) { *out = v; *pp = e; return 1; }
         if (e != p) { *out = v; *pp = e; g_skipped_words++; return 1; }   /* number glued to text */
@@ -143,8 +150,7 @@ void spsym_finish(SpSym *S, int n, int is_lp) {
 /* 23 October 2026: the triplets in the order (blk, con, i, j) of cmp_trip by a stable LSD radix sort, 11 bits a pass,
  * the passes no value needs skipped; nothing when they are in order already. glibc's qsort is a merge sort (stable) at
  * these sizes, so the order, ties included (duplicates are summed in it), is the same. A D-optimal design with 9.9
- * million entries, rebuilt after the free elimination: 3.8 s in qsort's comparisons, 23 a triplet. BRISK_TRIPQSORT=1:
- * qsort. */
+ * million entries, rebuilt after the free elimination: 3.8 s in qsort's comparisons, 23 a triplet. */
 /* the order of a problem written row by row: (constraint, block, i, j), the objective's row (constraint -1) first or,
  * with last = 1, after the constraints */
 static int cmp_rows(const Trip *x, const Trip *y, int last) {
@@ -161,7 +167,7 @@ static void sort_trips(Trip *T, size_t nt) {
     size_t q = 1;
     while (q < nt && cmp_trip(&T[q - 1], &T[q]) <= 0) q++;
     if (q == nt) return;
-    Trip *U = (nt >= 4096 && !getenv("BRISK_TRIPQSORT")) ? malloc(sizeof(Trip) * nt) : NULL;
+    Trip *U = nt >= 4096 ? malloc(sizeof(Trip) * nt) : NULL;
     if (!U) { qsort(T, nt, sizeof(Trip), cmp_trip); return; }
     /* 23 October 2026: a problem written row by row (the free elimination's rebuild: the rows' entries in order, the
      * objective last): one stable counting pass by (block, objective or constraint) gives the order (block, constraint,
@@ -171,7 +177,7 @@ static void sort_trips(Trip *T, size_t nt) {
         while (r < nt && cmp_rows(&T[r - 1], &T[r], last) <= 0) r++;
         if (r < nt) continue;
         int nbk = 0; for (size_t e = 0; e < nt; e++) if (T[e].blk + 1 > nbk) nbk = T[e].blk + 1;
-        size_t *c2 = calloc(2 * (size_t)nbk + 1, sizeof(size_t));
+        size_t *c2 = brisk_try_calloc(2 * (size_t)nbk + 1, sizeof(size_t));
         if (!c2) break;
         for (size_t e = 0; e < nt; e++) c2[2 * (size_t)T[e].blk + (T[e].con >= 0)]++;
         size_t o = 0; for (size_t d = 0; d < 2 * (size_t)nbk; d++) { const size_t c = c2[d]; c2[d] = o; o += c; }
@@ -188,7 +194,7 @@ static void sort_trips(Trip *T, size_t nt) {
         if ((unsigned)T[r].blk > mx[3]) mx[3] = (unsigned)T[r].blk;
     }
     enum { RB = 11, RN = 1 << RB };
-    size_t *cnt = malloc(sizeof(size_t) * RN);
+    size_t *cnt = brisk_try_malloc(sizeof(size_t) * RN);
     if (!cnt) { free(U); qsort(T, nt, sizeof(Trip), cmp_trip); return; }
     Trip *src = T, *dst = U;
     for (int f = 0; f < 4; f++)
@@ -212,10 +218,7 @@ static void sort_trips(Trip *T, size_t nt) {
 int g_dup_inexact = 0;   /* (audit A20) entries given in parts whose exact sum is not a double: no rigorous certificate */
 static void build_blocks(Problem *P, Trip *T, size_t nt, long lower_entries) {
     const int nblk = P->nblk;
-    static int bbdbg = -1; if (bbdbg < 0) bbdbg = getenv("BRISK_FEDBG") != NULL;
-    const double tbb0 = bbdbg ? wtime() : 0;
     sort_trips(T, nt);
-    if (bbdbg && nt > 1000000) printf("   [build_blocks: %zu triplets sorted %.2fs]\n", nt, wtime() - tbb0);
     /* merge duplicates (summed, as SDPA does), then drop entries that cancelled. 31 October 2026 (the owner's external SDP
      * benchmark, audit A20): the sum is exact (an expansion of doubles, two_sum), rounded once; when the exact sum of an
      * entry's parts is not itself a double, the data as given cannot be represented in doubles, and the rigorous bound
@@ -242,13 +245,10 @@ static void build_blocks(Problem *P, Trip *T, size_t nt, long lower_entries) {
         fprintf(stderr, "brisk: warning: %zu duplicate entr%s summed%s\n", ndup, ndup == 1 ? "y" : "ies",
                 lower_entries ? " (the file also has lower-triangle entries: if it lists both triangles, "
                                 "off-diagonals are counted twice)" : "");
-    if (bbdbg && nt > 1000000) printf("   [build_blocks: duplicates merged %.2fs]\n", wtime() - tbb0);
     size_t r = 0;
-    double tfin = 0;
     for (int k = 0; k < nblk; k++) {
         Block *B = &P->blk[k];
         size_t s = r;
-        const double tk0 = bbdbg ? wtime() : 0;
         while (r < nt && T[r].blk == k) r++;
         /* count constraints in [s,r) (con = -1 is C) */
         int ncon = 0;
@@ -283,12 +283,9 @@ static void build_blocks(Problem *P, Trip *T, size_t nt, long lower_entries) {
             B->C.row = xmalloc(sizeof(int)); B->C.col = xmalloc(sizeof(int));
             B->C.val = xmalloc(sizeof(double));
         }
-        const double tf0 = bbdbg ? wtime() : 0;
         spsym_finish(&B->C, B->n, B->type == BLK_LP);
         for (int q = 0; q < ncon; q++) spsym_finish(&B->A[q], B->n, B->type == BLK_LP);
-        if (bbdbg) { tfin += wtime() - tf0; if (r - s > 1000000) printf("   [build_blocks: block %d (%s %d, %d constraints, %zu entries) %.2fs, of which spsym_finish %.2fs]\n", k + 1, B->type == BLK_LP ? "LP" : "SDP", B->n, ncon, r - s, wtime() - tk0, wtime() - tf0); }
     }
-    if (bbdbg && nt > 1000000) printf("   [build_blocks: blocks built %.2fs (spsym_finish %.2fs)]\n", wtime() - tbb0, tfin);
 }
 
 /* A problem built in memory (used by the moment form of the chordal conversion). T is
@@ -401,28 +398,6 @@ bad:
     return -1;
 }
 
-/* 8 November 2026: the problem as it stands, in SDPA sparse form (F0 = -C, F_i = A_i, c = b): for experiments on the
- * presolved problem (BRISK_WRITEFR, main.c). Semidefinite and LP blocks only; returns 0, or -1 */
-int write_sdpa(const Problem *P, const char *fname) {
-    for (int k = 0; k < P->nblk; k++) if (P->blk[k].type != BLK_SDP && P->blk[k].type != BLK_LP) return -1;
-    FILE *f = fopen(fname, "w");
-    if (!f) return -1;
-    fprintf(f, "%d\n%d\n", P->m, P->nblk);
-    for (int k = 0; k < P->nblk; k++) fprintf(f, "%d%c", P->blk[k].type == BLK_LP ? -P->blk[k].n : P->blk[k].n, k + 1 < P->nblk ? ' ' : '\n');
-    for (int i = 0; i < P->m; i++) fprintf(f, "%.17g%c", P->b[i], i + 1 < P->m ? ' ' : '\n');
-    for (int k = 0; k < P->nblk; k++) {
-        const SpSym *C = &P->blk[k].C;
-        for (int q = 0; q < C->nnz; q++) fprintf(f, "0 %d %d %d %.17g\n", k + 1, C->row[q] + 1, C->col[q] + 1, -C->val[q]);
-    }
-    for (int k = 0; k < P->nblk; k++) {
-        const Block *B = &P->blk[k];
-        for (int t = 0; t < B->ncon; t++) {
-            const SpSym *A = &B->A[t];
-            for (int q = 0; q < A->nnz; q++) fprintf(f, "%d %d %d %d %.17g\n", B->con[t] + 1, k + 1, A->row[q] + 1, A->col[q] + 1, A->val[q]);
-        }
-    }
-    return fclose(f) == 0 ? 0 : -1;
-}
 int read_sdpa(const char *fname, Problem *P) {
     FILE *f = fopen(fname, "rb");
     if (!f) { fprintf(stderr, "brisk: cannot open %s\n", fname); return -1; }
@@ -612,7 +587,6 @@ static void sp_mulvec(const SpSym *S, const double *x, double *y, int n) {   /* 
  * not depend on the order of the calls), orthonormalized by Gram-Schmidt twice, and the eigendecomposition of U' T U, of
  * order p. On success the first ne columns of T hold U times its eigenvectors and the ne eigenvalues are returned; NULL,
  * with T unchanged, when U' T U does not show the rank r. */
-static long lr_range_used = 0;     /* (constraints factored by lowrank_range_eig, for BRISK_LRDBG) */
 static double *lowrank_range_eig(double *T, int k, int r, int *ne_out) {
     const int one = 1, p = r + 4 < k ? r + 4 : k;
     const double d1 = 1.0, d0 = 0.0;
@@ -746,7 +720,7 @@ static int lowrank_factor(const SpSym *S, int n, int kmax, double **Wout, double
          * 3,120 constraints of rank about 3 on supports of order up to 64, 1.7 s of setup with the full
          * eigendecomposition). When the projection does not show the rank r (the range missed), the full one below. */
         ev = lowrank_range_eig(T, k, rhint, &ne);
-        if (ev) { lr_range_used++; rank = 0; goto vectors; }
+        if (ev) { rank = 0; goto vectors; }
         ne = k;
     }
     ev = xmalloc(sizeof(double) * k);
@@ -805,9 +779,7 @@ fail:
  * constraints of a block (Om: n x KM, Zv: n x 2, both row-major, drawn once per block from the block's random state),
  * each product one pass over the constraint's entries for all columns, and no random state inside: the constraints run
  * on the threads with the same result at any thread count (make reprotest). PhaseLift (SDP, n = 250, 1,000 dense
- * rank-one constraints): presolve 10.6 -> 7.9 s. BRISK_LRMM=0: one constraint after another from one random stream, as
- * in 1.6.1. */
-static int lrmm_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("BRISK_LRMM"); on = e ? atoi(e) : 1; } return on; }
+ * rank-one constraints): presolve 10.6 -> 7.9 s. */
 static void sp_mulblk(const SpSym *S, const double *X, int ldx, int k, double *Y, int n) {   /* Y (n x k, row-major) = S X */
     memset(Y, 0, sizeof(double) * (size_t)n * k);
     for (int q = 0; q < S->ef; q++) {
@@ -989,24 +961,24 @@ static void lowrank_block(Block *B, const Params *par, double cost_now) {
      * between the two passes so that a taken route gets the same factors as before (delay_indep_n32, a control LMI:
      * 1,056 eigendecompositions with vectors, 0.56 s, for a route that is not taken) */
     const unsigned long rng0 = lr_rng;
-    const double tw0 = wtime();
-    const int mm = lrmm_on();
     const int KM = kmax;
     double *Om = NULL, *Zv = NULL;
 #ifdef _OPENMP
-    const int mm_par = mm && omp_get_max_threads() > 1 && !omp_in_parallel() && (double)nc * n * n >= 2e5;
+    const int mm_par = omp_get_max_threads() > 1 && !omp_in_parallel() && (double)nc * n * n >= 2e5;
 #else
     const int mm_par = 0;
 #endif
-    if (mm) {
+    {
         Om = xmalloc(sizeof(double) * (size_t)n * KM); Zv = xmalloc(sizeof(double) * (size_t)n * 2);
         for (size_t i = 0; i < (size_t)n * KM; i++) Om[i] = lr_rand();
         for (size_t i = 0; i < (size_t)n * 2; i++) Zv[i] = lr_rand();
         for (int t0 = 0; t0 < nc && ok; t0 += 256) {
             const int t1 = t0 + 256 < nc ? t0 + 256 : nc;
+            const int pm_ = brisk_par_mark();
             #pragma omp parallel for schedule(dynamic, 4) if (mm_par)
             for (int t = t0; t < t1; t++)
-                rk[t] = lowrank_factor_mm(&B->A[t], n, B->A[t].nr <= small ? small : kmax, Om, KM, Zv, NULL, NULL, -1);
+                BRISK_PAR_GUARD(rk[t] = lowrank_factor_mm(&B->A[t], n, B->A[t].nr <= small ? small : kmax, Om, KM, Zv, NULL, NULL, -1), rk[t] = -1);
+            brisk_par_raise(pm_);
             for (int t = t0; t < t1 && ok; t++) {
                 if (rk[t] < 0) ok = 0; else R += rk[t];
                 if (ok && par->lowrank < 0) {
@@ -1015,40 +987,27 @@ static void lowrank_block(Block *B, const Params *par, double cost_now) {
                 }
             }
         }
-    } else
-    for (int t = 0; t < nc && ok; t++) {
-        rk[t] = lowrank_factor(&B->A[t], n, B->A[t].nr <= small ? small : kmax, NULL, NULL, -1);
-        if (rk[t] < 0) ok = 0; else R += rk[t];
-        if (ok && par->lowrank < 0) {
-            double lbt = cb * (nd * nd * (R + (nc - t - 1)) + nd * (double)(R + nc - t - 1) * (R + nc - t - 1));
-            if (lbt >= cost_now) ok = 0;
-        }
     }
-    const double tw1 = wtime();
     double cost_lr = cb * (nd * nd * R + nd * (double)R * R) + 0.3 * cs * (double)R * R;
     /* single-buffer mode; 27 October 2026: when P and Q do not fit the budget as R x R matrices (or pass 32 MB) the
      * route forms them in tiles that stay in a core's cache (solver.c, schur_lowrank_tiles), and its memory is then the
      * two n x R factors */
 #define LR_MEM(R_) (8.0 * (double)(R_) * (R_) <= par->dense_mem ? 8.0 * (double)(R_) * (R_) : 16.0 * nd * (double)(R_))
     double mem = LR_MEM(R);
-    if (getenv("BRISK_LRDBG")) printf("   [low-rank block: n %d, %d constraints, rank %ld (ok %d): cost %.3g against the routes' %.3g, memory %.3g of %.3g]\n", n, nc, R, ok, cost_lr, cost_now, mem, par->dense_mem);
     if (ok && (par->lowrank > 0 || (cost_lr < lr_margin() * cost_now && mem <= par->dense_mem))) {
         lr_rng = rng0;
         long R2 = 0;
-        const long used0 = lr_range_used;
-        if (mm) {
+        {
             int *rk2 = xmalloc(sizeof(int) * nc);
+            const int pm_ = brisk_par_mark();
             #pragma omp parallel for schedule(dynamic, 4) if (mm_par)
             for (int t = 0; t < nc; t++)
-                rk2[t] = lowrank_factor_mm(&B->A[t], n, B->A[t].nr <= small ? small : kmax, Om, KM, Zv, &Ws[t], &Ss[t], rk[t]);
+                BRISK_PAR_GUARD(rk2[t] = lowrank_factor_mm(&B->A[t], n, B->A[t].nr <= small ? small : kmax, Om, KM, Zv, &Ws[t], &Ss[t], rk[t]),
+                                (rk2[t] = -1, Ws[t] = NULL, Ss[t] = NULL));
+            brisk_par_raise(pm_);
             for (int t = 0; t < nc && ok; t++) { if (rk2[t] < 0) ok = 0; else { rk[t] = rk2[t]; R2 += rk2[t]; } }
             free(rk2);
-        } else
-        for (int t = 0; t < nc && ok; t++) {
-            const int r2 = lowrank_factor(&B->A[t], n, B->A[t].nr <= small ? small : kmax, &Ws[t], &Ss[t], rk[t]);
-            if (r2 < 0) ok = 0; else { rk[t] = r2; R2 += r2; }
         }
-        if (getenv("BRISK_LRDBG")) printf("   [low-rank factors: %ld of %d constraints from the range of their matrix]\n", lr_range_used - used0, nc);
         if (ok && R2 != R) {     /* (the vectors' pass found another rank somewhere: decide again on it) */
             R = R2; cost_lr = cb * (nd * nd * R + nd * (double)R * R) + 0.3 * cs * (double)R * R; mem = LR_MEM(R);
             if (!(par->lowrank > 0 || (cost_lr < lr_margin() * cost_now && mem <= par->dense_mem))) ok = 0;
@@ -1071,7 +1030,6 @@ static void lowrank_block(Block *B, const Params *par, double cost_now) {
         }
         B->lr_off[nc] = (int)c;
     }
-    if (getenv("BRISK_LRDBG")) printf("   [low-rank checks of the block: ranks %.3f s, factors %.3f s%s]\n", tw1 - tw0, wtime() - tw1, mm ? " (shared vectors, threads)" : "");
     free(Om); free(Zv);
     for (int t = 0; t < nc; t++) { free(Ws[t]); free(Ss[t]); }
     free(Ws); free(Ss); free(rk);
@@ -1116,16 +1074,14 @@ static int cmp_ldtrip(const void *a, const void *b) {
  * entries on unit columns (exact). Then tr(A_t X A_u Zi) = tr(S_t P S_u Q) with P = D'XD, Q = D'Zi D, the virtual
  * block holds 1 to 2 entries a constraint, and the pairs of two rank-one constraints are P_tu Q_tu. The dense route
  * took 2 n^3 per such constraint and m_d^2 n^2 for their pairs (2.7 s an assembly); the block-level low-rank route
- * counts every sparse constraint's factor too (R = 10,100 against 2,000). BRISK_LRDICT=0 off. */
+ * counts every sparse constraint's factor too (R = 10,100 against 2,000). */
 static double lrdict_build(Block *B, const Params *par) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_LRDICT"); on = e ? atoi(e) : 1; }
     const int n = B->n, nc = B->ncon;
     const double n2 = (double)n * n;
-    if (!on || par->dict == 0 || par->lowrank == 0 || nc < 2 || n < 16) return 1e300;
+    if (par->dict == 0 || par->lowrank == 0 || nc < 2 || n < 16) return 1e300;
     int *rk = xcalloc(nc, sizeof(int)); double **Ws = xcalloc(nc, sizeof(double *)), **Ss = xcalloc(nc, sizeof(double *));
     int nl = 0; long nv = 0;
-    const double tw0 = wtime();
-    if (lrmm_on()) {
+    {
         const int KM = 8 < n ? 8 : n;
         double *Om = xmalloc(sizeof(double) * (size_t)n * KM), *Zv = xmalloc(sizeof(double) * (size_t)n * 2);
         for (size_t i = 0; i < (size_t)n * KM; i++) Om[i] = lr_rand();
@@ -1135,29 +1091,22 @@ static double lrdict_build(Block *B, const Params *par) {
 #else
         const int mm_par = 0;
 #endif
+        const int pm_ = brisk_par_mark();
         #pragma omp parallel for schedule(dynamic, 4) if (mm_par)
         for (int t = 0; t < nc; t++) {
             const SpSym *S = &B->A[t];
             if (S->ef < 0.25 * n2) continue;
             double *W = NULL, *sg = NULL;
-            int r = lowrank_factor_mm(S, n, 8, Om, KM, Zv, &W, &sg, -1);
-            if (r == 1) rank1_exact(S, n, W, sg);
+            int r;
+            BRISK_PAR_GUARD((r = lowrank_factor_mm(S, n, 8, Om, KM, Zv, &W, &sg, -1), r == 1 ? rank1_exact(S, n, W, sg) : (void)0),
+                            (r = -1, W = NULL, sg = NULL));
             if (r > 0 && r <= 8 && 4.0 * n * r <= S->ef) { rk[t] = r; Ws[t] = W; Ss[t] = sg; }
             else { free(W); free(sg); }
         }
+        brisk_par_raise(pm_);
         for (int t = 0; t < nc; t++) if (rk[t]) { nl++; nv += rk[t]; }
         free(Om); free(Zv);
-    } else
-    for (int t = 0; t < nc; t++) {
-        const SpSym *S = &B->A[t];
-        if (S->ef < 0.25 * n2) continue;
-        double *W = NULL, *sg = NULL;
-        int r = lowrank_factor(S, n, 8, &W, &sg, -1);
-        if (r == 1) rank1_exact(S, n, W, sg);
-        if (r > 0 && r <= 8 && 4.0 * n * r <= S->ef) { rk[t] = r; Ws[t] = W; Ss[t] = sg; nl++; nv += r; }
-        else { free(W); free(sg); }
     }
-    if (getenv("BRISK_LRDBG")) printf("   [low-rank dictionary's factors: %.3f s%s]\n", wtime() - tw0, lrmm_on() ? " (shared vectors, threads)" : "");
     /* 27 October 2026: the virtual block's X and Zi are dense of order nu + nv: within the budget the low-rank route has
      * for its P and Q (a metric-learning LMI, lmnn_n1100_d30: 16,500 constraints of rank two, order 33,000, 17.4 GB;
      * the low-rank route, with the same products, now forms them in panels) */
@@ -1171,7 +1120,6 @@ static double lrdict_build(Block *B, const Params *par) {
         free(seen);
     }
     if (nl < 2 || (par->dict < 0 && 16.0 * (double)(nu0 + nv) * (nu0 + nv) > par->dense_mem)) {
-        if (nl >= 2 && getenv("BRISK_LRDBG")) printf("   [low-rank dictionary not built: its virtual block of order %ld needs %.3g bytes, the budget %.3g]\n", nu0 + nv, 16.0 * (double)(nu0 + nv) * (nu0 + nv), par->dense_mem);
         for (int t = 0; t < nc; t++) { free(Ws[t]); free(Ss[t]); } free(rk); free(Ws); free(Ss); return 1e300;
     }
     double *V = xmalloc(sizeof(double) * (size_t)n * nv);
@@ -1224,7 +1172,6 @@ static double lrdict_build(Block *B, const Params *par) {
     B->vb = vb; B->dV = V; B->dnu = nu; B->dnv = (int)nv; B->dstruct = nl; B->dlr = 1;
     const double nd = n;
     const double form = par->c_blas * 2.0 * (nd * nd * nv + nd * (double)nv * nv) + par->c_sparse * (double)qd * qd;
-    if (getenv("BRISK_LRDBG")) printf("   [low-rank dictionary: n %d, %d of %d constraints by %ld factor columns, %d unit columns: cost %.3g + %.3g]\n", n, nl, nc, nv, nu, cost_vb, form);
     return cost_vb + form;
 }
 
@@ -1315,7 +1262,7 @@ double analyze_sdp_block(Block *B, const Params *par) {
         /* (where the dense product costs 2e9 flops or more, n >= 1000: below that it takes a tenth of a second an
          * iteration at most, and the old path keeps the rounding of the small files: gpp500-1, n = 500, ended
          * at 1.5e-8 instead of 2.5e-9 by the other order of the operations) */
-        if (par->lowrank != 0 && S->ef >= 0.25 * n2 && 2.0 * n3 >= 2e9 && !getenv("BRISK_NODRLR")) {
+        if (par->lowrank != 0 && S->ef >= 0.25 * n2 && 2.0 * n3 >= 2e9) {
             r = lowrank_factor(S, n, 8, &W, &sg, -1);     /* (the randomized range finder samples 8 directions at least) */
             if (r <= 0 || r > 8) { free(W); free(sg); W = NULL; sg = NULL; r = 0; }
         }
@@ -1353,11 +1300,7 @@ double analyze_sdp_block(Block *B, const Params *par) {
     }
     /* dictionary route first (linear-time detection with gates), then low-rank;
      * the cheapest of {current routes, dictionary, low-rank} wins */
-    /* 22 October 2026: the analysis's parts timed with BRISK_SETUPT (delay_indep_n32, a control LMI: 0.57 s of 0.86 s here) */
-    static int setupt = -1; if (setupt < 0) setupt = getenv("BRISK_SETUPT") != NULL;
-    double ts0 = setupt ? wtime() : 0, ts_dict = 0, ts_lrd = 0, ts_lr = 0, ts_cls = 0;
     double cost_dict = (par->dict != 0) ? dict_build(B, par) : 1e300;
-    if (setupt) { ts_dict = wtime() - ts0; ts0 = wtime(); }
     if (!B->vb) {
         /* 5.18: the factors of low-rank constraints as the shared columns, with the gate of the entry-class route
          * below: cheaper by a fifth by the model, on a block whose assembly matters, and a saving of at least 4 % of a
@@ -1365,14 +1308,11 @@ double analyze_sdp_block(Block *B, const Params *par) {
          * occupation-measure dual form, nn_n20_m100_K, OPTIMAL 1.0e-11 -> 1.0e-8 for no time) */
         const double c_lrd = lrdict_build(B, par);
         if (B->vb && !(par->dict > 0 || (c_lrd < 0.8 * cost_now && cost_now > 1e7 && cost_now - c_lrd >= 0.04 * g_fact_ref))) {
-            if (getenv("BRISK_LRDBG")) printf("   [low-rank dictionary not taken: %.3g against %.3g, the factorization %.3g]\n", c_lrd, cost_now, g_fact_ref);
             dict_free(B); B->dlr = 0; cost_dict = 1e300;
         } else cost_dict = c_lrd;
     }
-    if (setupt) { ts_lrd = wtime() - ts0; ts0 = wtime(); }
     if (getenv("BRISK_ORDDBG")) printf("   [block n %d, %d constraints: routes %.3g, dictionary %.3g (%s)]\n", n, nc, cost_now, cost_dict, B->vb ? "built" : "none");
     if (!(B->vb && par->dict > 0)) lowrank_block(B, par, fmin(cost_now, cost_dict));
-    if (setupt) { ts_lr = wtime() - ts0; ts0 = wtime(); }
     if (B->lowrank) dict_free(B);
     else if (B->vb && (par->dict > 0 || cost_dict < cost_now)) { B->dict = 1; cost_now = cost_dict; }
     else dict_free(B);
@@ -1387,11 +1327,9 @@ double analyze_sdp_block(Block *B, const Params *par) {
          * ill-posed problems (moment relaxations of a user's benchmark: 8-240 %, all faster; on the
          * regression sets 0-1.2 % where it lost or tied, e_moment_quadknap 26 -> 70 iterations) */
         const int take = B->cb && (par->cls > 0 || (cost_cls < 0.8 * cost_now && cost_now > 1e7 && cost_now - cost_cls >= 0.04 * g_fact_ref));
-        if (B->cb && getenv("BRISK_CLSDBG")) printf("   [block n %d: entry-class route %.3g against %.3g: %s]\n", n, cost_cls, cost_now, take ? "taken" : "not taken");
         if (take) { B->cls = 1; cost_now = cost_cls; }
         else class_free(B);
     }
-    if (setupt) { ts_cls = wtime() - ts0; printf("   [setup: block n %d, %d constraints: dictionary %.3fs, low-rank dictionary %.3fs, low-rank %.3fs, entry classes %.3fs]\n", n, nc, ts_dict, ts_lrd, ts_lr, ts_cls); }
     if (B->lowrank || B->cls) {                /* all constraints treated as sparse */
         for (int t = 0; t < nc; t++) B->dpos[t] = -1;
         for (int a = 0; a < nd; a++) { free(drW[a]); free(drS[a]); }
@@ -1403,17 +1341,14 @@ double analyze_sdp_block(Block *B, const Params *par) {
      * (the operators define the problem the solver sees). The many-blocks problem of the external benchmark (SDP: 165
      * rank-one constraints of order 33 in each of 16 blocks) spent most of its solve in the entry loops of the operators */
     B->lrop = 0;
-    if (B->lowrank && B->lrR > 0 && !getenv("BRISK_NOLROP")) {
+    if (B->lowrank && B->lrR > 0) {
         double ent = 0;
         for (int t = 0; t < nc; t++) ent += B->A[t].ef;
         const double fsz = (double)n * B->lrR;
         if (2.0 * fsz <= ent && 8.0 * fsz <= 2.6e8) {
             const double ftol = 32.0 * 1.1102230246251565e-16;
-            int okf = 1; double wr = 0, wrn = 0, wrp = 0; const int lrdbg = getenv("BRISK_LRDBG") != NULL;
-            /* (test, 9 November 2026: BRISK_LRNORM=1 measures the error against the constraint's Frobenius norm, the scale of
-             * a backward-stable factorization and of the rounding of the products through the entries) */
-            static int lrnorm = -1; if (lrnorm < 0) { const char *e = getenv("BRISK_LRNORM"); lrnorm = e && atoi(e) != 0; }
-            for (int t = 0; t < nc && (okf || lrdbg); t++) {
+            int okf = 1;
+            for (int t = 0; t < nc && okf; t++) {
                 const SpSym *S = &B->A[t];
                 double amax = 0, emax = 0, fn = 0, en = 0;
                 for (int q = 0; q < S->ef; q++) fn += S->fv[q] * S->fv[q];
@@ -1430,19 +1365,12 @@ double analyze_sdp_block(Block *B, const Params *par) {
                  * |E_t|_F |X|_F: within 32 times that scale, as the entrywise test allows 32 u. Dense constraints of order
                  * 160 factored by an eigendecomposition miss their small entries by about 600 u of the largest while
                  * |E_t|_F is 3.2 sqrt(ef) u |A_t|_F (an outside tester's dependent_measurements, SDP; with the operators
-                 * through the factors 17.0 -> 4.3 s, the errors on the data as read as good). BRISK_LRFRO=0: the entrywise
-                 * test alone */
-                static int lrfro = -1; if (lrfro < 0) { const char *e = getenv("BRISK_LRFRO"); lrfro = !(e && atoi(e) == 0); }
-                const int ok_ent = emax <= ftol * (lrnorm ? fn : amax);
-                const int ok_fro = lrfro && sqrt(en) <= 32.0 * sqrt((double)S->ef) * 1.1102230246251565e-16 * fn;
+                 * through the factors 17.0 -> 4.3 s, the errors on the data as read as good). */
+                const int ok_ent = emax <= ftol * amax;
+                const int ok_fro = sqrt(en) <= 32.0 * sqrt((double)S->ef) * 1.1102230246251565e-16 * fn;
                 if (!ok_ent && !ok_fro) okf = 0;
-                if (amax > 0) wr = fmax(wr, emax / amax);
-                if (fn > 0) wrn = fmax(wrn, emax / fn);
-                if (fn > 0) wrp = fmax(wrp, sqrt(en) / (sqrt((double)S->ef) * 1.1102230246251565e-16 * fn));
             }
-            if (lrdbg) printf("   [low-rank block: the factors' largest error relative to a constraint's largest entry %.2e, to its Frobenius norm %.2e (the limit 32 u = %.1e); |E|_F / (sqrt(entries) u |A|_F) %.3g]\n", wr, wrn, ftol, wrp);
-            B->lrop = okf || getenv("BRISK_LROPFORCE") != NULL;   /* (BRISK_LROPFORCE: a test of the operators through the factors) */
-            if (getenv("BRISK_LRDBG")) printf("   [low-rank block: the operators through the factors: %s]\n", okf ? "yes" : "no (a factor misses its entries)");
+            B->lrop = okf;
         }
     }
     /* (the dense indices are renumbered in con order below: the low-rank data follow their constraint) */
@@ -1453,7 +1381,7 @@ double analyze_sdp_block(Block *B, const Params *par) {
     B->slist = xmalloc(sizeof(int) * (B->ns ? B->ns : 1));
     B->Ad = NULL;
     B->dfac = 0;
-    if (nd && B->dict && B->dlr && !getenv("BRISK_NODFAC")) {
+    if (nd && B->dict && B->dlr) {
         /* 5.18: with the low-rank dictionary the assembly reads no dense copy; the operators then take each dense
          * constraint through its factor (A_t(D) = sum s_k w_k' D w_k, A*(y) = W diag(s y) W': two products of n x n x R
          * instead of passes over nd n^2 copies; A-optimal design: 520 MB read a dozen times an iteration), when every
@@ -1464,10 +1392,9 @@ double analyze_sdp_block(Block *B, const Params *par) {
          * a range from fixed directions drawn here by their own generator, not the stream of lr_rand), each constraint's
          * own: an outside tester's quantum_tomography (SDP, 900 dense constraints of order 300) spent 2.5 s here one
          * constraint after another. A constraint the routine leaves without a factor of rank 1 to 8 goes to the serial
-         * routine below as before. BRISK_DFACPAR=0: the serial routine for every constraint */
-        static int dfpar = -1; if (dfpar < 0) { const char *e = getenv("BRISK_DFACPAR"); dfpar = !(e && atoi(e) == 0); }
+         * routine below as before. */
         int *rpre = NULL;
-        if (dfpar && nd >= 16) {
+        if (nd >= 16) {
             const int KM = 8 < n ? 8 : n;
             double *Om = xmalloc(sizeof(double) * (size_t)n * KM), *Zv = xmalloc(sizeof(double) * (size_t)n * 2);
             unsigned long long sm = 0x9e3779b97f4a7c15ULL ^ (unsigned long long)n;
@@ -1482,14 +1409,18 @@ double analyze_sdp_block(Block *B, const Params *par) {
 #else
             const int dpar = 0;
 #endif
+            const int pm_ = brisk_par_mark();
             #pragma omp parallel for schedule(dynamic, 4) if (dpar)
             for (int t = 0; t < nc; t++) {
                 if (B->dpos[t] < 0) continue;
                 double *W = NULL, *sg = NULL;
-                const int r = lowrank_factor_mm(&B->A[t], n, 8, Om, KM, Zv, &W, &sg, -1);
-                if (r >= 1 && r <= 8) { if (r == 1) rank1_exact(&B->A[t], n, W, sg); Ws[t] = W; Ss[t] = sg; rpre[t] = r; }
+                int r;
+                BRISK_PAR_GUARD((r = lowrank_factor_mm(&B->A[t], n, 8, Om, KM, Zv, &W, &sg, -1), r == 1 ? rank1_exact(&B->A[t], n, W, sg) : (void)0),
+                                (r = -1, W = NULL, sg = NULL));
+                if (r >= 1 && r <= 8) { Ws[t] = W; Ss[t] = sg; rpre[t] = r; }
                 else { free(W); free(sg); }
             }
+            brisk_par_raise(pm_);
             free(Om); free(Zv);
         }
         for (int t = 0; t < nc && okf; t++) {
@@ -1510,12 +1441,10 @@ double analyze_sdp_block(Block *B, const Params *par) {
              * column does; an eigendecomposition's n u does not (an occupation-measure dual form, factors of rank 4,
              * n = 120: OPTIMAL 1e-11 -> 1e-8 through them) */
             const double ftol = 32.0 * 1.1102230246251565e-16;
-            if (getenv("BRISK_LRDBG") && emax > ftol * amax) printf("   [dense constraint %d: factor of rank %d gives its entries to %.2e of the largest]\n", t, r, emax / amax);
             if (emax > ftol * amax) okf = 0;
             rk[t] = r; Rd += r;
         }
         free(rpre);
-        if (getenv("BRISK_LRDBG")) printf("   [low-rank dictionary: the operators through the factors: %s (%d dense constraints)]\n", okf ? "yes" : "no", nd);
         if (okf) {
             B->dfac = 1;
             B->dfoff = xmalloc(sizeof(int) * (nd + 1));
@@ -1559,8 +1488,8 @@ double analyze_sdp_block(Block *B, const Params *par) {
         free(drk); free(drW); free(drS);
         /* 17 October 2026: small blocks: the dense constraints' lower triangles packed by columns, so that A(D) and
          * A*(y) are one pass over n(n+1)/2 entries each, without a BLAS call per block (mater-5: 2,440 blocks of order
-         * 11, 1.2 million calls of a 121 x 16 dgemv, 2.6 us each). BRISK_NOADL=1: the dgemv on the full copies. */
-        if (B->Ad && n <= ADL_MAXN && !getenv("BRISK_NOADL")) {
+         * 11, 1.2 million calls of a 121 x 16 dgemv, 2.6 us each). */
+        if (B->Ad && n <= ADL_MAXN) {
             const int nl = n * (n + 1) / 2;
             B->Adl = xmalloc(sizeof(double) * (size_t)nd * nl);
             for (int a = 0; a < nd; a++) {
@@ -1578,9 +1507,8 @@ double analyze_sdp_block(Block *B, const Params *par) {
      * (a low-rank block is assembled by schur_lowrank), the sparse-Z route (not on a low-rank block) and the live-region and
      * upper-part structures below (built only from fe > 0). The monomial and Weyl routes, which precede the low-rank one in the
      * assembly, need every constraint of one entry a column: a constraint with more entries than n excludes them. An outside
-     * tester's dependent_measurements (SDP, 765 dense constraints of order 255): 1.9 s of copies over 50 million entries.
-     * BRISK_FLATALL=1: formed as before */
-    int noflat = B->lowrank && B->lrop && !ENV_ON("BRISK_FLATALL");
+     * tester's dependent_measurements (SDP, 765 dense constraints of order 255): 1.9 s of copies over 50 million entries. */
+    int noflat = B->lowrank && B->lrop;
     if (noflat) { int big = 0; for (int a = 0; a < B->ns && !big; a++) if (B->A[B->slist[a]].ef > n) big = 1; noflat = big; }
     size_t fe = 0;
     if (!noflat) for (int a = 0; a < B->ns; a++) fe += B->A[B->slist[a]].ef;
@@ -1625,45 +1553,22 @@ double analyze_sdp_block(Block *B, const Params *par) {
      * evaluated only where later constraints can read it, |U| nr_t instead of nr_t n^2;
      * pays off when the union pattern is sparse, e.g. moment matrices of AC-OPF) */
     double suf = 0;
-    const int allow3 = !ENV_ON("BRISK_NOROUTE3");
     for (int a = B->ns - 1; a >= 0; a--) {
         const SpSym *S = &B->A[B->slist[a]];
         suf += S->ef;
         double c3 = cs * S->ef * suf;
         double cr = cb * S->nr * n2 + cs * ((double)S->ef * n + suf);
-        double cu = allow3 ? cs * ((double)S->ef * n + 0.5 * (double)B->unf * S->nr + suf) : 1e300;
+        double cu = cs * ((double)S->ef * n + 0.5 * (double)B->unf * S->nr + suf);
         B->route[B->slist[a]] = (c3 <= cr && c3 <= cu) ? 0 : (cr <= cu ? 1 : 3);
     }
-    /* 16 October 2026 (the owner's benchmark, ISSUES 96a): a block whose constraints are all monomial matrices (one
-     * entry per row and per column, at least half the rows: the Pauli-string constraints of quantum state
-     * tomography, R(P) a signed permutation of order 2^(q+1)) takes the batched route: A_a Zi is a signed gather of
-     * the rows of Zi, the products X (A_a Zi) of a chunk of constraints are one BLAS-3 call, and M_ab = <A_b, X A_a Zi>
-     * is a gather of n entries per pair. The row products ran one small product per constraint at 7 GF/s. */
-    /* (measured on qst_7q_15, n = 256, 2,458 constraints, two threads: the row-product route 2.3 s an assembly, the
-     * batched route 2.3 s as well, its product at 71 GF/s in 1.15 s but the gather of the pairs 0.8 s and the row
-     * gathers and the interleaving 0.4 s; both routes are bound by the gather of n entries per pair, m^2 n / 2 random
-     * reads an assembly; an experiment, BRISK_MONO=1, until the gather is made to use the structure of the permutations) */
     B->allmono = 0;
-    if (!B->lowrank && !B->dict && !B->cls && B->nd == 0 && B->ns >= 16 && n >= 32 && ENV_ON("BRISK_MONO")) {
-        int ok = 1; char *mk = xcalloc(n, 1);
-        for (int a = 0; a < B->ns && ok; a++) {
-            const SpSym *S = &B->A[B->slist[a]];
-            if (S->ef != S->nr || 2 * S->ef < n) { ok = 0; break; }
-            memset(mk, 0, n);
-            for (int e = 0; e < S->ef; e++) { if (mk[S->fc[e]]) { ok = 0; break; } mk[S->fc[e]] = 1; }
-        }
-        free(mk);
-        if (ok) { B->allmono = 1; for (int a = 0; a < B->ns; a++) B->route[B->slist[a]] = 5; }
-    }
     /* 5.18 (ISSUES 96a): Weyl operators. When n = 2^p and every constraint is A[c ^ x, c] = k (-1)^(z . c) for all c
      * (the Pauli strings of quantum state tomography in their real form: a translation of Z_2^p and a character), the
      * pair <A_b, X A_a Zi> = k_b sum_c (-1)^(z_b . c) G_a[c ^ x_b, c] is entry z_b of the Walsh-Hadamard transform of
      * the x_b-th XOR diagonal of G_a: n^2 log n an a for all b instead of a gather of n entries a pair (m^2 n / 2
-     * random reads an assembly). BRISK_WEYL=0 off. */
+     * random reads an assembly). */
     free(B->wx); free(B->wz); free(B->wk); B->wx = B->wz = NULL; B->wk = NULL; B->allweyl = 0; weylpd_free(B);
-    if (getenv("BRISK_WEYLDBG")) printf("   [Weyl check: n %d ns %d nd %d lowrank %d dict %d cls %d]\n", n, B->ns, B->nd, B->lowrank, B->dict, B->cls);
-    if (!B->lowrank && !B->dict && !B->cls && B->nd == 0 && B->ns >= 2 * n && n >= 32 && (n & (n - 1)) == 0
-        && !(getenv("BRISK_WEYL") && atoi(getenv("BRISK_WEYL")) == 0)) {
+    if (!B->lowrank && !B->dict && !B->cls && B->nd == 0 && B->ns >= 2 * n && n >= 32 && (n & (n - 1)) == 0) {
         int ok = 1;
         int *wx = xmalloc(sizeof(int) * B->ns), *wz = xmalloc(sizeof(int) * B->ns); double *wk = xmalloc(sizeof(double) * B->ns);
         double *vc = xmalloc(sizeof(double) * n); char *have = xmalloc(n);
@@ -1688,7 +1593,6 @@ double analyze_sdp_block(Block *B, const Params *par) {
             wx[a] = x; wz[a] = z; wk[a] = k;
         }
         free(vc); free(have);
-        if (getenv("BRISK_WEYLDBG")) printf("   [Weyl operators: block n %d, %d constraints: %s]\n", n, B->ns, ok ? "all" : "not all");
         if (ok) { B->allweyl = 1; B->wx = wx; B->wz = wz; B->wk = wk; B->allmono = 1; for (int a = 0; a < B->ns; a++) B->route[B->slist[a]] = 5;
                   weylpd_setup(B); }   /* (23 October 2026: the pairs in the Pauli basis when that is cheaper, weylpd.c) */
         else { free(wx); free(wz); free(wk); }
@@ -1708,7 +1612,7 @@ double analyze_sdp_block(Block *B, const Params *par) {
     {
         int n1 = 0;
         for (int a = 0; a < B->ns; a++) n1 += B->route[B->slist[a]] == 1;
-        if (n1 > 0 && n >= 128 && fe > 0 && fe < ((size_t)1 << 28) && !B->cls && !ENV_ON("BRISK_NOLIVE")) {
+        if (n1 > 0 && n >= 128 && fe > 0 && fe < ((size_t)1 << 28) && !B->cls) {
             const int ns = B->ns;
             int *death = xmalloc(sizeof(int) * n), *cnt = xcalloc((size_t)ns + 2, sizeof(int));
             for (int i = 0; i < n; i++) death[i] = -1;
@@ -1768,14 +1672,11 @@ double analyze_sdp_block(Block *B, const Params *par) {
              * at 0.726 5-8 % slower, 352 at 0.697 20 % slower, 300-370 at 0.74-0.77 5-29 %
              * slower; his results on six threads: 860 at 0.68 and two blocks of 1296 and 2208
              * at 1.00 faster. (370 at 0.679 is 20 % faster too, next to 352 at 0.697: the
-             * ratio is not the only determinant.) His fit on 1.2.1 was 0.215 ln n - 0.465
-             * (BRISK_LIVE=2). */
+             * ratio is not the only determinant.) His fit on 1.2.1 was 0.215 ln n - 0.465. */
             double thr = 0.3026 * log((double)n) - 1.1578;
             if (thr < 0.67) thr = 0.67;
             if (thr > 1.0) thr = 1.0;
             B->live = area <= thr * full;
-            { const char *e = getenv("BRISK_LIVE");      /* test: 0/1 forces it; 2: his fit on 1.2.1; 3: the fixed 0.67 of 4.x-5.8 */
-              if (e) { const int v = atoi(e); B->live = v == 2 ? area <= (0.215 * log((double)n) - 0.465) * full : v == 3 ? area <= 0.67 * full : v; } }
             /* 5.12: the symmetric gather halves the gather and doubles the inner dimension of the
              * products (their flops about the same, at a lower rate, and twice the copies): it pays
              * where the gather is a good share of the work. Measured: moment matrices with 15-27
@@ -1786,14 +1687,14 @@ double analyze_sdp_block(Block *B, const Params *par) {
             free(death); free(cnt);
             if (!B->live) { free(B->lv_perm); free(B->lv_rank); free(B->lv_u); free(B->lv_cp); free(B->lv_ca); free(B->lv_cr); free(B->lv_ch); free(B->lv_cv);
                             B->lv_perm = B->lv_rank = B->lv_u = B->lv_cp = B->lv_ca = B->lv_cr = B->lv_ch = NULL; B->lv_cv = NULL;
-              if (!ENV_ON("BRISK_NOS2K")) {
+              {
                 /* 18 October 2026: without the live region (its staircase saves nothing: random sparse data, every
                  * index read to the last constraint), the upper entries of the block's constraints by column in the
                  * original order, the diagonal halved, each column's entries by constraint: route 1 then forms
                  * H = X A_a Zi + Zi A_a X by one dsyr2k (its upper triangle, the flops of the full X A_a Zi) and
                  * reads it at the later constraints' upper entries column by column, half the entries of the full
                  * gather and in the order of the memory (the owner's benchmark, random sparse SDPs: the gather was
-                 * half of the assembly). BRISK_NOS2K=1: the full product and gather as before */
+                 * half of the assembly) */
                 size_t fu = 0;
                 for (size_t k = 0; k < fe; k++) fu += B->ffr[k] <= B->ffc[k];
                 B->lu_cp = xcalloc((size_t)n + 2, sizeof(int));
@@ -1813,14 +1714,14 @@ double analyze_sdp_block(Block *B, const Params *par) {
                 B->s2k = 1;
               }
             }
-            else if (!ENV_ON("BRISK_NOSYMG")) {
+            else {
                 /* 5.12, the symmetric gather (solver.c): the upper triangle in the permuted order, in
-                 * the same column-and-constraint order. BRISK_NOSYMG=1: the full entries as before.
+                 * the same column-and-constraint order.
                  * Built for every live block: the single-precision row products of the early
                  * iterations always take it (their products cost half, so halving the gather pays:
                  * box (4,8) of a user's set, assembly 13.3 -> 10.5 s); in double precision only from
                  * the gather share g_symg_min (symg) */
-                B->symg = gshare >= g_symg_min || ENV_ON("BRISK_SYMG");
+                B->symg = gshare >= g_symg_min;
                 size_t fu = 0;
                 for (int q = 0; q < n; q++) for (int t = B->lv_cp[q]; t < B->lv_cp[q + 1]; t++) fu += B->lv_cr[t] <= q;
                 B->lu_cp = xcalloc((size_t)n + 1, sizeof(int));
@@ -1999,7 +1900,6 @@ static void spsym_copy(SpSym *D, const SpSym *S, int n, int lp) {
 }
 static int problem_clone_arrays(const Problem *P, Problem *Q) {
     const int m = P->m, nb = P->nblk;
-    if (getenv("BRISK_CLONETRIP")) return 0;
     for (int k = 0; k < nb; k++) {
         const Block *B = &P->blk[k]; const int lp = B->type == BLK_LP;
         if (!B->C.row || !spsym_canonical(&B->C, lp)) return 0;

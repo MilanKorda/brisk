@@ -10,7 +10,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************/
 /*! This function creates and sets the run parameters (ctrl_t) */
 /*************************************************************************/
@@ -46,7 +45,6 @@ ctrl_t *SetupCtrl(moptype_et optype, idx_t *options, idx_t ncon, idx_t nparts,
 
       break;
 
-
     case METIS_OP_KMETIS:
       ctrl->objtype = GETOPTION(options, METIS_OPTION_OBJTYPE, METIS_OBJTYPE_CUT);
       ctrl->iptype  = GETOPTION(options, METIS_OPTION_IPTYPE,  METIS_IPTYPE_METISRB);
@@ -58,7 +56,6 @@ ctrl_t *SetupCtrl(moptype_et optype, idx_t *options, idx_t ncon, idx_t nparts,
       ctrl->minconn = GETOPTION(options, METIS_OPTION_MINCONN, 0);
       ctrl->contig  = GETOPTION(options, METIS_OPTION_CONTIG,  0);
       break;
-
 
     case METIS_OP_OMETIS:
       ctrl->objtype  = GETOPTION(options, METIS_OPTION_OBJTYPE,  METIS_OBJTYPE_NODE);
@@ -112,7 +109,6 @@ ctrl_t *SetupCtrl(moptype_et optype, idx_t *options, idx_t ncon, idx_t nparts,
     ctrl->tpwgts = rsmalloc(2, .5,  "SetupCtrl: ctrl->tpwgts");
   }
 
-
   /* setup the ubfactors */
   ctrl->ubfactors = rsmalloc(ctrl->ncon, I2RUBFACTOR(ctrl->ufactor), "SetupCtrl: ubfactors");
   if (ubvec)
@@ -138,21 +134,6 @@ ctrl_t *SetupCtrl(moptype_et optype, idx_t *options, idx_t ncon, idx_t nparts,
   }
 }
 
-
-/*************************************************************************/
-/*! Computes the per-partition/constraint balance multipliers */
-/*************************************************************************/
-void SetupKWayBalMultipliers(ctrl_t *ctrl, graph_t *graph)
-{
-  idx_t i, j;
-
-  for (i=0; i<ctrl->nparts; i++) {
-    for (j=0; j<graph->ncon; j++)
-      ctrl->pijbm[i*graph->ncon+j] = graph->invtvwgt[j]/ctrl->tpwgts[i*graph->ncon+j];
-  }
-}
-
-
 /*************************************************************************/
 /*! Computes the per-partition/constraint balance multipliers */
 /*************************************************************************/
@@ -165,7 +146,6 @@ void Setup2WayBalMultipliers(ctrl_t *ctrl, graph_t *graph, real_t *tpwgts)
       ctrl->pijbm[i*graph->ncon+j] = graph->invtvwgt[j]/tpwgts[i*graph->ncon+j];
   }
 }
-
 
 /*************************************************************************/
 /*! This function prints the various control fields */
@@ -288,7 +268,6 @@ void PrintCtrl(ctrl_t *ctrl)
 
   printf("\n");
 }
-
 
 /*************************************************************************/
 /*! This function checks the validity of user-supplied parameters */
@@ -448,8 +427,6 @@ int CheckParams(ctrl_t *ctrl)
 
       break;
 
-
-
     case METIS_OP_OMETIS:
       if (ctrl->objtype != METIS_OBJTYPE_NODE) {
         IFSET(dbglvl, METIS_DBG_INFO, printf("Input Error: Incorrect objective type.\n"));
@@ -537,5 +514,4 @@ void FreeCtrl(ctrl_t **r_ctrl)
 
   *r_ctrl = NULL;
 }
-
 

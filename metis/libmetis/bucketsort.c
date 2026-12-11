@@ -13,8 +13,6 @@
 
 #include "metislib.h"
 
-
-
 /*************************************************************************
 * This function uses simple counting sort to return a permutation array
 * corresponding to the sorted order. The keys are arsumed to start from

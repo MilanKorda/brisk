@@ -77,7 +77,7 @@ int g_momaff_off = 0;     /* set by the driver for the re-solve of the problem a
 
 MomAff *momaff_apply(Problem *P, int verbose) {
     const int nb = P->nblk, m = P->m;
-    if (g_momaff_off || getenv("BRISK_NOAFF") || nb != 2 || P->blk[0].type != BLK_SDP || P->blk[1].type != BLK_SDP) return NULL;
+    if (g_momaff_off || nb != 2 || P->blk[0].type != BLK_SDP || P->blk[1].type != BLK_SDP) return NULL;
     const int k0 = P->blk[0].n >= P->blk[1].n ? 0 : 1, kl = 1 - k0;
     Block *M0 = &P->blk[k0], *Lb = &P->blk[kl];
     const int n = M0->n, nl = Lb->n;
@@ -312,7 +312,6 @@ MomAff *momaff_apply(Problem *P, int verbose) {
         double r0 = 0, amin = 1e300, amax = 0;
         for (int i = 0; i < N; i++) { r0 += x0[i] * x0[i]; amin = fmin(amin, 1 / sqrt(w[i])); amax = fmax(amax, 1 / sqrt(w[i])); }
         printf("presolve: moment relaxation over an ellipsoid (%d variables, order %d; centre at distance %.3g, axes %.3g-%.3g): solved in the coordinates of the unit ball\n", N, d, sqrt(r0), amin, amax);
-        if (getenv("BRISK_AFFDBG")) printf("   [|B|_F |B^-1|_F %.3g]\n", momaff_amplification(R));
     }
 out:
     free(tc); free(tj); free(deg); free(tv); free(vm); free(inner); free(ek); free(mk);

@@ -24,7 +24,6 @@
 
 #define DICT_HMAX 4
 #define DICT_KEY 4
-#define DICT_SAMPLE 16
 
 typedef struct { int t, h, start, len, nh; int hub[DICT_HMAX]; int cl; double beta; } HubRow;
 typedef struct { uint64_t key; int row; } KeyRow;
@@ -78,9 +77,8 @@ static int dict_gate(const Block *B, int *cnt, int *mark) {
     /* 8 November 2026: every constraint, not a sample of 16 taken with a stride in the given order: the verdict depended
      * on the constraints' order (a control LMI, poly_slack_n32, SDP, and its copy with the rows permuted: the dictionary on
      * four blocks of order 64 against two, the other two on the low-rank route, 0.16 -> 0.65 s of assembly). The test is
-     * linear in a constraint's entries. BRISK_DICTSAMPLE=1: the sample, as before */
-    static int sample = -1; if (sample < 0) { const char *e = getenv("BRISK_DICTSAMPLE"); sample = e && atoi(e) != 0; }
-    const int nsamp = sample ? DICT_SAMPLE : B->ncon;
+     * linear in a constraint's entries. */
+    const int nsamp = B->ncon;
     int step = B->ncon / nsamp > 1 ? B->ncon / nsamp : 1, tried = 0, ok = 0;
     int H[DICT_HMAX];
     for (int t = 0; t < B->ncon && tried < nsamp; t += step) {
@@ -573,6 +571,5 @@ double class_build(Block *B, const Params *par) {
     /* the map G M_K G': a column of M_K G' (K per class entry of the row, streamed), then
      * the lower part of the column of G (M_K G') (a gather from it per entry of G) */
     const double map = par->c_blas * 4.0 * (double)K * gnz + 0.5 * par->c_sparse * (double)nc * gnz;
-    if (getenv("BRISK_CLSDBG")) printf("   [block n %d: %d constraints, %d entry classes, %zu class memberships; core cost %.3g, map %.3g]\n", n, nc, K, gnz, cost_cb, map);
     return cost_cb + map;
 }

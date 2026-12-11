@@ -51,7 +51,9 @@ static int rrent_cmp(const void *a, const void *b) {
     return (x->row > y->row) - (x->row < y->row);
 }
 
-static int rref_envi(const char *name, int dflt) { const char *e = getenv(name); return e ? atoi(e) : dflt; }
+/* The elimination's caps: the most constraint entries it starts on, and its work budget per entry */
+#define RREF_MAXNNZ 20000000
+#define RREF_WORK 20
 
 void rref_free(PSRref *R) { if (!R) return; free(R->tp); free(R->ti); free(R->tv); free(R); }
 
@@ -96,16 +98,13 @@ PSRref *rowspace_rref(const Problem *P, Problem *Q, int verbose) {
     if (m < 2 || P->ps || P->scaled || P->tbR != 0) return NULL;
     for (int k = 0; k < nblk; k++) if (P->blk[k].type != BLK_SDP && P->blk[k].type != BLK_LP) return NULL;
     if (P->orig) { if (P->morig != m) return NULL; for (int i = 0; i < m; i++) if (P->orig[i] != i) return NULL; }
-    if (!rref_sign_possible(P)) {
-        if (getenv("BRISK_RREFDBG")) fprintf(stderr, "rref: m %d skipped: no sign symmetry possible (the objective's pattern connects every block, no free variables)\n", m);
-        return NULL;
-    }
+    if (!rref_sign_possible(P)) return NULL;
     size_t *off = malloc(sizeof(size_t) * ((size_t)nblk + 1)), R = 0;
     for (int k = 0; k < nblk; k++) { off[k] = R; const size_t n = (size_t)P->blk[k].n; R += P->blk[k].type == BLK_SDP ? n * (n + 1) / 2 : n; }
     off[nblk] = R;
     size_t ne = 0;
     for (int k = 0; k < nblk; k++) for (int t = 0; t < P->blk[k].ncon; t++) ne += (size_t)P->blk[k].A[t].nnz;
-    const size_t necap = (size_t)rref_envi("BRISK_RREFMAXNNZ", 20000000);
+    const size_t necap = (size_t)RREF_MAXNNZ;
     if (ne == 0 || ne > necap || ne + 2 * (size_t)m >= ((size_t)1 << 31)) { free(off); return NULL; }
     /* the entries by position, then row; the positions used become the columns 0 .. nc - 1 in increasing order */
     RREnt *E = malloc(sizeof(RREnt) * ne);
@@ -155,7 +154,7 @@ PSRref *rowspace_rref(const Problem *P, Problem *Q, int verbose) {
     }
     int *pivcol = malloc(sizeof(int) * (size_t)m);
     for (int i = 0; i < m; i++) pivcol[i] = -1;
-    const double wmax = (double)rref_envi("BRISK_RREFWORK", 20) * (double)ne + 2e6, fmaxe = 4.0 * (double)ne + 2.0 * m + 1e5;
+    const double wmax = (double)RREF_WORK * (double)ne + 2e6, fmaxe = 4.0 * (double)ne + 2.0 * m + 1e5;
     double work = 0, stored = (double)ne + m;
     const double ctol = 1e-11, ptol = 1e-9;
     int nelim = 0, fail = 0, *cand = malloc(sizeof(int) * (size_t)m), *oth = malloc(sizeof(int) * (size_t)m);
@@ -283,7 +282,5 @@ PSRref *rowspace_rref(const Problem *P, Problem *Q, int verbose) {
     }
     for (int i = 0; i < m; i++) { free(rw[i].ix); free(rw[i].v); }
     free(rw); free(b); free(sc); free(sb); free(pivcol); free(gpos); free(off);
-    if (getenv("BRISK_RREFDBG")) fprintf(stderr, "rref: m %d nc %d ne %zu elim %d work %.3g (cap %.3g) fill %.3g (cap %.3g) dep %d inc %d fail %d applied %d %.3fs\n",
-                                         m, nc, ne, nelim, work, wmax, stored, fmaxe, ndep, ninc, fail, Rr != NULL, wtime() - t0);
     return Rr;
 }

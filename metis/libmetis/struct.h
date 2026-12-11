@@ -213,6 +213,9 @@ typedef struct ctrl_t {
 
   /* ondisk related info */
   pid_t pid;            /*!< The pid of the running process */
+  /* (BRISK) the top separator: its weight reported, and the ordering stopped when it is above the limit (0: no limit) */
+  idx_t brisk_seplim, brisk_topsep;
+  int brisk_top, brisk_stop;
 } ctrl_t;
 
 

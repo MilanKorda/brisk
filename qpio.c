@@ -13,6 +13,13 @@
 #include <math.h>
 #include <ctype.h>
 #include <stdint.h>
+#if defined(BRISK_LIBRARY)
+/* (8 December 2026, ISSUES 978) in the library a fatal error returns to the caller (brisk_exit, main.c), as in the sources
+ * that include brisk.h: exit() here ended the host process */
+void brisk_exit(int code) __attribute__((noreturn));
+#define exit(c) brisk_exit(c)
+#endif
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library) */
 
 /* (1 November 2026, the SOCP developer; the owner's QP benchmark, audit A11) a number field read in full: the whole token
  * a number (strtod's syntax, "inf" and "nan" included), else the file is refused with the line; "1.5x" and "abc" had been

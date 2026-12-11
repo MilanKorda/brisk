@@ -28,8 +28,9 @@ int main(int argc, char **argv) {
     if (argc < 2) {
         printf("usage: brisk_qp file.qps [options]\n"
                "  solves min 1/2 x'Hx + c'x s.t. rl <= Ax <= ru, xl <= x <= xu (H positive semidefinite) from a QPS file\n"
-               "  -auto           the active-set method for a small QP with H positive definite (its dense work 2n^3 +\n"
-               "                  2n(nnz(A) + n + m) at most 4e6 flops), the interior-point method otherwise (default)\n"
+               "  -auto           the active-set method when its dense work 2n^3 + 2n(nnz(A) + n + m) is at most 4e6 flops, or\n"
+               "                  when its set-up costs less than the interior-point method's estimated work (its budget);\n"
+               "                  the interior-point method otherwise or when that budget runs out (default)\n"
                "  -ipm            the interior-point method\n"
                "  -as             the active-set method (the dual method of Goldfarb and Idnani)\n"
                "  -tol t          relative tolerance of the residuals and the gap (1e-8)\n"

@@ -60,27 +60,23 @@ void postsolve_set_tol(double tol) { g_ps_tol = tol > 0 ? tol : 0; }
 /* 10 November 2026: the search over the recovery's margins ends once the best pass meets the solve's tolerance (a further
  * pass cannot change the status; each costs an eigenvalue test per removed constraint: 0.8 s a pass on cancer_100, SDP, 198
  * constraints removed from a block of order 569, four passes 3.5 s for a solve of 2.3 s; the first pass was at 7.8e-9 against
- * the tolerance 1e-8). Before: 1e-10 relative, whatever the tolerance. BRISK_PSMARGINSTOP=0: as before */
+ * the tolerance 1e-8). Before: 1e-10 relative, whatever the tolerance */
 /* 10 November 2026: the margins are tried in the order 3, 1, 10, 0.1; the violation left by a pass is unimodal in the margin
  * in practice, so the side that lost is not tried further: when margin 1 beats margin 3, margin 10 is skipped, and when margin
  * 10 beats margin 1, margin 0.1 is. tiger_texture (Mittelmann, SDP; one constraint, a face of rank 600 in a block of order
  * 1801): 1.9 s a pass, lambda_min -1.0 (3), -0.50 (1), -2.8 (10), -0.28 (0.1). mres[k]: the violation after margin k's pass,
- * infinite when not run or diverged. BRISK_PSMARGINSKIP=0: every margin */
+ * infinite when not run or diverged */
 static int ps_margin_skip(int k, const double *mres) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_PSMARGINSKIP"); on = e ? atoi(e) != 0 : 1; }
-    if (!on) return 0;
     if (k == 2) return mres[1] < mres[0];
     if (k == 3) return mres[2] < mres[1];
     return 0;
 }
 static double ps_margin_stop(void) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_PSMARGINSTOP"); on = e ? atoi(e) != 0 : 1; }
-    return on && g_ps_tol > 0 ? fmax(g_ps_tol, 1e-10) : 1e-10;
+    return g_ps_tol > 0 ? fmax(g_ps_tol, 1e-10) : 1e-10;
 }
 static int ps_late(void) { return g_ps_deadline > 0 && ps_now() > g_ps_deadline; }
-/* the final measure as past the time limit (ISSUES 744; a test switch: BRISK_PSLATE=1 compares the bounded test with the
- * full measure on the same point) */
-static int ps_measure_late(void) { return ps_late() || ENV_ON("BRISK_PSLATE"); }
+/* the final measure as past the time limit (ISSUES 744) */
+static int ps_measure_late(void) { return ps_late(); }
 
 /* ------------------------------------------------------------------ basis */
 static void basis_free(PSBasis *T) {
@@ -546,7 +542,7 @@ int xc_expand(const PSOrig *O, double **Xo, int *xc) {
     for (int o = 0; o < O->nblk; o++) {
         if (xc[o] < 0 || !Xo[o]) continue;
         const int n = O->bs[o];
-        double *D = malloc(sizeof(double) * ((size_t)n * n + 1));
+        double *D = brisk_try_malloc(sizeof(double) * ((size_t)n * n + 1));
         if (!D) return 1;
         xc_complete(n, xc[o], Xo[o], D);
         free(Xo[o]); Xo[o] = D; xc[o] = -1;
@@ -559,9 +555,9 @@ int xc_expand(const PSOrig *O, double **Xo, int *xc) {
 int ps_arrow_hubs(const PSOrig *O, const int *kept, int *hub) {
     const int nb = O->nblk;
     for (int o = 0; o < nb; o++) hub[o] = -1;
-    size_t *ptr = calloc((size_t)nb + 1, sizeof(size_t)), *qs = malloc(sizeof(size_t) * (O->nnz + 1));
-    double *dv = malloc(sizeof(double) * ((size_t)O->m + 2)); int *nd = calloc((size_t)O->m + 2, sizeof(int));
-    int *touched = malloc(sizeof(int) * ((size_t)O->m + 2));
+    size_t *ptr = brisk_try_calloc((size_t)nb + 1, sizeof(size_t)), *qs = brisk_try_malloc(sizeof(size_t) * (O->nnz + 1));
+    double *dv = brisk_try_malloc(sizeof(double) * ((size_t)O->m + 2)); int *nd = brisk_try_calloc((size_t)O->m + 2, sizeof(int));
+    int *touched = brisk_try_malloc(sizeof(int) * ((size_t)O->m + 2));
     if (!ptr || !qs || !dv || !nd || !touched) { free(ptr); free(qs); free(dv); free(nd); free(touched); return 1; }
     for (size_t q = 0; q < O->nnz; q++) ptr[O->blk[q]]++;          /* (blk[q] in [0, nblk): the triplets of the blocks) */
     { size_t s = 0; for (int o = 0; o < nb; o++) { const size_t c = ptr[o]; ptr[o] = s; s += c; } ptr[nb] = s; }
@@ -836,7 +832,6 @@ static double lammin_eig(int n, const double *M, double *work) {
         if (brisk_fault("pslam")) info2 = 1;
         lam = info2 == 0 ? ev[0] : NAN;
         free(ev); free(wk2);
-        if (getenv("BRISK_PSDEBUG")) printf("   [lambda_min: dsyevr failed (info %d), dsyev %s]\n", info, info2 == 0 ? "used" : "failed too: not available");
     }
     return lam;
 }
@@ -920,7 +915,7 @@ static void congruence(const PSBasis *T, const double *Z, double *Zp, double *ZT
  * Returns 0 on success, 1 if not applicable or failed (the caller then goes dense), 2 if
  * no shift made it positive definite.                                                   */
 static int sparse_gtag(int n, const double *A, const double *G, int kw, double *S) {
-    if (n < 400 || getenv("BRISK_PSDENSE")) return 1;
+    if (n < 400) return 1;
     size_t nz = 0;
     int *deg = calloc(n + 1, sizeof(int));
     for (int j = 0; j < n; j++)
@@ -1255,26 +1250,6 @@ static double part_t_sdp(const PSOrig *O, const ConIndex *CI, const PSRecord *r,
     for (size_t q = 0; q < (size_t)kw * kw; q++) S[q] = -H[q];
     if (nn > 0) {
         double *wk = pmalloc(sizeof(double) * ((size_t)nn * nn + 1));
-        if (getenv("BRISK_PSDEBUG")) {
-            double lz = ps_lammin(nn, Zn, wk), dm = 0;
-            for (int i = 0; i < nn; i++) dm = fmax(dm, fabs(Zn[i + (size_t)i * nn]));
-            printf("   [ps part blk %d kind %d: lambda_min(Zn) %.3e (max diag %.2e), H %.3e]\n", pp->blk, pp->kind, lz, dm, H[0]);
-            if (nn <= 40 && kw == 1 && getenv("BRISK_PSDEBUG2")) {   /* the spectrum of Zn and the components of g on its eigenvectors */
-                double *Zc = pmalloc(sizeof(double) * ((size_t)nn * nn + 1)), *ev = pmalloc(sizeof(double) * (nn + 1)), *w2 = pmalloc(sizeof(double) * (8 * nn + 64));
-                memcpy(Zc, Zn, sizeof(double) * (size_t)nn * nn);
-                int lw = 8 * nn + 64, info = 0;
-                BL(dsyev_)("V", "L", &nn, Zc, &nn, ev, w2, &lw, &info);
-                printf("   [   eig(Zn) / |g'v|:");
-                for (int i = 0; i < nn; i++) { double gv = 0; for (int q = 0; q < nn; q++) gv += G[q] * Zc[q + (size_t)i * nn]; printf(" %.1e/%.1e", ev[i], fabs(gv)); }
-                printf("]\n");
-
-                free(Zc); free(ev); free(w2);
-            }
-        }
-        {   /* experiment: recovery as if the reduced slack were Zn + delta I (BRISK_PSSHIFT=delta, relative to max diag) */
-            static double shf = -1; if (shf < 0) { const char *e = getenv("BRISK_PSSHIFT"); shf = e ? atof(e) : 0; }
-            if (shf > 0) { double dm = 0; for (int i = 0; i < nn; i++) dm = fmax(dm, fabs(Zn[i + (size_t)i * nn])); for (int i = 0; i < nn; i++) Zn[i + (size_t)i * nn] += shf * fmax(dm, 1.0); }
-        }
         const int sp = sparse_gtag(nn, Zn, G, kw, S);
         if (sp == 2) { *fail = 1; free(wk); goto out; }
         if (sp == 1) {
@@ -1298,7 +1273,6 @@ static double part_t_sdp(const PSOrig *O, const ConIndex *CI, const PSRecord *r,
         }
         t = lammax_small(kw, S);
         if (!isfinite(t)) { *fail = 1; t = 0; }
-        if (getenv("BRISK_PSDEBUG")) { double gn = 0; for (size_t q = 0; q < (size_t)nn * kw; q++) gn = fmax(gn, fabs(G[q])); printf("   [ps part blk %d: kw %d H00 %.3e |Y|max %.3e Aw00(chol) %.3e S00(scaled) %.3e t %.3e]\n", pp->blk, kw, H[0], gn, Aw[0], S[0], t); }
     }
 out:
     free(S); free(Aw); free(Zn); free(G); free(H);
@@ -1351,11 +1325,6 @@ static int recover_pass(const Postsolve *ps, const PSOrig *O, const ConIndex *CI
                 scale = fmax(scale, dmax);
             }
         }
-        if (getenv("BRISK_PSDEBUG")) {
-            printf("   [ps rec %d con %d np %d kind %d nj %d blk %d n_prev %d: t* %.3e scale %.2e%s]\n",
-                   ri, r->con, r->np, r->parts[0].kind, r->parts[0].nj, r->parts[0].blk,
-                   r->parts[0].n_prev, t, scale, fail ? " FAIL" : "");
-        }
         if (fail) { (*unrec)++; continue; }
         /* back off from t* so that the next (outer) reduction sees a strictly feasible interior
          * point of the previous-space slack rather than a boundary point */
@@ -1375,15 +1344,6 @@ static int recover_pass(const Postsolve *ps, const PSOrig *O, const ConIndex *CI
             else { Zo[o][i + (size_t)j * no] += c; if (i != j) Zo[o][j + (size_t)i * no] += c; }
         REC_ENTRIES_END
         (*rec)++;
-        if (!sp && getenv("BRISK_PSDEBUG") && r->np == 1 && r->parts[0].kind != PS_LP) {
-            const PSPart *pp = &r->parts[0];
-            const int o = pp->blk, no = abs(O->bs[o]), np = pp->n_prev;
-            double *Zp = pmalloc(sizeof(double) * (size_t)np * np), *ZT = pmalloc(sizeof(double) * ((size_t)no * np + 1));
-            double *wk = pmalloc(sizeof(double) * (size_t)np * np);
-            congruence(&pp->T, Zo[o], Zp, ZT);
-            printf("   [ps after rec %d%s: lambda_min(prev-space Z) %.3e, t used %.3e]\n", ri, r->coupled ? " (coupled)" : "", ps_lammin(np, Zp, wk), tu);
-            free(Zp); free(ZT); free(wk);
-        }
     }
     return 0;
 }
@@ -1484,7 +1444,7 @@ static void ps_project_x(const PSOrig *O, double **Xo, const double *yo, int ver
     /* 4.20: direct solve of K = A W A' by a sparse Cholesky (Jacobi-PCG stalled: case588
      * 1e-8 -> 2.4e-7 after 500 steps), refined against the exact K */
     int direct = 0;
-    if (!getenv("BRISK_PROJCG") && mo >= 2) {
+    if (mo >= 2) {
         /* rows of each entry (triplets are grouped by entry: eid is non-decreasing in t) */
         int *deg = pcalloc(mo + 1, sizeof(int)), **nbr = pmalloc(sizeof(int *) * (mo + 1)), *cap = pcalloc(mo + 1, sizeof(int));
         for (size_t t0 = 0; t0 < na; ) {
@@ -1511,7 +1471,6 @@ static void ps_project_x(const PSOrig *O, double **Xo, const double *yo, int ver
         for (int i = 0; i < mo; i++) nb2[i] = nbr[i] ? nbr[i] : &dummy;
         SChol *F = schol_analyze_adj(mo, deg, nb2, (size_t)fmin(4e7, 0.45 * (double)mo * mo) + 1000);
         free(nb2);
-        if (getenv("BRISK_PSTIME")) { long sd = 0; int md = 0; for (int i = 0; i < mo; i++) { sd += deg[i]; if (deg[i] > md) md = deg[i]; } printf("   [projection: K analysis %s, m %d, pattern %ld, max degree %d]\n", F ? "ok" : "failed", mo, sd, md); }
         if (F) {
             /* values of K */
             double *pm = schol_values(F);
@@ -1534,7 +1493,6 @@ static void ps_project_x(const PSOrig *O, double **Xo, const double *yo, int ver
             for (int at = 0; at < 6 && !okf; at++) {
                 const double sh = at == 0 ? 0.0 : kmax * pow(10.0, -16.0 + 2 * at);
                 if (schol_factor(F, sh > 0 ? sh / fmax(kmax, 1e-300) : 0.0) == 0) okf = 1;
-                if (getenv("BRISK_PSTIME")) printf("   [projection: factor shift %.0e %s]\n", sh / fmax(kmax, 1e-300), okf ? "ok" : "failed");
             }
             if (okf) {
                 double *wk = pmalloc(sizeof(double) * (mo + 1)), *du = pmalloc(sizeof(double) * (mo + 1));
@@ -1597,7 +1555,7 @@ projected:
     const double gain = fabs(yr) / (1.0 + fabs(O->nb1));
     int ok = rn <= 0.1 * r0 && dn < 0.3 * fmax(gain, r0) && r0 <= 1e-4 * (1.0 + fabs(O->nb1));   /* a polish, not a repair */
     double m0 = -1, m1 = -1;
-    if (!ok && rn < r0 && r0 > 0 && r0 <= 1e-4 * (1.0 + fabs(O->nb1)) && !getenv("BRISK_PROJBOUND")) {
+    if (!ok && rn < r0 && r0 > 0 && r0 <= 1e-4 * (1.0 + fabs(O->nb1))) {
         const double dtol = 1e-12 * (1.0 + O->nb1);
         double pobj = 0, dpo = 0, dobj = 0, yr1 = 0;
         for (size_t q = 0; q < O->nnz; q++) {
@@ -1710,11 +1668,11 @@ projected:
             if (O->bs[o] < 0) Xo[o][i] += de[e];
             else { Xo[o][i + (size_t)j * no] += de[e]; if (i != j) Xo[o][j + (size_t)i * no] += de[e]; }
         }
-    if (verbose >= 2 || getenv("BRISK_PSTIME"))
+    if (verbose >= 2)
         printf("postsolve: X projection onto A(X) = b: |r| %.2e -> %.2e (%d %s), |dX| %.2e, y'r %.2e%s: %s\n",
                r0, rn, it, direct ? "direct passes" : "CG", dn, yr, m1 >= 0 ? (m1 < m0 ? ", the errors it changes lower" : ", the errors it changes not lower") : "",
                ok ? "applied" : "rejected");
-    if ((verbose >= 2 || getenv("BRISK_PSTIME")) && m1 >= 0) printf("   [projection: the largest error it changes %.2e -> %.2e]\n", m0, m1);
+    if ((verbose >= 2) && m1 >= 0) printf("   [projection: the largest error it changes %.2e -> %.2e]\n", m0, m1);
 #undef KMV
     free(eid); free(qs); free(eq); free(ekey); free(cw); free(tw); free(xe); free(r); free(u); free(p); free(z); free(Kp); free(dg); free(de); free(res);
 }
@@ -1762,14 +1720,14 @@ static int ps_fix_setup(PSFix *F, const PSOrig *O, double **Xo, const Postsolve 
     /* the removed constraints' duals are set by the passes; the correction prefers to compensate
      * their couplings through the kept duals, so their columns are scaled down (a change of
      * variables dy_k = s dz_k, least norm in z) */
-    const double srem = getenv("BRISK_PSSREM") ? atof(getenv("BRISK_PSSREM")) : 1e-3;
+    const double srem = 1e-3;   /* the scale of the removed constraints' columns */
     char *isrem = pcalloc(mo + 1, 1);
     if (ps) for (int ri = 0; ri < ps->nrec; ri++) if (ps->rec[ri].con >= 0 && ps->rec[ri].con < mo) isrem[ps->rec[ri].con] = 1;
-    const double tau = getenv("BRISK_PSRANKTOL") ? atof(getenv("BRISK_PSRANKTOL")) : 1e-6;
-    const double omega = getenv("BRISK_PSEW") ? atof(getenv("BRISK_PSEW")) : 1.0;
-    const double gapmax = getenv("BRISK_PSGAP") ? atof(getenv("BRISK_PSGAP")) : 1e-3;
+    const double tau = 1e-6;      /* the rank tolerance of the primal's range (relative to its largest eigenvalue) */
+    const double omega = 1.0;     /* the weight of the complementarity rows */
+    const double gapmax = 1e-3;   /* the range is separated when the largest eigenvalue left out is below this times the smallest kept */
     const double t0 = ps_now();
-    const int dbg = verbose >= 2 || getenv("BRISK_PSDEBUG") != NULL;
+    const int dbg = verbose >= 2;
     memset(F, 0, sizeof(*F));
     F->mo = mo; F->omega = omega;
     double ecost = 0;
@@ -1824,11 +1782,6 @@ static int ps_fix_setup(PSFix *F, const PSOrig *O, double **Xo, const Postsolve 
             wc[o] = pmalloc(sizeof(double) * (r + 1));
             for (int c = 0; c < r; c++) wc[o][c] = omega * sqrt(W[o][n - r + c] / gmax);
             rk[o] = r; R += n * r;
-            if (getenv("BRISK_PSDEBUG2")) {
-                printf("   [range blk %d n %d: rank %d, eigenvalues", o + 1, n, r);
-                for (int i = n - 1; i >= 0 && i >= n - r - 2; i--) printf(" %.2e", W[o][i]);
-                printf("]\n");
-            }
         }
     }
     rowoff[nbo] = R;
@@ -1944,7 +1897,7 @@ out:
  * after, |dy|. Returns the residual after. */
 static double ps_fix_apply(const PSFix *F, const double *yin, double *yout, int verbose, double *dnorm) {
     const int mo = F->mo, R = F->R;
-    const int dbg = verbose >= 2 || getenv("BRISK_PSDEBUG") != NULL;
+    const int dbg = verbose >= 2;
     double *rhs = pmalloc(sizeof(double) * (R + 1)), *res = pmalloc(sizeof(double) * (R + 1)), *dy = pcalloc(mo + 1, sizeof(double));
     memcpy(rhs, F->crow, sizeof(double) * R);
     for (int j = 0; j < mo; j++) { const double yz = yin[j] / F->cscale[j]; for (int a = F->cptr[j]; a < F->cptr[j + 1]; a++) rhs[F->rind[a]] -= yz * F->aval[a]; }
@@ -2148,20 +2101,19 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
              * crossover): the max-determinant completion of near-singular cliques is
              * ill-conditioned (dense case1888_rte: lambda_min of the completion -2.4e-4
              * relative, of the cliques -1.4e-8), and it costs several dense n x n copies */
-            const char *en = getenv("BRISK_PSSPARSE_N");
             /* 4.42: g_ps_need_x = 2 is the library's request (MATLAB, Python, Julia: every call):
              * X is returned unless the dense form of the block (the long double completion,
              * X, Z and work space: about 48 n^2 bytes) exceeds 30% of the memory. Until 4.41
              * every library call completed the block (case13659: 10 GB for n = 35 503). */
             int soft_sparse = 0;
-            if (g_ps_need_x == 2 && !en) {
+            if (g_ps_need_x == 2) {
                 extern double brisk_mem_limit(void);
                 soft_sparse = 48.0 * (double)M->ch.n * (double)M->ch.n > 0.3 * brisk_mem_limit();
                 if (soft_sparse && verbose >= 0)
                     printf("postsolve: X is not returned: the dense form of the decomposed block (n = %d) needs %.1f GB; the point is verified on its cliques (-returnx 1 forces X)\n",
                            M->ch.n, 48.0 * (double)M->ch.n * (double)M->ch.n / 1e9);
             }
-            const int nth = en ? atoi(en) : ((g_ps_need_x && !soft_sparse) ? 1 << 30 : 1);
+            const int nth = (g_ps_need_x && !soft_sparse) ? 1 << 30 : 1;
             const int o = ps->cur2orig[M->chpos];
             const PSBasis *T = &ps->basis[o];
             int ok = nth > 0 && M->ch.n >= nth && O->bs[o] > 0 && T->n_cur == M->ch.n;
@@ -2171,7 +2123,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                 spx.o = o; spx.n0 = O->bs[o];
                 spsel = pmalloc(sizeof(int) * (M->ch.n + 1));
                 for (int c = 0; c < M->ch.n; c++) spsel[c] = T->identity ? c : T->idx[c][0];
-                if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("   [postsolve: block %d (n %d) measured on its cliques and data pattern]\n", o, spx.n0);
+                if (verbose >= 2) printf("   [postsolve: block %d (n %d) measured on its cliques and data pattern]\n", o, spx.n0);
             }
         }
         Xl = pmalloc(sizeof(double *) * (nbl + 1));
@@ -2347,7 +2299,6 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
         }
         res->have_x = 1;
     }
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: X mapped]\n", ps_now() - t0);
     /* ---- Z = C - A'y (full storage; 23 October 2026: a cone-vector block of X has Z as its cone vector, zc, unless a
      * constraint removed by the presolve has data in the block: the recovery passes add its terms to Z there) */
     int *zc = NULL;
@@ -2366,18 +2317,6 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
     double **Zo = pmalloc(sizeof(double *) * (nbo + 1));
     for (int o = 0; o < nbo; o++) Zo[o] = pcalloc(o == spx.o ? 2 : ps_zlen(O, zc, o) + 1, sizeof(double));
     ps_zbuild(O, zc, Zo, yo, spx.o, spx.zs, spx.qe, spx.ne);
-    {   /* experiment (4 November 2026): the recovery run on Z + delta I (BRISK_PSDSHIFT=delta, absolute): the dual of the
-         * problem with C + delta I, whose value exceeds the true one by delta tr(X); taken off again after the passes */
-        const char *e = getenv("BRISK_PSDSHIFT");
-        const double dsh = e ? atof(e) : 0;
-        if (dsh > 0 && ps && ps->nrec > 0) for (int o = 0; o < nbo; o++) {
-            const int no = abs(O->bs[o]);
-            if (o == spx.o) { for (int q = 0; q < spx.ne; q++) if (spx.key[q] / (uint64_t)spx.n0 == spx.key[q] % (uint64_t)spx.n0) spx.zs[q] += dsh; }
-            else if (O->bs[o] < 0) { for (int i = 0; i < no; i++) Zo[o][i] += dsh; }
-            else for (int i = 0; i < no; i++) Zo[o][i + (size_t)i * no] += dsh;
-        }
-    }
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: Z formed]\n", ps_now() - t0);
     /* ---- dual recovery for constraints removed by facial reduction. The back-off margin
      * matters on deep chains (a slack left on the boundary of one level is amplified by the
      * next), and the best value is problem dependent; the passes are cheap next to the solve,
@@ -2408,7 +2347,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
         double lz0;
         SP_LAM(lz0);
         double best = -lz0;
-        if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: removed duals at zero: lambda_min(Z) %.2e (1 + nC1 = %.2e)\n", lz0, 1.0 + O->nC1);
+        if (verbose >= 2) printf("postsolve: removed duals at zero: lambda_min(Z) %.2e (1 + nC1 = %.2e)\n", lz0, 1.0 + O->nC1);
         if (best > 1e-9 * (1.0 + O->nC1)) {
             if (!ps->dual_ok) res->unrecovered = ps->nrec;
             else {
@@ -2442,7 +2381,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                     else SP_LAM(lz);
                     if (!(lz == lz)) lz = -INFINITY;
                     if (lz > -INFINITY) lz = fmin(lz, -z_round_est(O, yo));
-                    if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: recovery margin %g: lambda_min(Z) %.2e (%d recovered, %d not)\n", margins[k], lz, rc, un);
+                    if (verbose >= 2) printf("postsolve: recovery margin %g: lambda_min(Z) %.2e (%d recovered, %d not)\n", margins[k], lz, rc, un);
                     mres[k] = -lz;
                     if (k == 0 && fabs(-lz - best) <= 1e-3 * best) break;
                     /* (23 October 2026: not after a pass that diverged, prevlz = inf, where inf <= 1e-3 inf held and
@@ -2480,8 +2419,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             ConIndex CI;
             conindex_build(O, &CI);
             static const double margins[] = { 3.0, 1.0, 10.0, 0.1 };
-            const char *me = getenv("BRISK_PSMARGIN");
-            const int nm = me ? 1 : (int)(sizeof(margins) / sizeof(margins[0]));
+            const int nm = (int)(sizeof(margins) / sizeof(margins[0]));
             size_t maxn2 = 1;
             for (int o = 0; o < nbo; o++) if (!(zc && zc[o] >= 0) && bsize(O->bs[o]) > maxn2) maxn2 = bsize(O->bs[o]);
             double *wk = pmalloc(sizeof(double) * maxn2);
@@ -2497,11 +2435,10 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             double best = 0;
             for (int o = 0; o < nbo; o++) best = brisk_nmin(best, ps_zlam(O, zc, Zo, o, wk, 1e-12 * (1.0 + O->nC1)));
             best = best == best ? -best : INFINITY;
-            if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: lambda_min with the removed duals at zero]\n", ps_now() - t0);
             double best0 = best;
             memcpy(ybest, yo, sizeof(double) * mo);
             int brec = 0, bunrec = 0;
-            if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: removed duals at zero: lambda_min(Z) %.2e (1 + nC1 = %.2e)\n", -best, 1.0 + O->nC1);
+            if (verbose >= 2) printf("postsolve: removed duals at zero: lambda_min(Z) %.2e (1 + nC1 = %.2e)\n", -best, 1.0 + O->nC1);
             /* nothing to recover below a tenth of the default tolerance (the passes cost a
              * few dense factorizations of the original blocks each: 3.3 s on the 1781 x
              * 1781 AC-OPF block for a violation of 2e-10) */
@@ -2515,7 +2452,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             double *ybr = pmalloc(sizeof(double) * (mo + 1));   /* the best point of the round */
             double bestr = best;
             memcpy(ybr, y0, sizeof(double) * mo);
-            const int maxround = getenv("BRISK_PSROUNDS") ? atoi(getenv("BRISK_PSROUNDS")) : 2;
+            const int maxround = 2;   /* the dual correction's rounds at most */
             double *ylift0 = pmalloc(sizeof(double) * (mo + 1));   /* the base before any correction round (the lift below) */
             memcpy(ylift0, y0, sizeof(double) * mo);
             for (int round = 0; round < maxround; round++) {
@@ -2530,12 +2467,11 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                 }
                 double dn = 0;
                 ps_fix_apply(&fix, ybr, y0, verbose, &dn);
-                if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: dual correction round %d]\n", ps_now() - t0, round);
                 ps_zbuild(O, zc, Z0, y0, -1, NULL, NULL, 0);
                 double lb = 0;
                 for (int o = 0; o < nbo; o++) lb = brisk_nmin(lb, ps_zlam(O, zc, Z0, o, wk, 1e-12 * (1.0 + O->nC1)));
                 best0 = lb == lb ? -lb : INFINITY;
-                if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: corrected base (round %d): lambda_min(Z) %.2e, |dy| %.2e\n", round, -best0, dn);
+                if (verbose >= 2) printf("postsolve: corrected base (round %d): lambda_min(Z) %.2e, |dy| %.2e\n", round, -best0, dn);
                 if (best0 < best) { best = best0; brec = 0; bunrec = 0; bround = round; memcpy(ybest, y0, sizeof(double) * mo); }
                 prevlz = -1;
             }
@@ -2550,24 +2486,23 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                 }
                 int rc = 0, un = 0;
                 double lz = 0;
-                if (recover_pass(ps, O, &CI, yo, Zo, me ? atof(me) : margins[k], &rc, &un, NULL)) { lz = -INFINITY; if (round >= 1 && bestr == INFINITY) memcpy(ybr, yo, sizeof(double) * mo); }
-                if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: recovery pass]\n", ps_now() - t0);
-                if (lz == 0) for (int o = 0; o < nbo; o++)   /* (4.22: was skipped under BRISK_PSTIME) */
+                if (recover_pass(ps, O, &CI, yo, Zo, margins[k], &rc, &un, NULL)) { lz = -INFINITY; if (round >= 1 && bestr == INFINITY) memcpy(ybr, yo, sizeof(double) * mo); }
+                if (lz == 0) for (int o = 0; o < nbo; o++)   /* (4.22: was skipped under the timing diagnostic) */
                     lz = brisk_nmin(lz, ps_zlam(O, zc, Zo, o, wk, 1e-12 * (1.0 + O->nC1)));
                 if (!(lz == lz)) lz = -INFINITY;
                 if (lz > -INFINITY) lz = fmin(lz, -z_round_est(O, yo));
-                if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: recovery margin %g: lambda_min(Z) %.2e\n", me ? atof(me) : margins[k], lz);
+                if (verbose >= 2) printf("postsolve: recovery margin %g: lambda_min(Z) %.2e\n", margins[k], lz);
                 if (k < 4) mres[k] = -lz;
                 /* the removed constraints do not matter for lambda_min (same value as with
                  * their duals at zero): the violation comes from elsewhere, stop (each pass
                  * costs dense factorizations: 7 s on the 3228 x 3228 AC-OPF block) */
-                if (k == 0 && fabs(-lz - best0) <= 1e-3 * best0) { if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: recovery does not change lambda_min, stopped\n"); break; }
+                if (k == 0 && fabs(-lz - best0) <= 1e-3 * best0) { if (verbose >= 2) printf("postsolve: recovery does not change lambda_min, stopped\n"); break; }
                 /* 4.20: a margin that changes nothing (case1888_rte: -6.62e-7 for all four,
                  * 10 s per pass) ends the search */
                 /* 23 October 2026 (ISSUES 259): only after a pass that ended finite. After a diverging pass (margin 1 on
                  * acopf_case118, SDP with SOCP) prevlz is inf and inf <= 1e-3 inf held: the search stopped before the
                  * next margin's result (-1.8e-6 against -2.1e-4) was kept */
-                if (k > 0 && isfinite(prevlz) && fabs(-lz - prevlz) <= 1e-3 * fmax(prevlz, 1e-300)) { if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: margin does not change lambda_min, stopped\n"); break; }
+                if (k > 0 && isfinite(prevlz) && fabs(-lz - prevlz) <= 1e-3 * fmax(prevlz, 1e-300)) { if (verbose >= 2) printf("postsolve: margin does not change lambda_min, stopped\n"); break; }
                 prevlz = -lz;
                 if (-lz < bestr) { bestr = -lz; memcpy(ybr, yo, sizeof(double) * mo); }
                 if (-lz < best) {
@@ -2585,7 +2520,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
              * allows is explicit: lift the dual by delta I where I = A'w (rows that cover a block's diagonal exactly once,
              * each with one value), at a gap cost of exactly delta tr(X), which bounds t by |g|^2 / delta; delta is chosen
              * by the errors of the result (dual violation with its rounding bound, gap, complementarity). */
-            if (Xo && !(best <= 1e-12 * (1.0 + O->nC1)) && !ps_late() && !getenv("BRISK_NOLIFT")) {
+            if (Xo && !(best <= 1e-12 * (1.0 + O->nC1)) && !ps_late()) {
                 int xcany = 0;
                 if (xc_o) for (int o = 0; o < nbo; o++) if (xc_o[o] >= 0) xcany = 1;
                 int *rblk = pmalloc(sizeof(int) * (mo + 1)); double *rval = pmalloc(sizeof(double) * (mo + 1));
@@ -2622,13 +2557,13 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                         const double den_ = 1.0 + fabs(pob) + fabs(d_); \
                         (out) = fmax((viol) / (1.0 + O->nC1), fmax(fabs(pob - d_), fabs(pob - xy_)) / den_); } while (0)
                     double sbest; LIFT_SCORE(ybest, best, sbest);
-                    if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: lift along the identity (%d block(s), tr X %.3g): without it, error %.2e\n", nlift, trx, sbest);
+                    if (verbose >= 2) printf("postsolve: lift along the identity (%d block(s), tr X %.3g): without it, error %.2e\n", nlift, trx, sbest);
                     double prev = INFINITY;
                     /* (31 October 2026, ISSUES 734: only when the error without the lift is above the accuracy asked for;
                      * each shift costs a full recovery pass, 0.85 s on cancer_100 (SDP, 198 faces removed), whose error
                      * 4.3e-9 the lift could not improve where it matters: 5 s of its 10.7 s) */
                     const int lift_needed = !(g_ps_tol > 0 && sbest <= g_ps_tol);
-                    if (!lift_needed && (verbose >= 2 || getenv("BRISK_PSTIME"))) printf("postsolve: lift not needed (error %.2e within the tolerance %.0e)\n", sbest, g_ps_tol);
+                    if (!lift_needed && (verbose >= 2)) printf("postsolve: lift not needed (error %.2e within the tolerance %.0e)\n", sbest, g_ps_tol);
                     for (int k = 0; k < 7 && lift_needed; k++) {
                         if (ps_late()) { res->late = 1; break; }
                         const double sg = pow(10.0, -12.0 + k), dl = sg * (1.0 + 2.0 * fabs(pob)) / trx;
@@ -2641,7 +2576,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                         if (lz > -INFINITY) lz = fmin(lz, -z_round_est(O, yo));
                         double sc = INFINITY;
                         if (lz > -INFINITY) LIFT_SCORE(yo, -lz, sc);
-                        if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: lift %.0e (delta %.2e): lambda_min(Z) %.2e, error %.2e\n", sg, dl, lz, sc);
+                        if (verbose >= 2) printf("postsolve: lift %.0e (delta %.2e): lambda_min(Z) %.2e, error %.2e\n", sg, dl, lz, sc);
                         if (sc < sbest) { sbest = sc; best = -lz; brec = rc; bunrec = un; memcpy(ybest, yo, sizeof(double) * mo); }
                         if (sc > 10.0 * prev && prev < INFINITY) break;      /* past the balance of the two errors */
                         prev = fmin(prev, sc);
@@ -2661,7 +2596,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
              * y0 + 10^-k (y - y0), k = 1..8 (y0 the base before the recovery), each judged by the score of the lift above
              * (Z's violation with its rounding bound, the gap, complementarity), until the score rises tenfold past its
              * minimum. Each costs one rebuild of Z and its smallest eigenvalue. BRISK_NOTRADE: off. */
-            if (Xo && !(best <= 1e-12 * (1.0 + O->nC1)) && !ps_late() && !getenv("BRISK_NOTRADE")) {
+            if (Xo && !(best <= 1e-12 * (1.0 + O->nC1)) && !ps_late()) {
                 double pob = 0; double *ax = pcalloc(mo + 1, sizeof(double));
                 for (size_t q = 0; q < O->nnz; q++) {
                     const int o = O->blk[q], no = abs(O->bs[o]);
@@ -2678,7 +2613,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                 if (pob == pob && dmax > 0) {
                     double sb; TRADE_SCORE(ybest, best, sb);
                     if (!(g_ps_tol > 0 && sb <= g_ps_tol)) {
-                        if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: removed duals scaled down: as found, error %.2e\n", sb);
+                        if (verbose >= 2) printf("postsolve: removed duals scaled down: as found, error %.2e\n", sb);
                         double *yt = pmalloc(sizeof(double) * (mo + 1)), prev = INFINITY;
                         int kept = 0;
                         for (int k = 1; k <= 8; k++) {
@@ -2692,7 +2627,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                             if (lz > -INFINITY) lz = fmin(lz, -z_round_est(O, yt));
                             double sc = INFINITY;
                             if (lz > -INFINITY) TRADE_SCORE(yt, -lz, sc);
-                            if (verbose >= 2 || getenv("BRISK_PSTIME")) printf("postsolve: removed duals scaled by %.0e: lambda_min(Z) %.2e, error %.2e\n", s, lz, sc);
+                            if (verbose >= 2) printf("postsolve: removed duals scaled by %.0e: lambda_min(Z) %.2e, error %.2e\n", s, lz, sc);
                             if (sc < sb) { sb = sc; best = -lz; kept = 1; memcpy(ybest, yt, sizeof(double) * mo); }
                             if (sc > 10.0 * prev && prev < INFINITY) break;      /* past the balance of the two errors */
                             prev = fmin(prev, sc);
@@ -2708,7 +2643,7 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             if (have_fix) ps_fix_free(&fix);
             free(ybr);
             res->fr_corrected = bround >= 1;
-            if (bround >= 1 && (verbose >= 2 || getenv("BRISK_PSTIME"))) printf("postsolve: the corrected lift is kept (round %d): lambda_min(Z) %.2e\n", bround, -best);
+            if (bround >= 1 && (verbose >= 2)) printf("postsolve: the corrected lift is kept (round %d): lambda_min(Z) %.2e\n", bround, -best);
             memcpy(yo, ybest, sizeof(double) * mo);
             /* rebuild Z from the kept y */
             ps_zbuild(O, zc, Zo, yo, -1, NULL, NULL, 0);
@@ -2718,13 +2653,12 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             free(CI.ptr); free(CI.ord);
         }
     }
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: dual recovery]\n", ps_now() - t0);
     /* 24 October 2026 (ISSUES 275): the projection of X onto A(X) = b after the recovery of the duals of the constraints
      * the facial reduction removed, so that it is judged on the y that is returned: before it, b'y lacked their terms,
      * and the gap the projection measured was that of a point never returned (7.1 on pglib_opf_case588_sdet, SDP, one
      * constraint removed, before and after the correction alike). The recovery reads X only in its correction rounds
      * on the dense path (ps_fix_setup), which now read X as the solve left it. */
-    if (Xo && ps && ps->mom && !getenv("BRISK_NOPROJ") && !ps_late())   /* 4.22: default (direct solve); ISSUES 284 */
+    if (Xo && ps && ps->mom && !ps_late())   /* 4.22: default (direct solve); ISSUES 284 */
         ps_project_x(O, Xo, yo, verbose, spx.o >= 0 ? &spx : NULL, spch, spsel, spXc, spncl, clam_o, (const PSChordal *const *)cch_o, csel_o);
     if (spx.o >= 0) {
         /* the projected values back into the cliques */
@@ -2755,7 +2689,6 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
     for (int o = 0; o < nbo; o++) if (O->bs[o] > 0 && o != spx.o && bsize(O->bs[o]) > maxn2 && !(zc && zc[o] >= 0 && Xo && xc_o && xc_o[o] >= 0)) maxn2 = bsize(O->bs[o]);
     for (int t = 0; t < spncl; t++) { const size_t c = (size_t)(spch->cptr[t + 1] - spch->cptr[t]); if (c * c > maxn2) maxn2 = c * c; }
     double *work = pmalloc(sizeof(double) * maxn2);
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: the errors' measure begins]\n", ps_now() - t0);
     for (int o = 0; o < nbo; o++) {
         const int no = abs(O->bs[o]);
         if (o == spx.o) {
@@ -2784,9 +2717,8 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             }
             lamz = brisk_nmin(lamz, lz_);
         }
-        else { double lz_ = ps_lammin_tol(no, Zo[o], work, 1e-12 * (1.0 + O->nC1)); if (ENV_ON("BRISK_LZDBG")) { printf("   [block %d n %d lammin(Z) %.3e]\n", o, no, lz_); if (no <= 6) for (int i = 0; i < no; i++) { for (int j = 0; j < no; j++) printf(" %.6e", Zo[o][i + (size_t)j * no]); printf("\n"); } } lamz = brisk_nmin(lamz, lz_); }
+        else { double lz_ = ps_lammin_tol(no, Zo[o], work, 1e-12 * (1.0 + O->nC1)); lamz = brisk_nmin(lamz, lz_); }
     }
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: lambda_min(Z) measured]\n", ps_now() - t0);
     if (Xo) {
         for (size_t q = 0; q < O->nnz; q++) {
             const int o = O->blk[q], i = O->ii[q], j = O->jj[q], no = abs(O->bs[o]);
@@ -2851,7 +2783,6 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
                     clam_o[o] = lm;
                 }
                 lamx = brisk_nmin(lamx, clam_o[o]);
-                if (getenv("BRISK_PSTIME")) printf("   [postsolve: block %d (n %d) measured on its cliques: lambda_min %.3e]\n", o, no, clam_o[o]);
             }
             else if (no > 500 && ps_measure_late()) {   /* (ISSUES 284 and 744, as for Z above) */
                 const double lx_ = ps_lammin_late(no, Xo[o], work, 1e-12 * (1.0 + O->nb1));
@@ -2863,27 +2794,11 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
             }
             else lamx = brisk_nmin(lamx, ps_lammin_tol(no, Xo[o], work, 1e-12 * (1.0 + O->nb1)));
         }
-        if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: <C,X>, A(X), <X,Z> and lambda_min(X) measured]\n", ps_now() - t0);
         double r2 = 0;
         for (int i = 0; i < mo; i++) {
             double v = rp[i] - O->b[i];
             if (O->tbR != 0 && O->b[i] == O->tbR) v *= (1.0 + O->nb1) / O->tbR;   /* 4.30: the trace-bound row, relative to R */
             r2 += v * v;
-        }
-        if (getenv("BRISK_PSTIME") && ps && ps->mom && ps->mom->rowmap) {
-            const PSMoment *M = ps->mom;
-            double re = 0, rk = 0, yr = 0;
-            char *isel = pcalloc(mo + 1, 1);
-            for (int q = 0; q < M->ne; q++) if (M->orig0[M->e_i[q]] >= 0) isel[M->orig0[M->e_i[q]]] = 1;
-            for (int i = 0; i < mo; i++) { double v = rp[i] - O->b[i]; if (isel[i]) re += v * v; else rk += v * v; yr += yo[i] * v; }
-            printf("   [postsolve: |A(X)-b| eliminated rows %.2e, kept rows %.2e, y'(b - A(X)) %.2e]\n", sqrt(re), sqrt(rk), -yr);
-            int wq = -1; double wv = 0;
-            for (int q = 0; q < M->ne; q++) { const int i = M->orig0[M->e_i[q]]; if (i < 0) continue; double v = fabs(rp[i] - O->b[i]); if (v > wv) { wv = v; wq = q; } }
-            if (wq >= 0) {
-                const int i = M->orig0[M->e_i[wq]];
-                printf("   [worst eliminated: orig %d res %.2e b_file %.6e b_conv %.6e a %.3e nterms %d]\n", i, wv, O->b[i], M->e_b[wq], M->e_a[wq], M->e_ptr[wq + 1] - M->e_ptr[wq]);
-            }
-            free(isel);
         }
         double den = 1 + fabs(pobj + O->obj_off) + fabs(dobj + O->obj_off);
         res->err[1] = sqrt(r2) / (1 + O->nb1);
@@ -2901,7 +2816,6 @@ int postsolve(const Problem *P, const PSOrig *O, double **Xred, const double *yr
     if (csel_o) { for (int o = 0; o < nbo; o++) free(csel_o[o]); free(csel_o); }
     for (int o = 0; o < nbo; o++) free(Zo[o]);
     free(Zo);
-    if (getenv("BRISK_PSTIME")) printf("   [postsolve %.3fs: end]\n", ps_now() - t0);
     if (spx.o >= 0) {
         /* X of the sparse block is not formed: nothing is returned */
         if (Xo) { for (int o = 0; o < nbo; o++) free(Xo[o]); free(Xo); Xo = NULL; }

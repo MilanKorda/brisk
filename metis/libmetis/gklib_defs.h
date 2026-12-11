@@ -27,7 +27,6 @@ GK_MKKEYVALUE_T(rkv_t, real_t, idx_t)
 GK_MKPQUEUE_T(ipq_t, ikv_t)
 GK_MKPQUEUE_T(rpq_t, rkv_t)
 
-
 /* gklib.c */
 GK_MKBLAS_PROTO(i, idx_t, idx_t)
 GK_MKBLAS_PROTO(r, real_t, real_t)
@@ -35,19 +34,11 @@ GK_MKALLOC_PROTO(i, idx_t)
 GK_MKALLOC_PROTO(r, real_t)
 GK_MKALLOC_PROTO(ikv, ikv_t)
 GK_MKALLOC_PROTO(rkv, rkv_t)
-GK_MKPQUEUE_PROTO(ipq, ipq_t, idx_t, idx_t)
 GK_MKPQUEUE_PROTO(rpq, rpq_t, real_t, idx_t)
 GK_MKRANDOM_PROTO(i, idx_t, idx_t)
-GK_MKARRAY2CSR_PROTO(i, idx_t)
-void isorti(size_t n, idx_t *base);
 void isortd(size_t n, idx_t *base);
-void rsorti(size_t n, real_t *base);
-void rsortd(size_t n, real_t *base);
 void ikvsorti(size_t n, ikv_t *base);
-void ikvsortii(size_t n, ikv_t *base);
 void ikvsortd(size_t n, ikv_t *base);
-void rkvsorti(size_t n, rkv_t *base);
 void rkvsortd(size_t n, rkv_t *base);
-void uvwsorti(size_t n, uvw_t *base);
 
 #endif

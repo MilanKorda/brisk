@@ -28,7 +28,9 @@ function [x, y, info, z] = brisk_sedumi(A, b, c, K, opts)
 %
 % info fields (SeDuMi-like, plus BRISK's own):
 %   pinf, dinf   1 when BRISK reports (P) resp. (D) infeasible (y resp. x is then an
-%                infeasibility certificate); 0 otherwise
+%                infeasibility certificate, as in SeDuMi: b'y > 0 with -A'y in K*, resp. c'x < 0
+%                with A x = 0 and x in K, checked on the data as given; zero when BRISK returned
+%                none: info.brisk.dual_kind resp. info.brisk.primal_kind is then 0); 0 otherwise
 %   numerr       0 solved to the tolerance, 1 reduced accuracy (max DIMACS error <= 1e-6),
 %                2 failure (iteration or time limit, numerical difficulties)
 %   iter, cpusec, pobj = c'x, dobj = b'y, dimacs (1x6, DIMACS errors on the data as given),
@@ -71,7 +73,10 @@ if ~isempty(nq) || ~isempty(nr) || isempty(ns)
     % second-order cones, or no PSD block: the problem goes to BRISK in SeDuMi form
     if N == 0, error('brisk:input', 'empty cone'); end
     [x, y, zz, bi] = brisk_mex('sedumi', A, b, full(c), nf, nl, nq, nr, ns, brisk_opts2args(opts, 'brisk_sedumi'));
-    if ~bi.have_x
+    % (8 December 2026) the MEX gives points only and the certificates apart: SeDuMi's convention puts them in x and y
+    if bi.primal_kind == 2, x = bi.ray; end
+    if bi.dual_kind == 2, y = bi.farkas_y; zz = bi.farkas_z; end
+    if ~bi.have_x && ~any(bi.statuscode == [1 2])
         warning('brisk:nox', 'BRISK returned no primal solution; x is zero. Set opts.returnx = 1 to force it.');
     end
     info = sedumi_info(bi, c, x, b, y);
@@ -147,13 +152,16 @@ if isfield(bi, 'bounds') && isfield(bi.bounds, 'p') && iscell(bi.bounds.p.X) && 
 end
 if bi.have_x
     x = blocks_to_x(Xb, N, nf, nl, nlp, lpb, sdpcols);
-else
+elseif bi.primal_kind == 2
+    x = blocks_to_x(bi.ray, N, nf, nl, nlp, lpb, sdpcols);     % (the ray, as in SeDuMi)
+elseif ~any(bi.statuscode == [1 2])
     warning('brisk:nox', ['BRISK returned no primal solution (the point was verified on the cliques of the chordal decomposition); ' ...
         'x is zero. Set opts.returnx = 1 to force it, or opts.chordal = 0.']);
 end
 y = yb;
+if bi.dual_kind == 2, y = bi.farkas_y; end                     % (the Farkas certificate, as in SeDuMi)
 info = sedumi_info(bi, c, x, b, y);
-if nargout > 3, z = c - A' * y; end
+if nargout > 3, if bi.dual_kind == 2, z = -(A' * y); else, z = c - A' * y; end, end
 end
 
 function x = blocks_to_x(Xb, N, nf, nl, nlp, lpb, sdpcols)

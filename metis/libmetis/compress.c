@@ -82,7 +82,6 @@ graph_t *CompressGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t *xadj, idx_t *adjncy,
   IFSET(ctrl->dbglvl, METIS_DBG_INFO, 
         printf("  Compression: reduction in # of vertices: %"PRIDX".\n", nvtxs-cnvtxs)); 
 
-
   if (cnvtxs < COMPRESSION_FRACTION*nvtxs) {
     /* Sufficient compression is possible, so go ahead and create the 
        compressed graph */
@@ -138,8 +137,6 @@ graph_t *CompressGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t *xadj, idx_t *adjncy,
 
 }
 
-
-
 /*************************************************************************/
 /*! This function prunes all the vertices in a graph with degree greater 
     than factor*average. 
@@ -174,7 +171,6 @@ graph_t *PruneGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t *xadj, idx_t *adjncy,
 
   IFSET(ctrl->dbglvl, METIS_DBG_INFO, 
         printf("  Pruned %"PRIDX" of %"PRIDX" vertices.\n", nlarge, nvtxs)); 
-
 
   if (nlarge > 0 && nlarge < nvtxs) {  
     /* Prunning is possible, so go ahead and create the prunned graph */
@@ -213,17 +209,8 @@ graph_t *PruneGraph(ctrl_t *ctrl, idx_t nvtxs, idx_t *xadj, idx_t *adjncy,
     nlarge = 0;
   }
 
-
   gk_free((void **)&perm, LTERM);
 
   return graph;
 }
-
-
-
-
-
-
-
-
 

@@ -45,10 +45,11 @@ static Int clear_flag (Int wflg, Int wbig, Int W [ ], Int n)
  * to be used. The value may be lowered by another thread while the ordering runs (lpsolve.c, the dense-column choice:
  * an estimate stops once another one has shown that it cannot be chosen). */
 __thread const volatile double *brisk_amd_cap = NULL;
-/* (BRISK, 3 November 2026) the starting degrees, when the caller hands them (socp.c, kkt_analyse): the graph given without
- * the entries of the unknowns AMD sets aside as dense, their counts kept in the others' starting degrees, as AMD would have
- * found them in the whole graph; the order is the same (a dense unknown has weight zero in every later degree update) */
-__thread const int *brisk_amd_deg0 = NULL;
+/* (BRISK, 3 and 23 November 2026) the starting degrees in the whole graph, when the caller hands them (socp.c, kkt_analyse):
+ * the graph given without the entries of the vertices AMD sets aside as dense, the counts of those entries kept in the
+ * others' starting degrees, as AMD would have found them in the whole graph (see the initialization in AMD_2) */
+__thread const int *brisk_amd_full_degree = NULL;
+__thread int brisk_amd_strip_degree = 0;
 __thread int brisk_amd_capped = 0;
 /* (BRISK, 26 October 2026) and a deadline (CLOCK_MONOTONIC seconds, 0: none) and a stop flag (may be NULL), looked at every
  * 256 eliminations (the flag after every one since 28 October): the estimate of a form of a large LP's normal equations took 23 s past a time limit of 10 s
@@ -56,6 +57,14 @@ __thread int brisk_amd_capped = 0;
 __thread double brisk_amd_deadline = 0;
 static __thread unsigned brisk_amd_tick = 0;
 __thread const volatile int *brisk_amd_stop = NULL;
+/* (BRISK, 24 November 2026) AMD's own work, counted as it goes: the entries of the lists that the degree update scans (Scan 1: the
+ * element and variable lists of each variable of the new element), a measure of its time that does not depend on the machine; and a
+ * cap on it: when brisk_amd_opcap is positive and the count passes it, AMD_2 returns at once with brisk_amd_capped = 3 */
+__thread double brisk_amd_ops = 0;
+__thread double brisk_amd_opcap = 0;
+/* (BRISK, 24 November 2026) the count without the dense rows (multiply-subtract pairs plus twice the entries of L, as for the cap),
+ * a lower bound on the factor's work in the order found, left here at AMD_2's end */
+__thread double brisk_amd_lb = 0;
 #include <time.h>
 static double amd_now (void) { struct timespec t ; clock_gettime (CLOCK_MONOTONIC, &t) ; return t.tv_sec + 1e-9 * t.tv_nsec ; }
 /* (BRISK, 28 October 2026, the night) the same test before each of AMD_order's passes over the matrix (the check of the input,
@@ -648,7 +657,19 @@ GLOBAL void AMD_2
 	Nv [i] = 1 ;
 	W [i] = 1 ;
 	Elen [i] = 0 ;
-	Degree [i] = brisk_amd_deg0 ? brisk_amd_deg0 [i] : Len [i] ;
+	/* (BRISK, 23 November 2026) the starting degree in the whole graph, as AMD would have found it there, for a dense
+	 * vertex and for every vertex that keeps a neighbour in the graph given; a vertex left with no neighbour (all of them
+	 * dense) starts at 0 and is ordered at once, as an empty row: its elimination creates no fill, its neighbours being
+	 * the dense vertices, last in the order. AMD requires a vertex of positive degree to have a nonempty list (its
+	 * compaction writes a mark into the first entry of every list): a positive degree on an empty list overwrote another
+	 * vertex's entries (a dense-border SOCP: a crash in the factorization's ordering). The stripped degree for every
+	 * ordinary vertex (19-21 November) avoided that but changed the order (socp_portfolio_20k, SOCP: nnz(L) 2.4 -> 8.6
+	 * million; sched_100_50_orig: numerical difficulties) */
+	/* (and when the caller asks for it, brisk_amd_strip_degree: the degree in the graph given for every vertex but the dense
+	 * ones, the rule of 19-21 November; the two give different orders, neither better on every problem, and the caller
+	 * keeps the one with the smaller factor: socp.c, kkt_analyse) */
+	Degree [i] = (brisk_amd_full_degree && ((!brisk_amd_strip_degree && Len [i] > 0) || brisk_amd_full_degree [i] > dense))
+	    ? brisk_amd_full_degree [i] : Len [i] ;
     }
 
 #ifndef NDEBUG
@@ -1067,6 +1088,7 @@ GLOBAL void AMD_2
 	    ASSERT (i >= 0 && i < n) ;
 	    eln = Elen [i] ;
 	    AMD_DEBUG3 ((""ID" Elen "ID": \n", i, eln)) ;
+	    brisk_amd_ops += (double) Len [i] ;
 	    if (eln > 0)
 	    {
 		/* note that Nv [i] has been negated to denote i in Lme: */
@@ -1581,10 +1603,12 @@ GLOBAL void AMD_2
 	}
 	if (Info != (double *) NULL && ((brisk_amd_cap != NULL && *brisk_amd_cap > 0 && nms_lb + 2.0 * lnz_lb > *brisk_amd_cap)
 	    || (brisk_amd_stop && *brisk_amd_stop)
+	    || (brisk_amd_opcap > 0 && brisk_amd_ops > brisk_amd_opcap)
 	    || (brisk_amd_deadline > 0 && (++brisk_amd_tick & 255) == 0 && amd_now () > brisk_amd_deadline)))
 	{
-	    /* (2: stopped by the deadline or the flag, the counts then no bound worth using; 1: by the cap) */
-	    brisk_amd_capped = (brisk_amd_cap != NULL && *brisk_amd_cap > 0 && nms_lb + 2.0 * lnz_lb > *brisk_amd_cap) ? 1 : 2 ;
+	    /* (2: stopped by the deadline or the flag, the counts then no bound worth using; 1: by the cap; 3: by the cap on its own work) */
+	    brisk_amd_capped = (brisk_amd_cap != NULL && *brisk_amd_cap > 0 && nms_lb + 2.0 * lnz_lb > *brisk_amd_cap) ? 1
+		: (brisk_amd_opcap > 0 && brisk_amd_ops > brisk_amd_opcap) ? 3 : 2 ;
 	    Info [AMD_LNZ] = lnz_lb ;
 	    Info [AMD_NMULTSUBS_LU] = nms_lb ;
 	    return ;
@@ -1627,6 +1651,7 @@ GLOBAL void AMD_2
 	nms_ldl += (s + lnzme)/2 ;
 
 	/* number of nz's in L (excl. diagonal) */
+	brisk_amd_lb = nms_lb + 2.0 * lnz_lb ;
 	Info [AMD_LNZ] = lnz ;
 
 	/* number of divide ops for LU and LDL' */

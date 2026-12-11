@@ -35,22 +35,12 @@
 static void *bx(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (Burer-Monteiro, %.2f GB)\n", n / 1e9); exit(1); } return p; }
 static void *bz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (Burer-Monteiro, %.2f GB)\n", n / 1e9); exit(1); } return p; }
 
-static double g_bm_sweeptol = 1e-4;   /* BRISK_BMSWEEPTOL: the sweeps stop when the objective's relative change falls below this */
-static double g_bm_omega = 1.9;       /* BRISK_BMOMEGA: over-relaxation of the sweeps */
-static int g_bm_newton = 1;           /* BRISK_BMNEWTON=0: no trust region after the sweeps */
-static int g_bm_cert = 1;             /* BRISK_BMCERT=0: the fixed-diagonal path stops on the DIMACS errors alone (not the certified gap) */
-static double g_bm_sigma0 = 0;        /* BRISK_BMSIGMA: the first penalty of the augmented Lagrangian (0: 1/sqrt(n)) */
-static double g_bm_sigfac = 2.0;      /* BRISK_BMSIGFAC: its growth when the residual does not fall to a quarter */
-static int g_bm_prec = 0;             /* BRISK_BMPREC=1: a sparse Cholesky preconditioner in the trust region (slower: IMPLEMENTATION 15.4) */
-static double g_bm_pmu = 1.0;         /* BRISK_BMPMU: the weight of R's columns in that preconditioner, relative to the mean |Z_pp| (0: none) */
-static double g_bm_pdelta = 1e-3;     /* BRISK_BMPDELTA: its shift, relative to the mean |Z_pp| */
-static int g_bm_escp = 8;             /* BRISK_BMESCP: the columns an escape adds at most (Ritz vectors of the most negative eigenvalues of Z) */
-static int g_bm_escsweep = 0;         /* BRISK_BMESCSWEEP=1: sweeps after an escape (before the multi-column escape: always) */
-static int g_bm_warm = 1;             /* BRISK_BMWARM=0: each certificate's Lanczos from a random start */
-static double g_bm_rndfac = 1e-1;     /* BRISK_BMRNDFAC: a trust-region round cuts |Z R| by this */
-static int g_bm_verify = 1;           /* BRISK_BMVERIFY=0: the bound not checked by a factorization */
-static int g_bm_lzk = 100;            /* BRISK_BMLZK: Lanczos steps a cycle (at most; 150 before: 100 was faster on 9 of 9 graphs, 60 lost on a random one) */
-static int g_bm_fuse = 1;             /* BRISK_BMFUSE=0: the trust region's CG in separate passes (as before the fused kernels) */
+static const double g_bm_sweeptol = 1e-4;   /* the sweeps stop when the objective's relative change falls below this */
+static const double g_bm_omega = 1.9;       /* over-relaxation of the sweeps */
+static const double g_bm_sigfac = 2.0;      /* the penalty's growth when the residual does not fall to a quarter */
+static const int g_bm_escp = 8;             /* the columns an escape adds at most (Ritz vectors of the most negative eigenvalues of Z) */
+static const double g_bm_rndfac = 1e-1;     /* a trust-region round cuts |Z R| by this */
+static const int g_bm_lzk = 100;            /* Lanczos steps a cycle (at most; 150 before: 100 was faster on 9 of 9 graphs, 60 lost on a random one) */
 static int g_bm_stall_stop = 0;    /* the automatic attempt: a stall of the primal error ends the augmented Lagrangian path (gen_alm) */
 
 typedef struct {
@@ -69,9 +59,6 @@ typedef struct {
     int ncol, *cptr, *cidx;      /* colouring: the rows of colour c are cidx[cptr[c] .. cptr[c+1]) */
     int vwarm;                   /* the Lanczos vector of the last certificate is a start */
     SChol *Fv; int vstate;       /* the certificate's check: a sparse Cholesky of Z + delta I (vstate 0 untried, 1 on, -1 off) */
-    SChol *F; int fstate;        /* preconditioner: a sparse Cholesky of Z + delta I on the pattern (fstate 0 untried, 1 on, -1 off) */
-    double *pw, *pb;             /* its work arrays (n x r, column-major) */
-    double *pW, *pS; double pmu; /* the deflation of R's columns: W = (Z + delta I)^-1 R, the factor of R'R/pmu + R'W */
     /* 13 November 2026: one constraint a <J, X> = 0 besides the fixed diagonal (J = e e', max-bisection; Mittelmann's
      * sparse benchmark: G40_mb, G60_mb, rendl1, foot, biomedP), by the exact penalty <C + jP J, X>: J R = e (e'R), a
      * rank-one term in every product with C (jsum); jP = 0 when absent */
@@ -89,7 +76,6 @@ typedef struct {
     double *cv0;
 } BB;
 static int g_bb_skip = -1;   /* bb_setup leaves this constraint (the a J row) out of the pattern */
-static int g_bm_jrow = 1;   /* BRISK_BMJROW=0: a J row is not taken (the problem goes to the interior-point method, as before) */
 static double jsq(const BB *s, const double *U, int r);
 static void jsum(const BB *s, const double *U, int r, double *u);
 /* the extra rows' residuals r_j = <A_j, U U'> - b_j */
@@ -193,9 +179,7 @@ static void bb_setup(BB *s, const Block *B, int k) {
 static void bb_free(BB *s) {
     free(s->sp); free(s->sj); free(s->cv); free(s->ws); free(s->xs); free(s->cp); free(s->ep); free(s->ev); free(s->R);
     free(s->rho); free(s->adiag); free(s->crow); free(s->cptr); free(s->cidx);
-    if (s->F) schol_free(s->F);
     if (s->Fv) schol_free(s->Fv);
-    free(s->pw); free(s->pb); free(s->pW); free(s->pS);
     for (int j = 0; j < s->kx; j++) { free(s->xa ? s->xa[j] : NULL); free(s->xb ? s->xb[j] : NULL); free(s->xv ? s->xv[j] : NULL); }
     free(s->xt); free(s->xcon); free(s->xn); free(s->xa); free(s->xb); free(s->xv); free(s->xJ); free(s->xcoef);
     free(s->xrhs); free(s->xlam); free(s->xres); free(s->xw); free(s->cv0);
@@ -321,7 +305,7 @@ static double lanczos_min(const BB *s, const double *W, int k, double *vout, uns
 static double lmin_est(const BB *s, const double *W, double *v, double scale) {
     const int n = s->n;
     const int k = n < 200 ? n : (int)fmin(g_bm_lzk, fmax(40, 3e8 / (8.0 * n)));
-    double th = lanczos_min(s, W, k, v, 7u, s->vwarm && g_bm_warm ? v : NULL);
+    double th = lanczos_min(s, W, k, v, 7u, s->vwarm ? v : NULL);
     for (int cyc = 0; cyc < 4 && k < n; cyc++) {
         const double th2 = lanczos_min(s, W, k, v, 11u + cyc, v);
         const int done = fabs(th2 - th) <= 1e-2 * fabs(th2) + 1e-12 * scale;
@@ -331,7 +315,6 @@ static double lmin_est(const BB *s, const double *W, double *v, double scale) {
     return th;
 }
 
-static double nrm2(const double *x, size_t n) { double s = 0; for (size_t i = 0; i < n; i++) s += x[i] * x[i]; return sqrt(s); }
 
 /* greedy colouring of the graph of C's off-diagonal pattern (largest degree first) */
 static void colour(BB *s) {
@@ -398,12 +381,25 @@ static double sweep(BB *s) {
         double f = 0; for (int p = 0; p < s->np; p++) f += s->cv[p] * s->xs[p];
         return f + s->jP * jsq(s, s->R, r);
     }
+    /* (8 December 2026, the C library's audit, ISSUES 978) above rank 512 each thread's gradient buffer is allocated here, by
+     * the thread that starts the regions: a failed allocation ends the solve as before (exit), never on a thread of a team */
+#ifdef _OPENMP
+    const int nth_ = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+    const int nth_ = 1;
+#endif
+    double **gbuf = NULL;
+    if (r > 512) { gbuf = bx(sizeof(double *) * nth_); for (int t = 0; t < nth_; t++) gbuf[t] = bx(sizeof(double) * r); }
     for (int c = 0; c < s->ncol; c++) {
         const int lo = s->cptr[c], hi = s->cptr[c + 1];
-        #pragma omp parallel for schedule(dynamic, 256)
+        #pragma omp parallel for schedule(dynamic, 256) num_threads(nth_)
         for (int a = lo; a < hi; a++) {
             const int i = s->cidx[a];
-            double g[512]; double *gp = r <= 512 ? g : bx(sizeof(double) * r);
+#ifdef _OPENMP
+            double g[512]; double *gp = r <= 512 ? g : gbuf[omp_get_thread_num()];
+#else
+            double g[512]; double *gp = r <= 512 ? g : gbuf[0];
+#endif
             for (int l = 0; l < r; l++) gp[l] = 0;
             for (int p = s->sp[i]; p < s->sp[i + 1]; p++) {
                 const int j = s->sj[p]; const double cpq = s->cv[p];
@@ -421,22 +417,14 @@ static double sweep(BB *s) {
                     const double k = sqrt(s->rho[i] / nr); for (int l = 0; l < r; l++) ri[l] *= k;
                 }
             }
-            if (gp != g) free(gp);
         }
     }
+    if (gbuf) { for (int t = 0; t < nth_; t++) free(gbuf[t]); free(gbuf); }
     pat_uv(s, s->R, NULL);
     double f = 0; for (int p = 0; p < s->np; p++) f += s->cv[p] * s->xs[p];
     return f;
 }
 
-/* append a column to R (rank r -> r + 1) holding v * scale, then renormalize the fixed rows */
-static void add_col(BB *s, const double *v, double scale) {
-    const int n = s->n, r = s->r, r1 = r + 1;
-    double *Rn = bx(sizeof(double) * (size_t)n * r1);
-    for (int i = 0; i < n; i++) { memcpy(Rn + (size_t)i * r1, s->R + (size_t)i * r, sizeof(double) * r); Rn[(size_t)i * r1 + r] = scale * v[i]; }
-    free(s->R); s->R = Rn; s->r = r1;
-    if (s->rho) for (int i = 0; i < n; i++) { double *ri = s->R + (size_t)i * r1; const double nr = nrm2(ri, r1); if (nr > 0) { const double f = sqrt(s->rho[i]) / nr; for (int l = 0; l < r1; l++) ri[l] *= f; } }
-}
 
 typedef struct { double pobj, dobj, e1, e2, e3, lmin, cgap, lb, vdelta; int cert; } BMMeas;   /* cert: 1 the bound checked by a factorization, 0 lambda_min a Lanczos estimate */
 
@@ -500,88 +488,6 @@ static void retract(const BB *s, const double *R, const double *D, double a, dou
 /* Riemannian trust region with truncated CG (Steihaug-Toint) on the product of spheres, until
  * |grad f| = 2 |Z R| <= gtol. Model: f + <g, e> + <e, H e>/2 with g = 2 Z R, H e = 2 Proj(Z e).
  * Returns the outer steps taken. */
-/* the preconditioner: the analysis of Z's pattern once (kept when the factor stays within 30 times the
- * pattern), then each call a factorization of Z + delta I, delta raised until it succeeds */
-static int prec_build(BB *s, const double *mu, int verbose) {
-    const int n = s->n;
-    if (s->fstate < 0) return 0;
-    if (s->fstate == 0) {
-        s->fstate = -1;
-        if (!g_bm_prec) return 0;
-        int *deg = bz(sizeof(int) * (n + 1)); int **nbr = bx(sizeof(int *) * (n + 1));
-        for (int i = 0; i < n; i++) { for (int p = s->sp[i]; p < s->sp[i + 1]; p++) if (s->sj[p] != i) deg[i]++; nbr[i] = bx(sizeof(int) * (deg[i] + 1)); int c = 0; for (int p = s->sp[i]; p < s->sp[i + 1]; p++) if (s->sj[p] != i) nbr[i][c++] = s->sj[p]; }
-        s->F = schol_analyze_adj(n, deg, nbr, (size_t)30 * s->np + (size_t)n);
-        for (int i = 0; i < n; i++) free(nbr[i]);
-        free(nbr); free(deg);
-        if (!s->F) { if (verbose > 0) printf("bm: no preconditioner (the factor would fill)\n"); return 0; }
-        if (verbose >= 0) printf("bm: preconditioner: sparse Cholesky of Z + delta I, %zu nonzeros\n", schol_nnz(s->F));
-        s->fstate = 1;
-    }
-    /* the scale: the mean |Z_pp| */
-    double dsum = 0;
-    for (int i = 0; i < n; i++) { const int pd = ppos(s, i, i); dsum += fabs((pd >= 0 ? s->cv[pd] : 0.0) - mu[i]); }
-    const double dav = dsum / n + 1e-300;
-    int ok = 0;
-    for (double delta = g_bm_pdelta * dav; delta < 10 * dav; delta *= 10) {
-        schol_zero(s->F);
-        for (int i = 0; i < n; i++) for (int p = s->sp[i]; p < s->sp[i + 1]; p++) {
-            const int j = s->sj[p]; if (j > i) continue;
-            schol_add(s->F, i, j, s->cv[p] + (i == j ? delta - mu[i] : 0.0));
-        }
-        if (schol_factor(s->F, 0.0) == 0) { ok = 1; break; }
-    }
-    if (!ok) return 0;
-    /* Z R ~ 0 near a solution: (Z + delta I)^-1 would blow up R's columns, which the projection does not
-     * remove; the preconditioner is (Z + delta I + pmu R (R'R)^-1 R')^-1 instead, by Woodbury:
-     * A^-1 - W (R'R/pmu + R'W)^-1 W' with W = A^-1 R */
-    const int r = s->r;
-    if (!s->pb) { s->pb = bx(sizeof(double) * (size_t)n * r); s->pw = bx(sizeof(double) * (size_t)n * r * 2 + 64); }
-    if (!s->pW) { s->pW = bx(sizeof(double) * (size_t)n * r); s->pS = bx(sizeof(double) * (size_t)r * r); }
-    s->pmu = g_bm_pmu * dav;
-    if (s->pmu <= 0) return 1;
-    for (int i = 0; i < n; i++) for (int l = 0; l < r; l++) s->pW[i + (size_t)l * n] = s->R[(size_t)i * r + l];
-    schol_solve_many(s->F, s->pW, r, s->pw);
-    #pragma omp parallel for schedule(static)
-    for (int a = 0; a < r; a++) for (int b = 0; b < r; b++) {
-        double v = 0, u = 0; const double *wb = s->pW + (size_t)b * n;
-        for (int i = 0; i < n; i++) { const double ria = s->R[(size_t)i * r + a]; v += ria * s->R[(size_t)i * r + b]; u += ria * wb[i]; }
-        s->pS[a + (size_t)b * r] = v / s->pmu + u;
-    }
-    for (int a = 0; a < r; a++) for (int b = a + 1; b < r; b++) { const double m = 0.5 * (s->pS[a + (size_t)b * r] + s->pS[b + (size_t)a * r]); s->pS[a + (size_t)b * r] = s->pS[b + (size_t)a * r] = m; }
-    int info = 0; BL(dpotrf_)("L", &r, s->pS, &r, &info);
-    if (info) s->pmu = 0;
-    return 1;
-}
-/* Z_out = Proj((Z + delta I)^-1 Proj(Rin)) (row-major n x r) */
-static void prec_apply(BB *s, const double *R, const double *Rin, double *Zo) {
-    const int n = s->n, r = s->r;
-    if (!s->pb) { s->pb = bx(sizeof(double) * (size_t)n * r); s->pw = bx(sizeof(double) * (size_t)n * r * 2 + 64); }
-    for (int i = 0; i < n; i++) for (int l = 0; l < r; l++) s->pb[i + (size_t)l * n] = Rin[(size_t)i * r + l];
-    schol_solve_many(s->F, s->pb, r, s->pw);
-    if (s->pmu > 0) {   /* pb -= W S^-1 (R' pb) */
-        double T[64 * 64], *Tp = r <= 64 ? T : bx(sizeof(double) * (size_t)r * r);
-        #pragma omp parallel for schedule(static)
-        for (int a = 0; a < r; a++) for (int b = 0; b < r; b++) {
-            double v = 0; const double *pbb = s->pb + (size_t)b * n;
-            for (int i = 0; i < n; i++) v += R[(size_t)i * r + a] * pbb[i];
-            Tp[a + (size_t)b * r] = v;
-        }
-        int info = 0; BL(dpotrs_)("L", &r, &r, s->pS, &r, Tp, &r, &info);
-        #pragma omp parallel for schedule(static)
-        for (int i = 0; i < n; i++) for (int b = 0; b < r; b++) {
-            double v = 0; for (int a = 0; a < r; a++) v += s->pW[i + (size_t)a * n] * Tp[a + (size_t)b * r];
-            s->pb[i + (size_t)b * n] -= v;
-        }
-        if (Tp != T) free(Tp);
-    }
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; i++) {
-        const double *ri = R + (size_t)i * r; double *zi = Zo + (size_t)i * r, d = 0;
-        for (int l = 0; l < r; l++) { zi[l] = s->pb[i + (size_t)l * n]; d += zi[l] * ri[l]; }
-        d /= s->rho[i];
-        for (int l = 0; l < r; l++) zi[l] -= d * ri[l];
-    }
-}
 
 /* E += a P, Rr += a Q; returns |Rr|^2 (chunk sums added in order: the same bits for any thread count) */
 static double cg_upd(size_t N, double a, const double *P, const double *Q, double *E, double *Rr) {
@@ -621,8 +527,6 @@ static int fd_newton(BB *s, double gtol, int maxit, double tlim, double t0, int 
     const int n = s->n; const size_t N = (size_t)n * s->r;
     double *mu = bx(sizeof(double) * n), *G = bx(sizeof(double) * N), *E = bx(sizeof(double) * N), *Rr = bx(sizeof(double) * N),
            *Pd = bx(sizeof(double) * N), *Q = bx(sizeof(double) * N), *Rn = bx(sizeof(double) * N), *HE = bx(sizeof(double) * N), *Zr = bx(sizeof(double) * N);
-    if (s->pb && (size_t)n * s->r > 0) { free(s->pb); free(s->pw); s->pb = s->pw = NULL; }   /* (the rank may have changed) */
-    free(s->pW); free(s->pS); s->pW = s->pS = NULL;
     int it = 0; long ncg = 0;
     double f = fd_grad(s, s->R, mu, G);           /* G = Z R: half the gradient */
     double rsum = 0; for (int i = 0; i < n; i++) rsum += s->rho[i];
@@ -631,10 +535,9 @@ static int fd_newton(BB *s, double gtol, int maxit, double tlim, double t0, int 
     for (; it < maxit; it++) {
         const double gn = 2 * sqrt(dotp(G, G, N));    /* |grad| */
         if (gn <= gtol || (tlim > 0 && wtime() - t0 > tlim)) break;
-        const int pc = prec_build(s, mu, verbose);
         double mdec;
         int bound = 0;
-        if (!pc && g_bm_fuse && !s->kx) {   /* tCG (Steihaug-Toint) on Proj(Z e) = -G in fused passes; H E is Rr - G */
+        if (!s->kx) {   /* tCG (Steihaug-Toint) on Proj(Z e) = -G in fused passes; H E is Rr - G */
             double *rowv = Zr;
             #pragma omp parallel for schedule(static) if (N > 65536)
             for (size_t q = 0; q < N; q++) { E[q] = 0; Rr[q] = G[q]; Pd[q] = -G[q]; }
@@ -659,12 +562,12 @@ static int fd_newton(BB *s, double gtol, int maxit, double tlim, double t0, int 
             /* model decrease of f: -(<g,e> + <e,He>/2) with g = 2G, He = 2(Rr - G) */
             mdec = -(dotp(G, E, N) + dotp(E, Rr, N));
         } else {
-        /* tCG (preconditioned, Steihaug-Toint) on Proj(Z e) = -G, the trust region in the preconditioner's norm */
+        /* tCG (Steihaug-Toint) on Proj(Z e) = -G */
         for (size_t q = 0; q < N; q++) { E[q] = 0; HE[q] = 0; Rr[q] = G[q]; }
-        if (pc) prec_apply(s, s->R, Rr, Zr); else memcpy(Zr, Rr, sizeof(double) * N);
+        memcpy(Zr, Rr, sizeof(double) * N);
         for (size_t q = 0; q < N; q++) Pd[q] = -Zr[q];
         double rz = dotp(Rr, Zr, N); const double r0 = sqrt(dotp(Rr, Rr, N));
-        if (D < 0) D = pc ? sqrt(rz) : dmax / 8;
+        if (D < 0) D = dmax / 8;
         double ee = 0, ep = 0, pp = rz;
         for (int k = 0; k < 1000; k++) {
             fd_hess(s, s->R, mu, Pd, Q); ncg++; g_bm_work += 2.0 * s->np * s->r;
@@ -679,7 +582,7 @@ static int fd_newton(BB *s, double gtol, int maxit, double tlim, double t0, int 
             ee = ee + 2 * a * ep + a * a * pp;
             const double rn = sqrt(dotp(Rr, Rr, N));
             if (rn <= r0 * fmin(0.1, sqrt(r0))) break;
-            if (pc) prec_apply(s, s->R, Rr, Zr); else memcpy(Zr, Rr, sizeof(double) * N);
+            memcpy(Zr, Rr, sizeof(double) * N);
             const double rz2 = dotp(Rr, Zr, N);
             const double be = rz2 / rz; rz = rz2;
             axpby(N, -1.0, Zr, be, Pd);
@@ -699,7 +602,7 @@ static int fd_newton(BB *s, double gtol, int maxit, double tlim, double t0, int 
             memcpy(s->R, Rn, sizeof(double) * N);
             f = fd_grad(s, s->R, mu, G);
         }
-        if (verbose > 1) printf("bm: newton %d  obj %.12e  |grad| %.2e  rho %.2f radius %.2e  cg %ld%s%s\n", it, f, gn, rho, D, ncg, bound ? " (boundary)" : "", pc ? " P" : "");
+        if (verbose > 1) printf("bm: newton %d  obj %.12e  |grad| %.2e  rho %.2f radius %.2e  cg %ld%s\n", it, f, gn, rho, D, ncg, bound ? " (boundary)" : "");
         if (D < 1e-14 * dmax) break;
     }
     free(mu); free(G); free(E); free(Rr); free(Pd); free(Q); free(Rn); free(HE); free(Zr);
@@ -770,7 +673,7 @@ static int fd_verify_(BB *s, double delta) {
     if (hasJ) {
         /* (13 November 2026) Z = S + jP J is dense: its Cholesky factorization, dense, up to order 12,000 (1.2 GB) */
         if (n > 12000) return -1;
-        double *Zd = malloc(sizeof(double) * ((size_t)n * n + 1));
+        double *Zd = brisk_try_malloc(sizeof(double) * ((size_t)n * n + 1));
         if (!Zd) return -1;
         for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) Zd[i + (size_t)j * n] = s->jP * JW(s, i) * JW(s, j);
         for (int i = 0; i < n; i++) for (int p = s->sp[i]; p < s->sp[i + 1]; p++) Zd[i + (size_t)s->sj[p] * n] += s->ws[p];
@@ -891,12 +794,12 @@ static int fixed_diag(BB *s, const Problem *P, double tol, int verbose, double t
              * positive semidefinite before the multipliers are right) */
             if (s->kx && M->e1 > tol && round > 0 && gn * rnorm <= 1e-6 * (1 + fabs(M->pobj))) { rc = 2; break; }
             if (!s->kx && s->jP != 0 && M->e2 <= tol && M->e3 <= tol && M->e1 > tol) { rc = 2; break; }   /* (the penalty too small: e'Xe stays above 0) */
-            if (M->e2 <= tol && M->e3 <= tol && (!g_bm_cert || M->cgap <= tol)) {
+            if (M->e2 <= tol && M->e3 <= tol && (M->cgap <= tol)) {
                 /* check the bound: the smallest delta = max(-lambda_min, 0) + eta 4^q for which Z + delta I
                  * factors (eta: a twentieth of the tolerance's room); a Lanczos estimate can be too high */
                 const double eta = 0.05 * tol * (1 + fabs(M->pobj) + fabs(M->lb)) / rs;
                 double delta = fmax(-M->lmin, 0) + eta; int vr = -1;
-                const double tv0 = wtime(); double dlo = -1;
+                double dlo = -1;
                 int nv = 0;                 /* the checks (factorizations) made for this bound */
                 /* (13 November 2026) with a <J, X> row each check is a dense factorization: the shift's search by factors of 4
                  * from eta (up to eleven failed factorizations of order 7000 on G60_mb, SDP) becomes two checks, the Lanczos
@@ -904,13 +807,13 @@ static int fixed_diag(BB *s, const Problem *P, double tol, int verbose, double t
                  * neither factors the iterations go on (not counted as a failed attempt); after four such misses the full search
                  * as before, so that a bound is still found */
                 int hasJc = s->jP != 0; for (int j = 0; j < s->kx; j++) hasJc |= s->xJ[j];
-                const int quick = g_bm_cert && g_bm_verify && hasJc && nquick < 4;   /* (after four failed quick attempts, the full search) */
+                const int quick = hasJc && nquick < 4;   /* (after four failed quick attempts, the full search) */
                 if (quick) {
                     vr = fd_verify(s, delta); nv++;
                     if (vr == 0) { dlo = delta; const double d2 = 0.99 * fmin((tol * (1 + fabs(M->pobj) + fabs(M->dobj)) - (M->pobj - M->dobj)) / rs, tol * (1 + c1) + eta); if (d2 > delta) { delta = d2; vr = fd_verify(s, delta); nv++; } }
                     if (vr == 0) dlo = -1;   /* (no bisection: the next attempt starts afresh) */
                 }
-                else if (g_bm_cert && g_bm_verify) for (int q = 0; q < 12; q++, delta = fmax(-M->lmin, 0) + eta * ldexp(1.0, 2 * q)) { vr = fd_verify(s, delta); nv++; if (vr != 0) break; dlo = delta; }
+                else for (int q = 0; q < 12; q++, delta = fmax(-M->lmin, 0) + eta * ldexp(1.0, 2 * q)) { vr = fd_verify(s, delta); nv++; if (vr != 0) break; dlo = delta; }
                 if (vr == 1 && dlo > 0) {   /* bisect between the last shift that failed and the first that factored, while cheap */
                     /* "cheap": the checks, the next one included, within a tenth of the
                      * method's work, both in modelled nanoseconds: a check is a sparse factorization,
@@ -919,16 +822,13 @@ static int fixed_diag(BB *s, const Problem *P, double tol, int verbose, double t
                      * compared the elapsed times of the checks and of the method: the number of bisection
                      * steps, and with it the shift, the certified bound, the gap and the errors reported,
                      * changed from run to run with the threads' timing (maxcut mcp500-2_s at eight
-                     * threads: three outcomes in ten runs; now the same in every run and at 1-8 threads).
-                     * BRISK_BMBISTIME=1: the timed rule (comparisons). */
-                    static int timed = -1; if (timed < 0) timed = getenv("BRISK_BMBISTIME") != NULL;
-                    const double tf = wtime() - tv0;
+                     * threads: three outcomes in ten runs; now the same in every run and at 1-8 threads). */
                     /* (13 November 2026) with a <J, X> row the check is a dense factorization (fd_verify): n^3/3 flops and n^2
                      * entries, not the sparse factor's count (Fv is not built there; it counted 0 and allowed six dense
                      * bisection steps: G60_mb, SDP, order 7000, 21 s of its 34 s in the checks) */
                     int hasJv = s->jP != 0; for (int j = 0; j < s->kx; j++) hasJv |= s->xJ[j];
                     const double fl = hasJv ? 0.05 * (double)s->n * s->n * s->n / 3.0 + (double)s->n * s->n : 0.05 * schol_flops(s->Fv) + (double)s->np;
-                    for (int b = 0; b < 6 && (timed ? (wtime() - tv0) + tf < 0.1 * (wtime() - t0) : (nv + 1) * fl < 0.1 * (g_bm_work + nv * fl)); b++) {
+                    for (int b = 0; b < 6 && ((nv + 1) * fl < 0.1 * (g_bm_work + nv * fl)); b++) {
                         const double dm = sqrt(dlo * delta);
                         if (fd_verify(s, dm) == 1) delta = dm; else dlo = dm;
                         nv++;
@@ -947,17 +847,15 @@ static int fixed_diag(BB *s, const Problem *P, double tol, int verbose, double t
             if (tlim > 0 && wtime() - t0 > tlim) break;
             /* a saddle (negative curvature dominates the gradient) or a rank too small: escape */
             if (!(fresh && round == 0) && M->lmin < 0 && -M->lmin * rnorm > 10 * gn && nesc < 40) { escape = 1; break; }
-            if (!g_bm_newton || round >= (g_bm_rndfac > 0.05 ? 30 : 12)) { escape = M->lmin < 0 && nesc < 40; break; }
+            if (round >= 30) { escape = M->lmin < 0 && nesc < 40; break; }
             const double tt = wtime();
             ntr += fd_newton(s, g_bm_rndfac * 2 * gn, 200, tlim, t0, verbose);
             g_bm_ttr += wtime() - tt;
         }
         if (rc == 0 || rc == 2 || !escape || (tlim > 0 && wtime() - t0 > tlim)) break;
-        if (g_bm_escp > 0) fd_escape(s, v, rnorm, M->pobj, verbose);
-        else { add_col(s, v, 0.3 * rnorm); }
+        fd_escape(s, v, rnorm, M->pobj, verbose);
         nesc++; fresh = 1;   /* a trust-region round before the next escape (back-to-back escapes looped on amazon0505) */
-        dosweep = g_bm_escsweep || g_bm_escp <= 0;
-        if (dosweep) f = sweep(s);
+        dosweep = 0;
     }
     if (verbose > 0) printf("bm: time in the sweeps %.2fs, the trust region %.2fs, Lanczos %.2fs, the bound's factorizations %.2fs (%d); %d escapes\n", g_bm_tsw, g_bm_ttr, g_bm_tlz, g_bm_tvf, g_bm_nvf, nesc);
     memcpy(yout, y, sizeof(double) * P->m);
@@ -968,29 +866,6 @@ static int fixed_diag(BB *s, const Problem *P, double tol, int verbose, double t
 
 /* ---- general constraints: augmented Lagrangian, L-BFGS, exact line search ------------------------- */
 
-/* rows of A to unit 2-norm (d_i), b then to unit norm (bs), C to unit Frobenius norm (cs): the problem
- * the method sees; X = bs X~, y_i = cs d_i y~_i, <C,X> = cs bs <C~,X~> */
-static void bm_scale(Problem *P) {
-    const int m = P->m;
-    double *nrm2 = bz(sizeof(double) * (m + 1)), c2 = 0;
-    for (int k = 0; k < P->nblk; k++) {
-        Block *B = &P->blk[k];
-        for (int t = 0; t < B->ncon; t++) for (int q = 0; q < B->A[t].ef; q++) nrm2[B->con[t]] += B->A[t].fv[q] * B->A[t].fv[q];
-        for (int q = 0; q < B->C.ef; q++) c2 += B->C.fv[q] * B->C.fv[q];
-    }
-    P->normC2 = sqrt(c2);
-    P->d = bx(sizeof(double) * (m + 1));
-    for (int i = 0; i < m; i++) P->d[i] = nrm2[i] > 0 ? 1.0 / sqrt(nrm2[i]) : 1.0;
-    free(nrm2);
-    double nb = 0; for (int i = 0; i < m; i++) nb += P->d[i] * P->b[i] * P->d[i] * P->b[i];
-    nb = sqrt(nb); P->bs = nb > 1e-300 ? nb : 1.0;
-    for (int k = 0; k < P->nblk; k++) { Block *B = &P->blk[k];
-        for (int t = 0; t < B->ncon; t++) { SpSym *A = &B->A[t]; const double f = P->d[B->con[t]]; for (int q = 0; q < A->nnz; q++) A->val[q] *= f; for (int q = 0; q < A->ef; q++) A->fv[q] *= f; } }
-    for (int i = 0; i < m; i++) P->b[i] *= P->d[i] / P->bs;
-    P->cs = P->normC2 > 1e-300 ? P->normC2 : 1.0;
-    for (int k = 0; k < P->nblk; k++) { SpSym *C = &P->blk[k].C; for (int q = 0; q < C->nnz; q++) C->val[q] /= P->cs; for (int q = 0; q < C->ef; q++) C->fv[q] /= P->cs; }
-    P->scaled = 1;
-}
 
 /* the real roots of c0 + c1 a + c2 a^2 + c3 a^3 (up to 3), returned in r[]; their count */
 static int cubic_roots(double c0, double c1, double c2, double c3, double *r) {
@@ -1020,9 +895,16 @@ typedef struct {
     /* LP variables x_j = v_j^2 (stacked after R): their constraints (CSR) and costs */
     int nl, *lp_ptr, *lp_con; double *lp_val, *lp_c;
     size_t N;                 /* the length of R (n r); v at z + N */
+    double so1, so2;          /* 16 November 2026: the last line search's objective terms, f(R + a D) = f + a so1 + a^2 so2 */
+    struct GU *U;             /* 16 November 2026: the upper triangle of the pattern (the multi-block method's kernels); NULL: the full one */
 } GA;
 
 /* t = A(R R') + A_lp(v^2) - b; returns <C, R R'> + c'v^2 (z = [R; v]) */
+struct GU;
+static void gu_step(const struct GU *u, int r, const double *U, const double *D, double *out1, double *out2, double *c1, double *c2);
+static void gu_slack(const struct GU *u, const BB *s, const double *w);
+static struct GU *gu_build(const BB *s);
+static void gu_free(struct GU *u);
 static double ga_resid(GA *g, const double *R) {
     BB *s = g->s;
     for (int i = 0; i < g->m; i++) g->t[i] = -g->P->b[i];
@@ -1036,7 +918,7 @@ static double ga_resid(GA *g, const double *R) {
 static double ga_lag(GA *g, double f, const double *R, double *Gr) {
     double L = f;
     for (int i = 0; i < g->m; i++) { L += -g->y[i] * g->t[i] + 0.5 * g->sigma * g->t[i] * g->t[i]; g->w[i] = g->y[i] - g->sigma * g->t[i]; }
-    pat_slack(g->s, g->w);
+    if (g->U) gu_slack(g->U, g->s, g->w); else pat_slack(g->s, g->w);
     pat_mul(g->s, g->s->ws, R, Gr, 2.0);
     const double *v = R + g->N; double *gv = Gr + g->N;
     for (int j = 0; j < g->nl; j++) { double sj = g->lp_c[j]; for (int e = g->lp_ptr[j]; e < g->lp_ptr[j + 1]; e++) sj -= g->w[g->lp_con[e]] * g->lp_val[e]; gv[j] = 2 * sj * v[j]; }
@@ -1046,9 +928,10 @@ static double ga_lag(GA *g, double f, const double *R, double *Gr) {
 static double ga_step(GA *g, const double *R, const double *D, double amax, double *phi0, double *dphi) {
     BB *s = g->s; const int m = g->m;
     memset(g->t1, 0, sizeof(double) * m); memset(g->t2, 0, sizeof(double) * m);
-    pat_uv(s, R, D); double o1 = 2 * pat_apply(s, g->t1);
+    double o1, o2;
+    if (g->U) { double a1, a2; gu_step(g->U, s->r, R, D, g->t1, g->t2, &a1, &a2); o1 = 2 * a1; o2 = a2; }   /* (one pass over the upper triangle) */
+    else { pat_uv(s, R, D); o1 = 2 * pat_apply(s, g->t1); pat_uv(s, D, NULL); o2 = pat_apply(s, g->t2); }
     for (int i = 0; i < m; i++) g->t1[i] *= 2;
-    pat_uv(s, D, NULL); double o2 = pat_apply(s, g->t2);
     {   const double *v = R + g->N, *dv = D + g->N;   /* (v + a d)^2 = v^2 + 2 a v d + a^2 d^2 */
         for (int j = 0; j < g->nl; j++) {
             const double x1 = 2 * v[j] * dv[j], x2 = dv[j] * dv[j];
@@ -1078,6 +961,7 @@ static double ga_step(GA *g, const double *R, const double *D, double amax, doub
         if (v < 0) best = a;
     }
     *phi0 = bv;
+    g->so1 = o1; g->so2 = o2;
     return best;
 }
 
@@ -1092,6 +976,9 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
     const double fsc = P->scaled ? P->cs * P->bs : 1.0;
     GA G; memset(&G, 0, sizeof G);
     G.s = s; G.P = P; G.m = m;
+    {   /* 16 November 2026: the multi-block method's kernels (the line search on the upper triangle, the dual slack by
+         * position in parallel) */
+        if (s->jP == 0) G.U = gu_build(s); }
     if (LPd) { G.nl = LPd->nl; G.lp_ptr = LPd->lp_ptr; G.lp_con = LPd->lp_con; G.lp_val = LPd->lp_val; G.lp_c = LPd->lp_c; }
     for (int j = 0; j < G.nl; j++) c1 += fabs(G.lp_c[j]);
     G.y = bz(sizeof(double) * (m + 1)); G.t = bx(sizeof(double) * (m + 1)); G.t1 = bx(sizeof(double) * (m + 1)); G.t2 = bx(sizeof(double) * (m + 1)); G.w = bx(sizeof(double) * (m + 1));
@@ -1106,7 +993,7 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
     {   double f = ga_resid(&G, s->R); (void)f; double ab = 0, bb = 0;
         for (int i = 0; i < m; i++) { const double ax = G.t[i] + P->b[i]; ab += ax * ax; bb += P->b[i] * P->b[i]; }
         if (ab > 0 && bb > 0) { const double k = sqrt(sqrt(bb / ab)); for (size_t q = 0; q < N; q++) s->R[q] *= k; } }
-    G.sigma = g_bm_sigma0 > 0 ? g_bm_sigma0 : 1.0 / sqrt((double)n);
+    G.sigma = 1.0 / sqrt((double)n);
     double pinf_prev = 1e300; int rc = 1, nesc = 0, nstall = 0; long nit = 0, nit_prev = -1;
     /* 31 October 2026: the attempt ends when the penalty rises and the primal error does not fall. The escape below adds a
      * column only near feasibility (pinf <= 10 tol), which a factor of too small a rank never reaches: its missing rank
@@ -1117,9 +1004,9 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
      * follows takes over instead. The test: over the last five outer iterations the penalty rose 32 times and the primal
      * error did not halve. Only in the automatic attempt (another method follows): with -bm 1 the user asked for this
      * method, and the escapes still make slow progress (a correlation completion, n = 2,000: gap 2.2e-4 after 300 s,
-     * rank 26 -> 42). BRISK_BMNOSTALL=1: no test. */
+     * rank 26 -> 42). */
     double hist_p[6], hist_s[6]; int nhist = 0;
-    const int stall_test = g_bm_stall_stop && !getenv("BRISK_BMNOSTALL");
+    const int stall_test = g_bm_stall_stop;
     const double sigma0 = G.sigma;
     for (int outer = 0; outer < 300; outer++) {
         /* inner: L-BFGS */
@@ -1138,7 +1025,12 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
             double ph0, dph; const double a = ga_step(&G, s->R, D, 1e6, &ph0, &dph);
             if (a <= 0) { if (nh == 0) break; nh = 0; continue; }
             memcpy(Rn, s->R, sizeof(double) * N); axpby(N, a, D, 1.0, Rn);
-            f = ga_resid(&G, Rn); L = ga_lag(&G, f, Rn, Gn);
+            /* 16 November 2026: the residual and the objective at the new point from the line search's terms (each residual
+             * is a quadratic in a: t + a t1 + a^2 t2, f + a so1 + a^2 so2); a full pass every 20 steps keeps the rounding
+             * from drifting. BRISK_BMUPPER=0: a full pass every step, as before */
+            if (!G.U || (k + 1) % 20 == 0) f = ga_resid(&G, Rn);
+            else { for (int i = 0; i < m; i++) G.t[i] += a * G.t1[i] + a * a * G.t2[i]; f += a * G.so1 + a * a * G.so2; }
+            L = ga_lag(&G, f, Rn, Gn);
             {   const int j = head; double *sj = Sv + (size_t)j * cap, *yj = Yv + (size_t)j * cap;
                 axpby(N, a, D, 0.0, sj); memcpy(yj, Gn, sizeof(double) * N); axpby(N, -1.0, Gr, 1.0, yj);
                 const double sy = dotp(sj, yj, N);
@@ -1155,7 +1047,7 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
         if (P->scaled) { double s2 = 0; for (int i = 0; i < m; i++) { const double r = G.t[i] * P->bs / P->d[i]; s2 += r * r; } pinf = sqrt(s2) / (1 + b1o); }
         for (int i = 0; i < m; i++) G.y[i] -= G.sigma * G.t[i];
         /* measures: Z = C - A*(y) */
-        pat_slack(s, G.y);
+        if (G.U) gu_slack(G.U, s, G.y); else pat_slack(s, G.y);
         double dobj = 0; for (int i = 0; i < m; i++) dobj += P->b[i] * G.y[i];
         const int check = pinf <= 10 * tol || outer % 5 == 4;
         double lm = 0;
@@ -1172,7 +1064,11 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
         } else if (verbose >= 0) printf("bm: alm %3d  its %6ld  rank %3d  sigma %.1e  obj %.10e  pinf %.1e  gap %.1e  lmin %s%.2e  %.2fs\n", outer, nit, s->r, G.sigma, M->pobj, pinf, M->e3, check ? "" : "~", M->lmin, wtime() - t0);
         if (check && pinf <= tol && M->e2 <= tol && M->e3 <= tol) { rc = 0; break; }
         if (tlim > 0 && wtime() - t0 > tlim) break;
-        if (check && pinf <= 10 * tol && lm < 0 && M->e2 > 10 * tol && nesc < 20) {
+        /* 16 November 2026 (ISSUES 898): also when the gap misses the tolerance and the negative eigenvalue explains half of
+         * it (with A(X) = b the gap is <Z, X> >= lambda_min(Z) tr X): lambda_min / (1 + |C|_1) far below the tolerance can
+         * carry the whole gap when tr X is large */
+        const int gapgrow_now = check && lm < 0 && M->e3 > tol && -lm * dotp(s->R, s->R, G.N) >= 0.5 * fabs(f - dobj);
+        if (check && pinf <= 10 * tol && lm < 0 && (M->e2 > 10 * tol || gapgrow_now) && nesc < 20) {
             /* the rank is too small: a column along the eigenvector */
             const int r = s->r, r1 = r + 1;
             const size_t N1 = (size_t)n * r1 + G.nl;
@@ -1191,13 +1087,20 @@ static int gen_alm(BB *s, const Problem *P, GA *LPd, double tol, int verbose, do
             break;
         }
         if (pinf > 0.25 * pinf_prev && G.sigma < 1e8 * sigma0) G.sigma *= g_bm_sigfac;
-        if (nit == nit_prev && ++nstall >= 3) break;   /* the inner solver no longer moves */
+        /* the inner solver no longer moves: an end only when the multipliers do not move either. At R near 0 (C - A*(w)
+         * positive semidefinite for the current multipliers) the gradient 2 (C - A*(w)) R vanishes and L-BFGS stops, while
+         * the update y -= sigma t still changes y by sigma |b|: it goes on until C - A*(w) has a negative eigenvalue and R
+         * grows again (ISSUES 914: four correlation completions ended after 0.03 s at R = 0) */
+        double ymove = 0, ynorm = 0; for (int i = 0; i < m; i++) { ymove += G.t[i] * G.t[i]; ynorm += G.y[i] * G.y[i]; }
+        ymove = G.sigma * sqrt(ymove) / (1 + sqrt(ynorm));
+        if (nit == nit_prev && ++nstall >= 3 && !(ymove > tol)) break;
         if (nit != nit_prev) nstall = 0;
         nit_prev = nit;
         pinf_prev = pinf;
     }
     for (int i = 0; i < m; i++) yout[i] = P->scaled ? P->cs * P->d[i] * G.y[i] : G.y[i];
     free(G.y); free(G.t); free(G.t1); free(G.t2); free(G.w); free(v); free(Gr); free(Gn); free(D); free(Rn); free(Sv); free(Yv);
+    gu_free(G.U);
     return rc;
 }
 
@@ -1286,38 +1189,12 @@ static void gu_step(const GU *u, int r, const double *U, const double *D, double
     for (int p = 0; p < u->np; p++) { a += u->cv[p] * u->x1[p]; b += u->cv[p] * u->x2[p]; }
     *c1 = a; *c2 = b;
 }
-/* 15 November 2026: the pattern products of a block whose pattern is dense (np >= g_gm_dense n^2, n <= 8,000): U V' by one
- * BLAS-3 product (pdgemm, the same bits at any thread count) and its pattern entries gathered, W U by W scattered into a
- * dense matrix and one product; the sparse loops of pat_uv and pat_mul gather r-vectors for every pattern entry (memory
- * bound). Used by the multi-block method only (the one-block path keeps its arithmetic). BRISK_BMDENSE=<f>: the density
- * from which (0: never) */
-static double g_gm_dense = -1;
-static double *g_gm_buf = NULL; static size_t g_gm_cap = 0;
-static double *gm_buf(size_t n) { if (n > g_gm_cap) { free(g_gm_buf); g_gm_buf = bx(sizeof(double) * n); g_gm_cap = n; } return g_gm_buf; }
-static int gm_isdense(const BB *s) {
-    if (g_gm_dense < 0) { const char *e = getenv("BRISK_BMDENSE"); g_gm_dense = e ? atof(e) : 0.0; }   /* (off: slower on NH4+, 2,619 against 3,141 L-BFGS steps in 60 s; BRISK_BMDENSE=0.1 on) */
-    return g_gm_dense > 0 && s->n >= 32 && s->n <= 8000 && (double)s->np >= g_gm_dense * (double)s->n * s->n;
-}
-static void gm_uv(const BB *s, const double *U, const double *V) {
-    if (!gm_isdense(s)) { pat_uv(s, U, V); return; }
-    const int n = s->n, r = s->r; double *X = gm_buf((size_t)n * n);
-    const double one = 1.0, zero = 0.0;
-    pdgemm("T", "N", &n, &n, &r, &one, U, &r, V ? V : U, &r, &zero, X, &n);   /* X(i, j) = u_i . v_j */
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; i++) for (int p = s->sp[i]; p < s->sp[i + 1]; p++) s->xs[p] = X[i + (size_t)s->sj[p] * n];
-}
-static void gm_mul(const BB *s, const double *W, const double *U, double *O, double c) {
-    if (!gm_isdense(s) || s->jP != 0) { pat_mul(s, W, U, O, c); return; }
-    const int n = s->n, r = s->r; double *Wd = gm_buf((size_t)n * n);
-    #pragma omp parallel for schedule(static)
-    for (int i = 0; i < n; i++) { double *col = Wd + (size_t)i * n; memset(col, 0, sizeof(double) * n); for (int p = s->sp[i]; p < s->sp[i + 1]; p++) col[s->sj[p]] = W[p]; }
-    const double zero = 0.0;
-    pdgemm("N", "N", &r, &n, &n, &c, U, &r, Wd, &n, &zero, O, &r);            /* O' = c U' W (W symmetric) */
-}
-/* the line search's two pattern passes in one: xs = (U D')_ij, x2 = (D D')_ij on the pattern (sparse blocks; the dense
- * form makes the two products) */
+/* the pattern products of the multi-block method (their dense form by BLAS-3 products, slower on NH4+, removed in the code
+ * audit of 18 November 2026) */
+static void gm_uv(const BB *s, const double *U, const double *V) { pat_uv(s, U, V); }
+static void gm_mul(const BB *s, const double *W, const double *U, double *O, double c) { pat_mul(s, W, U, O, c); }
+/* the line search's two pattern passes in one: xs = (U D')_ij, x2 = (D D')_ij on the pattern */
 static void gm_uv2(const BB *s, const double *U, const double *D, double *x2) {
-    if (gm_isdense(s)) { gm_uv(s, U, D); double *keep = s->xs; ((BB *)s)->xs = x2; gm_uv(s, D, NULL); ((BB *)s)->xs = keep; return; }
     const int n = s->n, r = s->r;
     #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++) {
@@ -1417,9 +1294,8 @@ static int gen_alm_multi(GM *G, double **vout, double tol, int verbose, double t
     int nmax = 1; for (int k = 0; k < nbk; k++) if (G->S[k]->n > nmax) nmax = G->S[k]->n;
     G->y = bz(sizeof(double) * (m + 1)); G->t = bx(sizeof(double) * (m + 1)); G->t1 = bx(sizeof(double) * (m + 1)); G->t2 = bx(sizeof(double) * (m + 1)); G->w = bx(sizeof(double) * (m + 1));
     G->xs2 = bz(sizeof(double *) * (nbk + 1)); for (int k = 0; k < nbk; k++) G->xs2[k] = bx(sizeof(double) * ((size_t)G->S[k]->np + 1));
-    {   const char *e = getenv("BRISK_BMUPPER"); const int up = !(e && atoi(e) == 0);
-        G->U = bz(sizeof(GU *) * (nbk + 1));
-        for (int k = 0; k < nbk; k++) if (up && !gm_isdense(G->S[k]) && G->S[k]->jP == 0) G->U[k] = gu_build(G->S[k]); }
+    {   G->U = bz(sizeof(GU *) * (nbk + 1));
+        for (int k = 0; k < nbk; k++) if (G->S[k]->jP == 0) G->U[k] = gu_build(G->S[k]); }
     double *vk = bx(sizeof(double) * (size_t)nmax * nbk), *lmk = bx(sizeof(double) * (nbk + 1)); int *gw = bz(sizeof(int) * (nbk + 1)); double *lt = bz(sizeof(double) * (nbk + 1));
     const int MEM = 8;
     gm_layout(G);
@@ -1433,7 +1309,7 @@ static int gen_alm_multi(GM *G, double **vout, double tol, int verbose, double t
         for (int i = 0; i < m; i++) { const double ax = G->t[i] + P->b[i]; ab += ax * ax; bb += P->b[i] * P->b[i]; }
         if (ab > 0 && bb > 0) { const double kq = sqrt(sqrt(bb / ab)); for (size_t q = 0; q < G->N; q++) z[q] *= kq; for (int j = 0; j < G->nl; j++) if (G->lp_kind[j] == 0) z[G->N + j] *= kq; } }
     double nsum = 0; for (int k = 0; k < nbk; k++) nsum += G->S[k]->n;
-    G->sigma = g_bm_sigma0 > 0 ? g_bm_sigma0 : 1.0 / sqrt(nsum);
+    G->sigma = 1.0 / sqrt(nsum);
     double pinf_prev = 1e300; int rc = 1, nesc = 0, nstall = 0; long nit = 0, nit_prev = -1;
     const double sigma0 = G->sigma;
     for (int outer = 0; outer < 300; outer++) {
@@ -1497,8 +1373,7 @@ static int gen_alm_multi(GM *G, double **vout, double tol, int verbose, double t
         /* 16 November 2026: a block also grows when the gap misses the tolerance and its negative eigenvalue explains a tenth of
          * the gap allowed: with A(X) = b the gap is <Z, X> >= sum_k lambda_min(Z_k) tr X_k, and lambda_min / (1 + |C|_1) can
          * be far below the tolerance while -lambda_min tr X_k is not (H2O, SDP: the dual measure 4e-6, the gap stalled at
-         * 1e-4 for 60 outer iterations with no column added, ranks 708 throughout). BRISK_BMGAPGROW=0: the dual measure alone */
-        static int gapgrow = -1; if (gapgrow < 0) { const char *e = getenv("BRISK_BMGAPGROW"); gapgrow = !(e && atoi(e) == 0); }
+         * 1e-4 for 60 outer iterations with no column added, ranks 708 throughout) */
         const double gap_abs = fabs(M->pobj - M->dobj);
         double eterm = 0;   /* sum_k -lambda_min(Z_k) tr X_k over the blocks with a negative eigenvalue */
         int want = 0;
@@ -1506,7 +1381,7 @@ static int gen_alm_multi(GM *G, double **vout, double tol, int verbose, double t
             const BB *s = G->S[k]; gw[k] = 0; lt[k] = 0;
             if (!(check && lmk[k] < 0 && s->r < s->n)) continue;
             if (fmax(0, -lmk[k]) / (1 + c1) > 10 * tol) { gw[k] = 1; continue; }
-            if (gapgrow && M->e3 > tol) { const double *Rk = z + G->off[k]; double tr = 0; for (size_t q = 0; q < (size_t)s->n * s->r; q++) tr += Rk[q] * Rk[q]; lt[k] = -lmk[k] * tr; eterm += lt[k]; }
+            if (M->e3 > tol) { const double *Rk = z + G->off[k]; double tr = 0; for (size_t q = 0; q < (size_t)s->n * s->r; q++) tr += Rk[q] * Rk[q]; lt[k] = -lmk[k] * tr; eterm += lt[k]; }
         }
         /* (the eigenvalues explain the gap: at least half of it, each grown block a tenth) */
         if (eterm >= 0.5 * gap_abs) for (int k = 0; k < nbk; k++) if (lt[k] >= 0.1 * gap_abs) gw[k] = 1;
@@ -1552,7 +1427,10 @@ static int gen_alm_multi(GM *G, double **vout, double tol, int verbose, double t
             continue;
         }
         if (pinf > 0.25 * pinf_prev && G->sigma < 1e8 * sigma0) G->sigma *= g_bm_sigfac;
-        if (nit == nit_prev && ++nstall >= 3) break;
+        {   /* (as in gen_alm, ISSUES 914: an end only when the multipliers do not move either) */
+            double ymv = 0, ynr = 0; for (int i = 0; i < m; i++) { ymv += G->t[i] * G->t[i]; ynr += G->y[i] * G->y[i]; }
+            ymv = G->sigma * sqrt(ymv) / (1 + sqrt(ynr));
+            if (nit == nit_prev && ++nstall >= 3 && !(ymv > tol)) break; }
         if (nit != nit_prev) nstall = 0;
         nit_prev = nit;
         pinf_prev = pinf;
@@ -1595,20 +1473,19 @@ static int bm_multi_x(Problem *P, Params *par, const char *yfile, const char *xf
         for (int k = 0; k < P->nblk; k++) { const Block *Bk = &P->blk[k]; if (Bk->type != BLK_LP) continue;
             for (int t = 0; t < Bk->ncon; t++) for (int q = 0; q < Bk->A[t].nnz; q++) { const int j = lpoff[k] + Bk->A[t].row[q]; G.lp_con[pos[j]] = Bk->con[t]; G.lp_val[pos[j]] = Bk->A[t].val[q]; pos[j]++; } }
         free(pos);
-        nfp = getenv("BRISK_BMNOFREE") ? 0 : free_pairs_detect(P, &fp);
+        nfp = free_pairs_detect(P, &fp);
         for (int f = 0; f < nfp; f++) { G.lp_kind[lpoff[fp[f].blk] + fp[f].ip] = 1; G.lp_kind[lpoff[fp[f].blk] + fp[f].im] = 2; }
         const int nf = nfp;
         if (verbose >= 0 && nf > 0 && !g_log_brief) printf("bm: %d free variable(s) given as split pairs: one unsquared variable each\n", nf);
     }
     /* the blocks, their first ranks and factors */
     BB *bb = bz(sizeof(BB) * (nsdp + 1)); G.S = bz(sizeof(BB *) * (nsdp + 1)); G.off = bz(sizeof(size_t) * (nsdp + 1));
-    const int renv = getenv("BRISK_BMRANK") ? atoi(getenv("BRISK_BMRANK")) : 0;
     unsigned h = 987654321u; int q = 0, rsum = 0;
     for (int k = 0; k < P->nblk; k++) {
         if (P->blk[k].type != BLK_SDP) continue;
         BB *s = &bb[q]; s->jt = -1; s->jcon = -1;
         bb_setup(s, &P->blk[k], k);
-        s->r = (int)fmin(s->n, renv > 0 ? renv : ceil(2.0 * log((double)s->ncon + 1)) + 2);
+        s->r = (int)fmin(s->n, ceil(2.0 * log((double)s->ncon + 1)) + 2);
         if (s->r < 1) s->r = 1;
         s->R = bx(sizeof(double) * ((size_t)s->n * s->r + 1));
         for (int i = 0; i < s->n; i++) {
@@ -1744,7 +1621,7 @@ int bm_multi_solve(Problem *P, Params *par, Result *R, double *yout, double **Xo
     /* the method sees the presolved problem in its own units (the pipeline's scaling A~_i = d_i A_i, b~ = d b / bs,
      * C~ = C / cs undone on its values, which are restored bit for bit afterwards): its rules and its measures are made
      * for the data as given (NH2-, SDP: 25.6 s as read, 35.8 s on the scaled problem, its tolerance missed there) */
-    const int sc = P->scaled && !getenv("BRISK_BMPIPESCALED");
+    const int sc = P->scaled;
     double *sb = NULL, **sv = NULL; size_t nsv = 0;
     if (sc) {
         size_t na = 0; for (int k = 0; k < P->nblk; k++) na += 2 + 2 * (size_t)P->blk[k].ncon;
@@ -1783,25 +1660,6 @@ int bm_multi_solve(Problem *P, Params *par, Result *R, double *yout, double **Xo
             }
         }
         free(sv);
-    } else if (rc == 0 && P->scaled) {   /* (BRISK_BMPIPESCALED=1: solved scaled; the pipeline's solvers return the unscaled solution) */
-        for (int k = 0; k < P->nblk; k++) { const size_t len = P->blk[k].type == BLK_SDP ? (size_t)P->blk[k].n * P->blk[k].n : (size_t)P->blk[k].n; for (size_t i = 0; i < len; i++) Xout[k][i] *= P->bs; }
-        for (int i = 0; i < P->m; i++) yout[i] *= P->cs * (P->d ? P->d[i] : 1.0);
-        R->pobj *= P->bs * P->cs; R->dobj *= P->bs * P->cs;
-    }
-    if (getenv("BRISK_BMPIPEDBG") && rc == 0) {   /* (the primal residual of the returned X on P itself) */
-        double *r = calloc((size_t)P->m + 1, sizeof(double)), mx = 0, obj = 0;
-        for (int k = 0; k < P->nblk; k++) {
-            const Block *B = &P->blk[k]; const int n = B->n;
-            for (int t = 0; t < B->ncon; t++) { const SpSym *A = &B->A[t]; double sacc = 0;
-                for (int q = 0; q < A->nnz; q++) { const int i = A->row[q], j = A->col[q];
-                    sacc += B->type == BLK_LP ? A->val[q] * Xout[k][i] : (i == j ? 1.0 : 2.0) * A->val[q] * Xout[k][i + (size_t)j * n]; }
-                r[B->con[t]] += sacc; }
-            for (int q = 0; q < B->C.nnz; q++) { const int i = B->C.row[q], j = B->C.col[q];
-                obj += B->type == BLK_LP ? B->C.val[q] * Xout[k][i] : (i == j ? 1.0 : 2.0) * B->C.val[q] * Xout[k][i + (size_t)j * n]; }
-        }
-        for (int i = 0; i < P->m; i++) mx = fmax(mx, fabs(r[i] - P->b[i]));
-        fprintf(stderr, "bm pipe: (X unscaled) max |A X - b| %.3e, <C,X> %.10e (scaled %d)\n", mx, obj, P->scaled);
-        free(r);
     }
     return rc;
 }
@@ -1860,8 +1718,7 @@ int bm_auto_candidate(const char *fname, const BriskData *data, const Params *pa
     /* (1 November 2026: m > n0 too, a fixed diagonal with dependent rows; bm_run_x removes them first when every row
      * touches diagonal entries only. The price on a problem of this shape that is no fixed diagonal: one more reading of
      * the file before the interior-point method) */
-    const int depok = !(getenv("BRISK_BMDEP") && atoi(getenv("BRISK_BMDEP")) == 0);   /* (BRISK_BMDEP=0: m = n0 only, as before) */
-    if (n0 >= nmin && (m == n0 || (depok && m > n0))) return 1;            /* a fixed diagonal, perhaps */
+    if (n0 >= nmin && (m == n0 || (m > n0))) return 1;            /* a fixed diagonal, perhaps */
     if (8.0 * (double)m * (double)m > 0.5 * brisk_mem_limit()) return 2;  /* the Schur complement does not fit: entry fixings, perhaps */
     return 0;
 }
@@ -1873,7 +1730,6 @@ int bm_run(const char *fname, Params *par, const char *yfile, const BriskData *d
 int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfile, const char *zfile, const BriskData *data, BriskResult *res, int autom) {
     if (par->bm == 2 && !autom) return bmip_run(fname, par, yfile, data, res);   /* 5.16: the interior-point method on the factored program */
     const double t0 = wtime();
-    if (getenv("BRISK_BMJROW")) g_bm_jrow = atoi(getenv("BRISK_BMJROW"));
     Problem PP, *P = &PP;
     memset(P, 0, sizeof PP);
     const int maxn0 = g_read_maxn;
@@ -1897,7 +1753,7 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
         for (int t = 0; dg && t < P->blk[0].ncon; t++) { const SpSym *A = &P->blk[0].A[t]; for (int q = 0; q < A->nnz; q++) if (A->row[q] != A->col[q]) { dg = 0; break; } }
         if (dg) {
             int ninc = 0;
-            const double dtol = getenv("BRISK_DEPTOL") ? atof(getenv("BRISK_DEPTOL")) : 1e-8;
+            const double dtol = 1e-8;   /* the tolerance of the removal of linearly dependent rows (as main.c's) */
             dep_removed = remove_dependent_rows(P, verbose >= 1 ? verbose : -1, dtol, &ninc);
             if (ninc > 0) { problem_free(P); return -1; }   /* (inconsistent rows: the main path reports them) */
         }
@@ -1907,10 +1763,9 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
         int fx = nsdp == 1 && !nlp && P->blk[0].ncon == m, nj = 0;
         for (int t = 0; fx && t < P->blk[0].ncon; t++) { const SpSym *A = &P->blk[0].A[t];
             const int dg1 = A->nnz == 1 && A->row[0] == A->col[0] && A->val[0] > 0 && P->b[P->blk[0].con[t]] > 0;
-            if (autom == 1 && g_bm_jrow && !dg1 && nj < 20) { nj++; continue; }   /* (up to 20 other rows: the augmented Lagrangian on them below; bm_run_x checks the diagonal) */
+            if (autom == 1 && !dg1 && nj < 20) { nj++; continue; }   /* (up to 20 other rows: the augmented Lagrangian on them below; bm_run_x checks the diagonal) */
             if (A->nnz != 1 || (autom == 1 && !dg1)) fx = 0; }
         if (!fx) { problem_free(P); return -1; }
-        if (getenv("BRISK_BMPROBE")) { printf("bm-probe: accepted, %d rows beside the fixed diagonal\n", nj); fflush(stdout); problem_free(P); return -1; }   /* (test: the detection only) */
         /* the attempt's budget: half the time limit, or 900 s */
         tlim_auto = par->timelimit > 0 ? 0.5 * par->timelimit : 900.0;
     }
@@ -1924,13 +1779,6 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
     /* 15 November 2026: several blocks by gen_alm_multi (the explicit -bm 1 only: the automatic route takes one block, above) */
     if (nsdp >= 2 && !autom) return bm_multi(P, par, yfile, xfile, zfile, res, t0, tread);
     if (nsdp != 1) { fprintf(stderr, "brisk: -bm 1 needs at least one semidefinite block\n"); return 2; }
-    {   /* not of the fixed-diagonal kind: equilibrate first (the setups below copy the data) */
-        int fx = !nlp;
-        for (int k = 0; k < P->nblk && fx; k++) { const Block *Bk = &P->blk[k]; if (Bk->type != BLK_SDP) continue;
-            if (Bk->ncon != m) fx = 0;
-            for (int t = 0; t < Bk->ncon && fx; t++) { const SpSym *A = &Bk->A[t]; if (A->nnz != 1 || A->row[0] != A->col[0] || A->val[0] <= 0 || P->b[Bk->con[t]] <= 0) fx = 0; } }
-        if (!fx && getenv("BRISK_BMSCALE") && atoi(getenv("BRISK_BMSCALE"))) bm_scale(P);
-    }
     GA LPd; memset(&LPd, 0, sizeof LPd);
     if (nlp) {   /* the LP variables, by variable: their constraints and costs */
         int nv = 0; for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_LP) nv += P->blk[k].n;
@@ -1955,7 +1803,7 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
     s.jt = -1; s.jcon = -1;
     /* the rows that fix no diagonal entry: up to 20 (the augmented Lagrangian on them), at most one of them a J row */
     int ext[20], next = 0, xjt = -1; double xja = 0;
-    {   int okx = g_bm_jrow && B->ncon == m && !nlp;
+    {   int okx = B->ncon == m && !nlp;
         for (int t = 0; okx && t < B->ncon; t++) {
             const SpSym *A = &B->A[t];
             if (A->nnz == 1 && A->row[0] == A->col[0] && A->val[0] > 0 && P->b[B->con[t]] > 0) continue;
@@ -1999,20 +1847,19 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
         bb_free(&s); problem_free(P);
         return -1;
     }
-    /* one J row with right-hand side 0 and nothing else: the exact penalty (BRISK_BMALMJ=1: the augmented Lagrangian) */
-    if (next == 1 && xjt >= 0 && P->b[B->con[xjt]] == 0 && !(getenv("BRISK_BMALMJ") && atoi(getenv("BRISK_BMALMJ")))) {
+    /* one J row with right-hand side 0 and nothing else: the exact penalty */
+    if (next == 1 && xjt >= 0 && P->b[B->con[xjt]] == 0) {
         s.jt = xjt; s.jcon = B->con[xjt]; s.jcoef = xja; next = 0;
     }
     int lift_n0 = 0;
-    if (next == 1 && xjt >= 0 && P->b[B->con[xjt]] / xja > 0 && !(getenv("BRISK_BMLIFT") && atoi(getenv("BRISK_BMLIFT")) == 0)
-        && !(getenv("BRISK_BMALMJ") && atoi(getenv("BRISK_BMALMJ")))) {
+    if (next == 1 && xjt >= 0 && P->b[B->con[xjt]] / xja > 0) {
         /* (13 November 2026) a <J, X> = b with b / a = beta > 0: lifted to the order n + 1 with the added diagonal entry
          * X_nn = beta and the row w w' with w = (e, -1) at 0 (w'X^w = 0 makes the added row the sum of the others, so
          * e'Xe = beta; conversely X^ = [I e]' X [I e] for any feasible X): the exact penalty then applies. Near the
          * solution the row as read has a vanishing gradient (2 e'R, |e'R| = sqrt(beta)) and an augmented Lagrangian on it
          * crept (rendl1_2000_1e-6, SDP: 17 outer steps and |r| 2.8e-5 after 110 s). The dual as read from the lifted one:
          * Z = C - Diag(y) - y_J a J is the Schur complement of the added row in Z^ = C^ + jP w w' - Diag(y^), positive
-         * semidefinite with it, y_J = jP y_n / (a (jP - y_n)). BRISK_BMLIFT=0: the augmented Lagrangian */
+         * semidefinite with it, y_J = jP y_n / (a (jP - y_n)) */
         const int n0 = s.n; lift_n0 = n0;
         s.jt = xjt; s.jcon = B->con[xjt]; s.jcoef = xja; s.jlast = 1; s.jb = P->b[B->con[xjt]] / xja; next = 0;
         s.sp = realloc(s.sp, sizeof(int) * (n0 + 2)); s.sj = realloc(s.sj, sizeof(int) * (s.np + 2));
@@ -2039,25 +1886,9 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
             for (int e = 0; e < A->ef; e++) { s.xa[q][e] = A->fr[e]; s.xb[q][e] = A->fc[e]; s.xv[q][e] = A->fv[e]; aF += A->fv[e] * A->fv[e]; }
         }
         s.cv0 = bx(sizeof(double) * (s.np + 1)); memcpy(s.cv0, s.cv, sizeof(double) * s.np);
-        s.xsig = getenv("BRISK_BMXSIG") ? atof(getenv("BRISK_BMXSIG")) : sqrt(cF) / fmax(aF, 1e-300);
+        s.xsig = sqrt(cF) / fmax(aF, 1e-300);
     }
-    if (getenv("BRISK_BMSWEEPTOL")) g_bm_sweeptol = atof(getenv("BRISK_BMSWEEPTOL"));
-    if (getenv("BRISK_BMNEWTON")) g_bm_newton = atoi(getenv("BRISK_BMNEWTON"));
-    if (getenv("BRISK_BMCERT")) g_bm_cert = atoi(getenv("BRISK_BMCERT"));
-    if (getenv("BRISK_BMSIGMA")) g_bm_sigma0 = atof(getenv("BRISK_BMSIGMA"));
-    if (getenv("BRISK_BMSIGFAC")) g_bm_sigfac = atof(getenv("BRISK_BMSIGFAC"));
-    if (getenv("BRISK_BMOMEGA")) g_bm_omega = atof(getenv("BRISK_BMOMEGA"));
-    if (getenv("BRISK_BMPREC")) g_bm_prec = atoi(getenv("BRISK_BMPREC"));
-    if (getenv("BRISK_BMPDELTA")) g_bm_pdelta = atof(getenv("BRISK_BMPDELTA"));
-    if (getenv("BRISK_BMPMU")) g_bm_pmu = atof(getenv("BRISK_BMPMU"));
-    if (getenv("BRISK_BMESCP")) g_bm_escp = atoi(getenv("BRISK_BMESCP"));
-    if (getenv("BRISK_BMFUSE")) g_bm_fuse = atoi(getenv("BRISK_BMFUSE"));
-    if (getenv("BRISK_BMLZK")) g_bm_lzk = atoi(getenv("BRISK_BMLZK"));
-    if (getenv("BRISK_BMVERIFY")) g_bm_verify = atoi(getenv("BRISK_BMVERIFY"));
-    if (getenv("BRISK_BMWARM")) g_bm_warm = atoi(getenv("BRISK_BMWARM"));
-    if (getenv("BRISK_BMRNDFAC")) g_bm_rndfac = atof(getenv("BRISK_BMRNDFAC"));
-    if (getenv("BRISK_BMESCSWEEP")) g_bm_escsweep = atoi(getenv("BRISK_BMESCSWEEP"));
-    const int r0 = getenv("BRISK_BMRANK") ? atoi(getenv("BRISK_BMRANK")) : (int)fmin(s.n, fmax(8, ceil(2.0 * log((double)m + 1)) + 2));
+    const int r0 = (int)fmin(s.n, fmax(8, ceil(2.0 * log((double)m + 1)) + 2));
     s.r = r0; s.R = bx(sizeof(double) * (size_t)s.n * s.r);
     {   unsigned h = 987654321u;
         for (int i = 0; i < s.n; i++) {
@@ -2148,7 +1979,7 @@ int bm_run_x(const char *fname, Params *par, const char *yfile, const char *xfil
     if ((res || xfile || zfile) && P->nblk == 1 && s.n <= 20000) {
         /* X = R R' and Z = C - A'y dense, as the interior-point path returns them */
         const int n = s.n, r = s.r; const size_t nn = (size_t)n * n;
-        double *X = malloc(sizeof(double) * (nn + 1)), *Z = calloc(nn + 1, sizeof(double)), *Rc = malloc(sizeof(double) * ((size_t)n * r + 1));
+        double *X = brisk_try_malloc(sizeof(double) * (nn + 1)), *Z = brisk_try_calloc(nn + 1, sizeof(double)), *Rc = brisk_try_malloc(sizeof(double) * ((size_t)n * r + 1));
         if (X && Z && Rc) {
             for (int i = 0; i < n; i++) for (int l = 0; l < r; l++) Rc[i + (size_t)l * n] = s.R[(size_t)i * r + l];
             const double one = 1.0, zero = 0.0;

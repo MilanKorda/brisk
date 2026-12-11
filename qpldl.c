@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "qpldl.h"
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library; the try variants of an allocation) */
 
 struct QpLdl {
     int N;
@@ -65,8 +66,8 @@ QpLdl *qp_ldl_build(int N, const int *perm, size_t ne, const int *er, const int 
     QpLdl *F = calloc(1, sizeof(QpLdl)); if (!F) return NULL;
     const size_t n1 = (size_t)N + 1;
     F->N = N;
-    int *ib = malloc(sizeof(int) * (6 * n1 + ne + n1)); size_t *zb = calloc(3 * n1 + 2, sizeof(size_t)); double *db = calloc(3 * n1 + ne + n1, sizeof(double));
-    F->ib = ib; F->zb = zb; F->db = db; F->sg = malloc(n1);
+    int *ib = brisk_try_malloc(sizeof(int) * (6 * n1 + ne + n1)); size_t *zb = brisk_try_calloc(3 * n1 + 2, sizeof(size_t)); double *db = brisk_try_calloc(3 * n1 + ne + n1, sizeof(double));
+    F->ib = ib; F->zb = zb; F->db = db; F->sg = brisk_try_malloc(n1);
     if (!ib || !zb || !db || !F->sg) { qp_ldl_free(F); return NULL; }
     F->perm = ib; F->parent = ib + n1; F->lnz = ib + 2 * n1; F->flag = ib + 3 * n1; F->pat = ib + 4 * n1; int *ip = ib + 5 * n1; F->ip = ip; F->Ui = ib + 6 * n1;
     F->Up = zb; F->Lp = zb + n1 + 1; size_t *nx = zb + 2 * n1 + 2;
@@ -94,8 +95,8 @@ QpLdl *qp_ldl_build(int N, const int *perm, size_t ne, const int *er, const int 
             for (int i = F->Ui[p]; flag[i] != k; i = parent[i]) { if (parent[i] < 0) parent[i] = k; lnz[i]++; flag[i] = k; }
     }
     F->Lp[0] = 0; for (int k = 0; k < N; k++) F->Lp[k + 1] = F->Lp[k] + (size_t)lnz[k];
-    F->Li = malloc(sizeof(int) * (F->Lp[N] + 1)); F->Lx = malloc(sizeof(double) * (F->Lp[N] + 1));
-    F->Rp = malloc(sizeof(size_t) * (n1 + 1)); F->Rc = malloc(sizeof(int) * (F->Lp[N] + 1)); F->Ri = malloc(sizeof(int) * (F->Lp[N] + 1));
+    F->Li = brisk_try_malloc(sizeof(int) * (F->Lp[N] + 1)); F->Lx = brisk_try_malloc(sizeof(double) * (F->Lp[N] + 1));
+    F->Rp = brisk_try_malloc(sizeof(size_t) * (n1 + 1)); F->Rc = brisk_try_malloc(sizeof(int) * (F->Lp[N] + 1)); F->Ri = brisk_try_malloc(sizeof(int) * (F->Lp[N] + 1));
     if (!F->Li || !F->Lx || !F->Rp || !F->Rc || !F->Ri) { qp_ldl_free(F); return NULL; }
     /* The rows of L, once: the pattern of row k is found from the tree as Davis's factorization finds it at every row (the
      * entries of column k of the upper triangle followed up the tree, in an order in which each column comes after those
@@ -126,7 +127,7 @@ QpLdl *qp_ldl_build(int N, const int *perm, size_t ne, const int *er, const int 
  * 0, or 1 when memory is short (perm unchanged). */
 int qp_ldl_plan(int N, int *perm, size_t ne, const int *er, const int *ec, double *flops, double *ubound, double *entries) {
     const size_t n1 = (size_t)N + 1;
-    int *ib = malloc(sizeof(int) * (8 * n1 + ne)); size_t *Up = calloc(2 * n1 + 2, sizeof(size_t));
+    int *ib = brisk_try_malloc(sizeof(int) * (8 * n1 + ne)); size_t *Up = brisk_try_calloc(2 * n1 + 2, sizeof(size_t));
     if (!ib || !Up) { free(ib); free(Up); return 1; }
     int *ip = ib, *parent = ib + n1, *lnz = ib + 2 * n1, *flag = ib + 3 * n1, *head = ib + 4 * n1, *next = ib + 5 * n1, *post = ib + 6 * n1, *stack = ib + 7 * n1, *Ui = ib + 8 * n1;
     size_t *nx = Up + n1 + 1;
@@ -182,7 +183,7 @@ int qp_ldl_plan(int N, int *perm, size_t ne, const int *er, const int *ec, doubl
 /* the number of updates of one fundamental supernode by another in a built factor (the changes of supernode along the
  * rows below each supernode's last column): the count that the shared analysis gives as schol_nupdates */
 double qp_ldl_nupdates(const QpLdl *F) {
-    const int N = F->N; int *sn = malloc(sizeof(int) * ((size_t)N + 1)); if (!sn) return 0;
+    const int N = F->N; int *sn = brisk_try_malloc(sizeof(int) * ((size_t)N + 1)); if (!sn) return 0;
     int s_ = 0;
     for (int j = 0; j < N; j++) { if (j > 0 && !(F->parent[j - 1] == j && F->Lp[j] - F->Lp[j - 1] == F->Lp[j + 1] - F->Lp[j] + 1)) s_++; sn[j] = s_; }
     double u = 0;

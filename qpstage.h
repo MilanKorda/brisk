@@ -7,6 +7,9 @@
 double qp_vscale_max(int m, double *a, double fj, const double *fr, double *rmax, double cmax);
 double qp_vdot(int m, const double *a, const double *b);
 void qp_vaxpy(int m, double *a, const double *c, double t);
+void qp_vaxpy_abs(int m, double *a, const double *c, double t);   /* a += |c| t */
+void qp_vdot4(int m, const double *c0, const double *c1, const double *c2, const double *c3, const double *x, double *d);
+void qp_vaxpy4(int m, double *a, const double *c0, const double *c1, const double *c2, const double *c3, double t0, double t1, double t2, double t3);
 typedef struct QpStage QpStage;
 /* the levels of the problem (n variables, m rows, H's lower triangle and A by columns, eq: the equality rows) and the
  * blocks' memory; NULL when there is no variable, when the blocks would hold more than cap entries, or without memory */
@@ -29,8 +32,11 @@ typedef struct QpStageNe QpStageNe;
  * augmented system's entries before any fill); NULL when one fails, with info[0..3] (may be NULL) = the factor's entries,
  * the blocks' width by work, the factorization's work, the forming's work */
 QpStageNe *qp_stagene_build(int n, int m, const int *Ap, const int *Ai, size_t cap, double own, double *info);
+int qp_stagene_rows_in_order(QpStageNe *S, const int *Ap, int *Ai, double *Ax, double *Ax2, int *perr);
+int qp_stagene_estimate(int n, int m, const int *Ap, const int *Ai, double own, double *info);
 int qp_stagene_factor(QpStageNe *S, const int *Ap, const int *Ai, const double *Ax, const double *w, const double *e);
 void qp_stagene_solve(QpStageNe *S, double *y);      /* y := M^-1 y */
+void qp_stagene_values(QpStageNe *S, const int *Ap, const double *Ax);   /* A's values for the forming, once a solve (after the scaling) */
 void qp_stagene_free(QpStageNe *S);
 int qp_stagene_levels(const QpStageNe *S);
 int qp_stagene_widest(const QpStageNe *S);

@@ -27,6 +27,8 @@ typedef struct {
     int nrow_removed, ncol_removed; long nnz_removed;
     int *rpos;                      /* per original row: its row in the standard form (-1: removed by the presolve) */
     int *rsgn;                      /* its sign there: y_orig = rsgn * y_std */
+    void *ps;                       /* (23 November 2026) the operations of the presolve that made this standard form, for the
+                                       recovery of the point and of the duals (lpio.c; freed by lp_map_free) */
 } LpMap;
 int  lp_read_mps(const char *fname, LpProb *L, char *msg, size_t nmsg);
 /* the mixed-integer program of an MPS file: lp_read_mps, and *isint (n, allocated; 1 for an integer column) read in the
@@ -50,7 +52,7 @@ int  lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, do
 /* x of the general form from the standard form's solution; returns the objective (file convention) */
 double lp_recover(const LpProb *L, const LpMap *M, const double *xstd, double *x);
 int lp_presolve_nops(void);   /* (11 November 2026, a diagnostic) the operations of the last presolve */
-void lp_dual_postsolve(const LpProb *L, const double *x, double *y);   /* (11 November 2026) the removed rows' duals */
+void lp_dual_postsolve(const LpProb *L, const LpMap *M, const double *x, double *y);   /* (11 November 2026) the removed rows' duals */
 double lp_rowviol_act(const LpProb *L, const double *x);
 /* errors of x on the problem as read: max bound and row violations, relative */
 void lp_errors(const LpProb *L, const double *x, double *ebound, double *erow);
@@ -74,4 +76,35 @@ void lp_set_nodeprows(int v);
 typedef struct { int ncon, n0; int *rmap; double *c0col; long *zp; int *zi; double *zx; } CbfDualMap;
 int  cbf_read_vmap(const char *fname, SedumiProb *S, double *c0, int *maxim, int *nint, int **vmap, signed char **vmsgn, int *nvar, CbfDualMap *dm, char *msg, size_t nmsg);
 void cbf_dualmap_free(CbfDualMap *dm);
+/* (8 December 2026, ISSUES 978) the certificates of infeasibility and the dual objective of a problem in general form,
+ *     min (sg = 1) or max (sg = -1)  c'x + 1/2 x'Hx  s.t.  rl <= A x <= ru,  xl <= x <= xu,  x in cones,
+ * checked on the data as given (the LP, QP and SOCP calls of the C library, an MPS file). A bound or side of magnitude binf
+ * or more is absent; NULL arrays: none of that kind. The cones are lists of variables as brisk_solve_socp takes them. */
+typedef struct {
+    int n, m;
+    const int *Ap, *Ai; const double *Ax;          /* A by columns */
+    const double *c, *rl, *ru, *xl, *xu;
+    int sg;                                        /* 1: minimized, -1: maximized */
+    double binf;                                   /* a bound of this magnitude or more is absent (1e20 the calls', 1e29 LpProb's) */
+    const int *Hp, *Hi; const double *Hx;          /* H's lower triangle by columns (Hp NULL: none) */
+    int nq; const int *qp, *qi; int nr; const int *rp, *ri;   /* second-order and rotated cones (lists of variables) */
+} LpgForm;
+void lpg_from_lp(LpgForm *F, const LpProb *L);    /* F over L (its arrays, not copied) */
+/* a direction d of unbounded improvement (the certificate of dual infeasibility): sg c'd < 0, H d = 0, (A d)_i >= 0 where
+ * rl_i is finite and <= 0 where ru_i is, d_j >= 0 where xl_j is finite and <= 0 where xu_j is, d in the cones. Normalized
+ * to sg c'd = -1, each violation at most 1e-6 (a row's and H's relative to 1 + the size of their terms). Returns 1 when d
+ * is such a direction, 0 otherwise; *viol (may be NULL) the largest violation */
+int lpg_ray_check(const LpgForm *F, const double *d, double *viol);
+/* a Farkas certificate of primal infeasibility (y, m): z = -A'y (written to z, n, when z is not NULL), y_i > 0 only where
+ * rl_i is finite and < 0 only where ru_i is, z_j > 0 only where xl_j is finite and < 0 only where xu_j is (on a variable
+ * of a cone, w_j, the part of z_j that belongs to the variable's own bounds, takes that rule and z_j - w_j the cone's: in
+ * the dual cone; w NULL: 0), and the support value sum_i y_i (rl_i or ru_i by its sign) + sum_j w_j (xl_j or xu_j) > 0.
+ * The certificate is independent of the objective's sense. Normalized to a support value of 1, each violation at most 1e-6
+ * (z_j's relative to 1 + the size of its terms). Returns 1 or 0 as lpg_ray_check */
+int lpg_farkas_check(const LpgForm *F, const double *y, const double *w, double *z, double *viol);
+/* the dual objective of a dual point y (m) of an LP (H none): z = c - A'y and
+ *     c0 + sum_i y_i (rl_i if sg y_i > 0, ru_i if sg y_i < 0) + sum_j z_j (xl_j if sg z_j > 0, xu_j if sg z_j < 0),
+ * the bound of the multiplier's sign taken when finite, else the other finite one (the multiplier is then a small
+ * infeasibility of the dual point), else the term dropped */
+double lpg_dual_objective(const LpgForm *F, double c0, const double *y);
 #endif

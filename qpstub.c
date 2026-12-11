@@ -19,5 +19,9 @@ void brisk_itab_row(int it, double pobj, double dobj, double pinf, double dinf, 
 }
 void brisk_itab_end(void) {}
 int brisk_stab_due(long it) { (void)it; return 0; }
+int brisk_stab_end_due(long it) { (void)it; return 0; }
 void brisk_stab_row(long it, const char *what, double obj, double pinf, int ninf) { (void)it; (void)what; (void)obj; (void)pinf; (void)ninf; }
 void brisk_stab_end(long it, const char *what, double obj, double pinf, int ninf) { (void)it; (void)what; (void)obj; (void)pinf; (void)ninf; }
+/* (8 December 2026, ISSUES 978) the failure count of allocations inside parallel regions (problem.c; brisk.h's brisk_par_*),
+ * which sparsechol.c reads */
+int brisk_par_nfail = 0, brisk_par_code = 0;

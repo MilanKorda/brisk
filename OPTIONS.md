@@ -48,7 +48,7 @@ Output files (`-x`, `-y`, `-z`) and the stand-alone certificate checks (`-certif
 | option | meaning | default |
 |---|---|---|
 | `acc` | `low`, `default` or `high`: tolerance 1e-6 / 1e-8 / 1e-10 (with `fomrace` > 0 the first-order engine may run first at `low`) | `default` |
-| `tol` | the tolerance itself (overrides `acc`) | 1e-8 |
+| `tol` | the tolerance itself (overrides `acc`) | 1e-8; unless `tol` or `acc` is given, a point within 1e-7 counts as optimal for the SDP solver, and the SOCP solver stops at 1e-7 when its last iterations need double-double arithmetic |
 | `maxit` | iteration limit | 100 |
 | `timelimit` | wall-clock limit in seconds | none |
 | `threads` | OpenMP threads for this solve. A positive k forces k threads (no automatic reduction); 0 or absent is automatic: `OMP_NUM_THREADS`, else all cores within the container's CPU quota (cgroup `cpu.max`, Linux), problems too small for threads run on one, and on Linux the interior-point solve uses fewer while other processes occupy the cores it may use, more again when they are free (`BRISK_NOBUSY=1` keeps the count). The choice is for the solve only: a later solve in the same process (MATLAB, Python, Julia) starts again from the automatic count. The log states the count at its start and in the Summary: `Number of threads: k`, with `(forced by user)` or `(problem too small for MT)` when that is the reason. | automatic: `OMP_NUM_THREADS`, else all cores (within the container's CPU quota on Linux) |
@@ -128,7 +128,8 @@ the end are those of the problem as read.
 | `soc` | `1`: semidefinite blocks whose data are arrow matrices (the second-order cones of a problem with semidefinite blocks, and norm constraints written as matrix inequalities) are solved as second-order cones in the self-dual embedding, O(q) work per cone of dimension q instead of O(q³); `0`: as semidefinite blocks. A solve with cones that ends worse than reduced accuracy is repeated with them as semidefinite blocks. | 1 |
 | `socmin` | the smallest order of an arrow block that `soc` solves as a cone | 3 |
 
-The SOCP solver takes `tol`, `acc` (low 1e-6, default 1e-8, high 1e-10), `maxit`, `timelimit`,
+The SOCP solver takes `tol`, `acc` (low 1e-6, default 1e-8, high 1e-10; by default the tolerance is 1e-7 when the last
+iterations need double-double arithmetic, while a `tol` or `acc` given is reached as given), `maxit`, `timelimit`,
 `threads`, `q`, `v`, and on the command line `-x`, `-y`, `-z` (x, y and z = c − A'y, one value
 per line). Its statuses are those of the semidefinite solver (OPTIMAL, SOLVED TO REDUCED
 ACCURACY, PRIMAL/DUAL INFEASIBLE with a certificate, …).
@@ -166,14 +167,36 @@ digits (the usual result holds it rounded to doubles).
 | option | meaning | default |
 |---|---|---|
 | `lppresolve` | `0` none; `1` rows and columns (empty, singleton, redundant, forcing rows; fixed and empty columns; dual fixing; linearly dependent equality rows); `2` also the substitutions: costless one-direction columns, free column singletons, opposite column pairs as free variables, implied upper bounds dropped, the eliminator (implied free columns through their equality rows); `3` with `lpmethod` 1, first parallel rows and columns, doubleton equations and slack columns, then as `2` | 3 |
-| `lpmethod` | not given: the LP interior-point method and, with two threads or more, the dual simplex method beside it on one thread (the first to end with a result gives it; it can then differ from run to run; `-threads 1` gives the same result every run; a result at reduced accuracy waits for the dual simplex method at most twice the time taken); `1` the LP interior-point method alone (bounds as bounds, normal equations; when it stops near the optimum its point goes to the crossover; the SOCP solver takes over when it gives up and the crossover cannot finish), `0` the SOCP solver directly (also for an LP given in SeDuMi form, from CVXPY or JuMP, which otherwise goes to the LP interior-point method first), `2`-`5` the simplex method (see the full list) | not given |
-| `lpmethod` | not given: the LP interior-point method and, with two threads or more, the dual simplex method beside it on one thread (on a problem with many more rows than columns and four threads or more (five elsewhere than on Linux), two dual simplex methods, one on the problem and one on its dual; the first to end with a result gives it; it can then differ from run to run; `-threads 1` gives the same result every run; a result at reduced accuracy waits for the dual simplex method at most twice the time taken); `1` the LP interior-point method alone (bounds as bounds, normal equations; when it stops near the optimum its point goes to the crossover; the SOCP solver takes over when it gives up and the crossover cannot finish), `0` the SOCP solver directly, `2`-`5` the simplex method (see the full list) | not given |
+| `lpmethod` | not given: an optimal basic solution is returned (below 1,000 nonzeros or for a network matrix the dual simplex method alone; otherwise as `5`: the dual simplex method and the LP interior-point method followed by a crossover to an optimal basic solution, the first to finish giving the result; it can then differ from run to run; `-threads 1` gives the same result every run; when the memory left does not hold both methods at once, the dual simplex method runs first and briefly, then the interior-point method alone); with `-crossover 0`: the LP interior-point method without a crossover and, with two threads or more, the dual simplex method beside it on one thread (on a problem with many more rows than columns and four threads or more (five elsewhere than on Linux), two dual simplex methods, one on the problem and one on its dual; a result at reduced accuracy waits for the dual simplex method at most twice the time taken); `1` the LP interior-point method alone (bounds as bounds, normal equations; no crossover unless `-crossover 1`; when it stops near the optimum its point goes to the crossover; the SOCP solver takes over when it gives up and the crossover cannot finish), `0` the SOCP solver directly (also for an LP given in SeDuMi form, from CVXPY or JuMP, which otherwise takes the route of the same LP given as a file), `2`-`5` the simplex method, `4` and `5` with a crossover to an optimal basic solution (see the full list) | not given |
+| `crossover` | a linear program: the crossover from the interior-point method's solution to an optimal basic solution, wherever the interior-point method is used: `1` on, `0` off (the interior-point method's solution is returned: optimal, but not necessarily basic). For an SDP it is the SDP solver's crossover (see the full list) | `1` for a linear program, except with `lpmethod 1` (off unless given) |
 | `lpcorr` | the interior-point method's centrality correctors per iteration (`lpmethod` 1, 4 and 5) | 0–3 from the cost of a factorization against a solve (flop ratio above 10, 30, 50) |
 
 Also `tol` (1e-8), `maxit` (200), `timelimit`, `q`, `v`, and `-x file` (x of the problem as read).
 The mfipm options `mfproj` (0: no projection of the primal direction; 1: the earlier scheme)
 and `mfeta` (0.1: CG runs until its residual is this fraction of the primal infeasibility)
 belong to `mfipm`.
+
+### Quadratic programs solved step after step: the QP model and the MPC model
+
+The QP model (C `brisk_qp_create`; Python `brisk.QpModel`, MATLAB/Octave `BriskQpModel`, Julia `Brisk.QpModel`, the JuMP
+wrapper) and the MPC model (C `brisk_mpc_create`; Python `brisk.MpcModel`, MATLAB/Octave `BriskMpcModel`, Julia
+`Brisk.MpcModel`) take their options when they are made. The QP model's method: `qpas` (the C model's default), `qpipm`,
+`qpauto` (the default of the Python, MATLAB, Julia and JuMP models); also `tol`, `maxit`, `timelimit`, `threads`, `q`,
+`v`, `vv`.
+
+| option | meaning | default |
+|---|---|---|
+| `qpmpc` | QP model: `1` a QP in the form of a linear MPC problem (the initial state fixed by equality rows of one entry, the dynamics as equality rows, the cost and the inequality rows stage by stage, in any order) is solved through the MPC model when the model's method is `qpauto` or `qpipm` (then the stage-wise method), x and the multipliers returned on the QP as given; a step it does not solve within the tolerance goes to the general method, and after three such steps in a row, or a failure of the MPC model, the model keeps the general method; `0` never | 1 |
+| `qpmodelpresolve` | QP model, the interior-point method's presolve scans (doubleton equality rows, columns of cost zero between two inequality rows, parallel rows) on its re-solves: `0` at the first solve only, `1` again only when they may find something new (they found something last time, or the matrices, which rows are equalities, which costs are zero or which bounds are finite or fixed changed), `2` at every solve | 1 |
+| `mpcas`, `mpcipm` | MPC model: the condensed active-set method (the states eliminated once, each step from the previous active set) / the stage-wise interior-point method (the Riccati recursion); neither: the automatic choice by the work of a warm step. Python and Julia `active_set=True` / `False`, MATLAB `opts.active_set` | automatic |
+| `tol` | MPC model: the tolerance of a step | 1e-8 |
+| `maxit` | MPC model: the iteration limit of a step | the stage-wise method 100; the condensed route the QP solver's |
+| `timelimit` | MPC model: the time limit of a step, in seconds | none |
+| `q`, `v`, `vv` | MPC model: silent, the methods' logs, more | `q` |
+| `mpcgaprel` | MPC model: the stop on the duality gap relative to the objective (accepted; the default) | on |
+
+The MPC model takes no other option: with any other, it is not made (NULL in C). `tol`, `maxit` and `timelimit` also
+reach the condensed route's QP model.
 
 ## 3. Full list
 
@@ -190,37 +213,48 @@ usage: brisk problem.dat-s [options]      (an SDPA sparse file)
                                            file's own variables, one value per line)
        brisk problem.qps [options]        (a convex quadratic program: an MPS file with a QUADOBJ,
                                            QMATRIX or QSECTION section; QCMATRIX: quadratic constraints)
-A convex QP read from a QPS file is solved by the QP solver: by the dual active-set method of Goldfarb
-and Idnani when it is small and its quadratic term positive definite, by the QP interior-point method
-otherwise (-qpas, -qpipm: that method). A convex QCQP is solved by the SOCP solver, each quadratic
+A convex QP read from a QPS file is solved by the QP solver: first by the dual active-set method of
+Goldfarb and Idnani when it is small or when its set-up costs less than the interior-point method's
+estimated work (which is then its budget; the quadratic term may be semidefinite), then, when the budget
+runs out or it does not end optimal, by the QP interior-point method (-qpas, -qpipm: that method). A
+strictly convex QP with a diagonal quadratic term and only equality rows (at most 128) is tried first by
+Newton's method on its dual, its point kept when it meets the tolerance. A
+convex QCQP is solved by the SOCP solver, each quadratic
 constraint a second-order cone, and its point polished to the QCQP's own optimality conditions. A QP
 that is not convex is refused. Their options: -qpas, -qpipm, -tol, -maxit, -timelimit, -threads,
 -x <file> (x, one value per line), -q, -v.
-A linear program read from an MPS file is presolved and solved by the LP interior-point method
-(bounds kept as bounds, normal equations); when that method stops near the optimum its point goes
-to the crossover, and the SOCP solver takes over when it gives up and the crossover cannot finish
-(infeasible or unbounded problems: it returns the certificates). Its options: -tol, -maxit,
+A linear program read from an MPS file is presolved and solved, by default to an optimal basic
+solution, by the dual simplex method and the LP interior-point method (bounds kept as bounds, normal
+equations) followed by a crossover; the SOCP solver takes over when the interior-point method gives up
+and the crossover cannot finish (infeasible or unbounded problems: it returns the certificates). Its options: -tol, -maxit,
 -timelimit, -q, -v, -x <file> (x of the problem as read, one value per line), and
   -lppresolve <k>  0 none, 1 rows and columns (fixed, singleton, redundant, forcing, dual fixing;
                    linearly dependent equality rows),
                    2 also substitutions: free column singletons, opposite column pairs, implied free
                    columns by their equality rows; 3 (default) with -lpmethod 1, first parallel rows
                    and columns, doubleton equations and slack columns, then as 2
-  -lpmethod <k>    not given (default): below 1,000 nonzeros, or when the matrix is a network matrix (every
-                   column at most two entries, each +-1), the dual simplex method alone; otherwise
-                   the LP interior-point method and, with two threads or more, the
+  -lpmethod <k>    not given (default): an optimal basic solution is returned. Below 1,000 nonzeros, or
+                   when the matrix is a network matrix (every column at most two entries, each +-1), the dual
+                   simplex method alone; otherwise as 5 below: the dual simplex method and the interior-point
+                   method followed by a crossover to an optimal basic solution. With -crossover 0 the default
+                   is the LP interior-point method without a crossover and, with two threads or more, the
                    dual simplex method beside it on one thread (on a problem with many more rows than columns
                    and four threads or more, a second one at a low priority, on the problem's dual and on the problem
                    itself; five threads elsewhere than on Linux);
                    the first to end with a result gives it, which
                    can then differ from run to run (-threads 1: the interior-point method alone, the same result
                    every run); a result at reduced accuracy waits for the dual simplex method at most twice the
-                   time taken; 1 the LP interior-point method alone, 0 the SOCP solver directly (also for an
-                   LP given in SeDuMi form, from CVXPY or JuMP, which goes to the LP interior-point method first),
+                   time taken; 1 the LP interior-point method alone (no crossover unless -crossover 1), 0 the SOCP solver directly (also for an
+                   LP given in SeDuMi form, from CVXPY or JuMP, which otherwise takes the route of the same LP given as a file),
                    2 the dual simplex method, 3 the primal simplex method, 4 the interior-point method
                    followed by a crossover, 5 chosen automatically between 2 and 4 (2-5: an optimal basic solution;
                    with 5 and two threads or more, 2 and 4 run at the same time and the first to finish gives
-                   the result, which can then differ from run to run; -threads 1 gives the same result every run)
+                   the result, which can then differ from run to run; -threads 1 gives the same result every run;
+                   when the memory left does not hold both methods at once, 2 runs first and briefly, then 4 alone)
+  -crossover <k>   for a linear program: the crossover from the interior-point method's solution to an
+                   optimal basic solution, wherever the interior-point method is used: 1 on (the default, and
+                   with -lpmethod 4 and 5; with -lpmethod 1 it is off unless -crossover 1 is given), 0 off (the
+                   interior-point method's solution is returned: optimal, but not necessarily basic)
   -lpcorr <k>      the interior-point method's centrality correctors per iteration (-lpmethod 1, 4
                    and 5; default: 0-3 from the cost of a factorization against a solve)
 A problem in SeDuMi format without semidefinite blocks (a linear or second-order cone program)
@@ -248,8 +282,11 @@ termination
                    of double precision (reduced accuracy, the best point); at default and high it goes on,
                    on the normal equations when every free variable was substituted away, otherwise in
                    double-double arithmetic
-  -tol <t>         relative gap / infeasibility tolerance (1e-8); a looser one moves the re-solve and reduced-accuracy
-                   thresholds with it (10 t and 100 t)
+  -tol <t>         relative gap / infeasibility tolerance (1e-8; unless -tol or -acc is given, a point within 1e-7
+                   counts as optimal for the SDP solver, and the SOCP solver stops at 1e-7 when its last iterations
+                   need double-double arithmetic); a looser one moves the re-solve and reduced-accuracy
+                   thresholds with it (10 t and 100 t). For the simplex methods of a linear
+                   program: the feasibility and optimality tolerances on the scaled problem (1e-6)
   -maxit <k>       iteration limit (100); below 100 it is the run's budget: no re-solve after it
   -timelimit <s>   wall-clock limit in seconds (0 = none)
   -bound p|d|pd    also return GUARANTEED bounds on the optimal value, on the sides asked for:
@@ -326,12 +363,12 @@ method
   -socpsolver 0    a problem in SeDuMi format without semidefinite blocks, or one whose semidefinite
                    blocks are all of order 1 or 2 or have arrow data: by the semidefinite solver
                    (second-order cones as arrow blocks) instead of the SOCP solver (default 1)
-  -socpfr <k>      facial reduction in the SOCP solver (LPs and SOCPs it solves): 0 none (default: a solve that
+  -socpfr <k>      facial reduction in the SOCP solver (LPs and SOCPs it solves): 0 none (a solve that
                    fails because the problem has no strictly feasible point says so in the Summary); 1 the
                    face of the feasible set that such a solve shows (variables zero and cones on one ray in
                    every feasible point) is solved again and its result returned; 2 also the faces single
                    constraints prove (a row whose terms are all of one sign with right-hand side 0),
-                   removed before the solve
+                   removed before the solve (default 2)
   -dual            dual-scaling method (DSDP-style: potential reduction, correctors, verified
                    certificates); falls back to the primal-dual method unless certified
   -hsd | -nohsd    force | forbid the self-dual embedding (default: automatic - the embedding first
@@ -365,7 +402,7 @@ method
   -nopolish        no polishing: the last iterate is returned as it is (not the best one), without
                    the corrections at the end and the polish probes of the embedding (-nopolishx:
                    also the X-metric probe; -nodd: also the double-double endgame)
-  -crossover <k>   SDP crossover after the solve (Newton on the rank-revealed KKT system; kept only if
+  -crossover <k>   for an SDP: a crossover after the solve (Newton on the rank-revealed KKT system; kept only if
                    the errors on the original data fall): 0 off (default), 1 on, -1 when cheap
 presolve
   -nofr            no facial-reduction presolve

@@ -46,6 +46,7 @@ extern char **environ;
 
 static void *xm(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (LP reader)\n"); exit(1); } return p; }
 static void *xz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (LP reader)\n"); exit(1); } return p; }
+static char *xs(const char *t) { char *p = strdup(t); if (!p) { fprintf(stderr, "brisk: out of memory (LP reader)\n"); exit(1); } return p; }   /* (8 December 2026, ISSUES 978: checked, as xm) */
 
 /* ---- names ---- */
 /* (25 October 2026) each slot keeps its key's hash beside the key and the value: a probe reads one slot and compares the
@@ -239,14 +240,13 @@ int lp_ray_column(const LpProb *L) {
  * cost falls), so the rounding of the bounds cannot make a wrong claim. Presolves such as Gurobi's decide LPs this way:
  * neos-3283608-agout and neos-3230376-yser (LPs), 32 and 24 such columns (columns of cost -1 alone in long equations,
  * ISSUES 827), 0.7 and 4 s in BRISK's interior-point method against Gurobi's 0.02 and 0.2 s. One pass over the matrix.
- * Returns the column (d, when not NULL, holds the ray, n entries), or -1. BRISK_LPDUALBOX=0: off */
+ * Returns the column (d, when not NULL, holds the ray, n entries), or -1. */
 int lp_ray_singletons(const LpProb *L, double *d) {
-    { const char *e = getenv("BRISK_LPDUALBOX"); if (e && atoi(e) == 0) return -1; }
     const int m = L->m, n = L->n; const double inf = 1e29;
     if (m <= 0 || n <= 0) return -1;
-    double *ylo = malloc(sizeof(double) * (size_t)m), *yup = malloc(sizeof(double) * (size_t)m);
-    int *slo = malloc(sizeof(int) * (size_t)m), *sup = malloc(sizeof(int) * (size_t)m), *cnt = calloc((size_t)n + 1, sizeof(int)), *ent = malloc(sizeof(int) * ((size_t)n + 1));
-    double *dd = d ? d : malloc(sizeof(double) * (size_t)n), *r = calloc((size_t)m, sizeof(double)), *ra = calloc((size_t)m, sizeof(double));
+    double *ylo = brisk_try_malloc(sizeof(double) * (size_t)m), *yup = brisk_try_malloc(sizeof(double) * (size_t)m);
+    int *slo = brisk_try_malloc(sizeof(int) * (size_t)m), *sup = brisk_try_malloc(sizeof(int) * (size_t)m), *cnt = brisk_try_calloc((size_t)n + 1, sizeof(int)), *ent = brisk_try_malloc(sizeof(int) * ((size_t)n + 1));
+    double *dd = d ? d : malloc(sizeof(double) * (size_t)n), *r = brisk_try_calloc((size_t)m, sizeof(double)), *ra = brisk_try_calloc((size_t)m, sizeof(double));
     int found = -1;
     if (!ylo || !yup || !slo || !sup || !cnt || !ent || !dd || !r || !ra) goto out;
     /* the sign bounds of the rows (source -1: the row's own infinite side; -2: no bound) */
@@ -457,7 +457,7 @@ static int lp_read_mps_(const char *fname, LpProb *L, char *msg, size_t nmsg, in
             if (nt < 2) { snprintf(msg, nmsg, "%s, line %ld: a row needs a type and a name", fname, lineno); rc = 1; break; }
             if (m == mcap) { mcap *= 2; rtype = realloc(rtype, mcap); rn = realloc(rn, sizeof(char *) * mcap); }
             rtype[m] = (char)toupper((unsigned char)tok[0][0]);
-            rn[m] = strdup(tok[1]);
+            rn[m] = xs(tok[1]);
             if (h_get(&HR, rn[m]) >= 0) { snprintf(msg, nmsg, "%s, line %ld: row %s twice", fname, lineno, tok[1]); rc = 1; m++; break; }
             h_put(&HR, rn[m], m);
             if (rtype[m] == 'N' && objrow < 0) objrow = m;
@@ -475,7 +475,7 @@ static int lp_read_mps_(const char *fname, LpProb *L, char *msg, size_t nmsg, in
                     if (ci) { ci = realloc(ci, (size_t)ncap); memset(ci + n, 0, (size_t)(ncap - n)); }
                 }
                 if (ci) ci[n] = (signed char)inint;
-                cn[n] = strdup(tok[0]); h_put(&HC, cn[n], n); cp[n] = nz; n++;
+                cn[n] = xs(tok[0]); h_put(&HC, cn[n], n); cp[n] = nz; n++;
                 snprintf(cur, sizeof cur, "%s", tok[0]);
             }
             for (int t = 1; t + 1 < nt; t += 2) {
@@ -581,10 +581,22 @@ static int lp_read_mps_(const char *fname, LpProb *L, char *msg, size_t nmsg, in
 typedef struct { int kind, j, i; double v; } PsOp;       /* 0: x_j = v; 1: x_j from row i (free column singleton); 2..5: x_j free was the pair of opposite columns j and i (v: the bound of x_j; the directions in the kind) */
 struct LpPs { PsOp *op; int nop, cap; int *rows, nrows, rcap, vcap; double *vals; };     /* rows: the lists of the operations of kinds 6, 7 (rows) and 8 (columns, with vals) */
 
-void lp_map_free(LpMap *M) { free(M->ckind); free(M->cpos); free(M->cval); free(M->rpos); free(M->rsgn); memset(M, 0, sizeof(*M)); }
-
-static _Thread_local struct LpPs g_ps;   /* the operations of the last presolve (per thread: LPs may be solved on several threads at once, ISSUES 526) */
-int lp_presolve_nops(void) { return g_ps.nop; }
+/* (23 November 2026, the LP developer) the operations of a presolve belong to the map of the standard form it made (LpMap.ps),
+ * not to the thread: they were one record per thread, the last standard form's, and a standard form built between a solve's
+ * own and the recovery of its point replaced it. The interior-point method's setup does that on a large problem: it builds
+ * the standard form of the problem as read to compare the cost of an iteration (simplex.c, ipm_asread_cb, above 1e10 flops
+ * an iteration), so the point of the presolved problem was then recovered without the presolve's operations, the columns
+ * substituted by their equality rows left at zero: pds-100 (LP), 9,920 columns, 4,108 rows of the problem as read off by
+ * their whole activity at the converged point, and the repair by the simplex method ran to the time limit (Linf_520c, LP,
+ * the same). g_psp: the record the routines below work on, set by each of them from its map */
+static _Thread_local struct LpPs g_ps_none;       /* (an empty record, for a map made without one) */
+static _Thread_local struct LpPs *g_psp = NULL;
+#define g_ps (*g_psp)
+void lp_map_free(LpMap *M) {
+    if (M->ps) { struct LpPs *q = M->ps; if (g_psp == q) g_psp = NULL; free(q->op); free(q->rows); free(q->vals); free(q); }
+    free(M->ckind); free(M->cpos); free(M->cval); free(M->rpos); free(M->rsgn); memset(M, 0, sizeof(*M));
+}
+int lp_presolve_nops(void) { return g_psp ? g_psp->nop : 0; }
 static void ps_push(int kind, int j, int i, double v) {
     if (g_ps.nop == g_ps.cap) { g_ps.cap = 2 * g_ps.cap + 256; g_ps.op = realloc(g_ps.op, sizeof(PsOp) * g_ps.cap); }
     g_ps.op[g_ps.nop].kind = kind; g_ps.op[g_ps.nop].j = j; g_ps.op[g_ps.nop].i = i; g_ps.op[g_ps.nop].v = v; g_ps.nop++;
@@ -593,346 +605,8 @@ static void ps_push(int kind, int j, int i, double v) {
 int lp_to_sedumi(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M) { return lp_to_std(L, presolve, verbose, S, M, NULL); }
 /* ub != NULL: the bounded form - upper bounds stay bounds (*ub, one per column of the standard
  * form, LP_INF: none) and a range row gets one slack with the bound ru - rl: no bound rows */
-/* (5 November 2026, ISSUES 836) the same search by Markowitz pivoting, as in a sparse LU factorization (Markowitz 1957;
- * the search of Suhl and Suhl 1990): the pivot row and column are chosen together, at each step an entry (i, j) of the
- * active rows with the least product (row length - 1) x (column count - 1) among the entries within a tenth of their
- * row's largest (the threshold of the search below); column j is then eliminated from the other active rows that hold it.
- * The search below takes the rows in a fixed order (shortest first, each reduced by every earlier pivot), which makes the
- * fill, and with it whether the work cap is reached, depend on the order of the input: brazil3, neos-2746589-doon,
- * neos-4409277-trave, neos-5076235-embley and genus-sym-g62-2 (LPs) reach it as read or on copies with rows and columns
- * permuted, and find 0 to 75 % of their dependent equations, different numbers on each copy (neos-4409277-trave: 4 of 80
- * as read, 0 on the copies, 80 million units of work without the cap). The choice by counts keeps the fill low whatever
- * the order: all of them on every copy, within 2 to 10 units of work per entry.
- * Dense rows (more entries than max(16, 10 sqrt(c)), c the columns of the equations: the rule of COLAMD, Davis, Gilbert,
- * Larimore and Ng 2004) are left out of the elimination, as in sparse LU codes: every pivot would update them (rows of
- * 8,000 entries in neos-2746589-doon, each updated by 3,000 pivots); they are reduced at the end, one at a time, by the
- * pivot rows as they were when chosen (the method of the search below), the shortest first.
- * An entry is zero when it is at most 1e-11 of the largest entry its row has had on the way (the tolerance below); a row
- * whose entries are all zero is a combination of the pivot rows, which stay, and with its side zero within 1e-9 it is
- * dependent (dep[t] = 1), otherwise it stays, as below. Stops at the stop flag and at a work cap (the entries of the pivot
- * rows applied, the fill and the entries the search reads; 32 per entry of the equations + 100,000, BRISK_LPDEPMKWCAP the
- * units per entry; the most needed on 113 LPs with dependent equations, as read and on three permuted copies each, was 20
- * per entry, but for the quadratic assignment relaxations qap8 to qap15 and neos-4382714-ruvuma, LPs, whose symmetric
- * structure leaves most choices tied, so that the order of the input still decides the fill: 21 to 28 per entry as read,
- * 44 to 215 on the copies, where the cap stops the search). */
-/* each active row is a small hash table of its entries (open addressing, linear probing, at most half full) in a segment
- * of a pool: an entry is found, changed, added or removed at a cost that does not grow with the row's length */
-static inline unsigned mkh(int j, unsigned mask) { unsigned h = (unsigned)j * 0x9E3779B1u; h ^= h >> 15; return h & mask; }
-typedef struct { int *tj; double *tv; long *rb; int *rcap, *rl; long pu, psz; } MkRows;
-static long mkr_find(const MkRows *R, int i, int j) {
-    const unsigned mask = (unsigned)R->rcap[i] - 1; const int *tj = R->tj + R->rb[i];
-    for (unsigned s = mkh(j, mask);; s = (s + 1) & mask) { if (tj[s] == j) return R->rb[i] + s; if (tj[s] < 0) return -1; }
-}
-static void mkr_del(MkRows *R, int i, long at) {
-    const unsigned mask = (unsigned)R->rcap[i] - 1; int *tj = R->tj + R->rb[i]; double *tv = R->tv + R->rb[i];
-    unsigned h0 = (unsigned)(at - R->rb[i]); tj[h0] = -1; R->rl[i]--;
-    for (unsigned k = (h0 + 1) & mask; tj[k] >= 0; k = (k + 1) & mask) {
-        const unsigned home = mkh(tj[k], mask);
-        if (((k - home) & mask) >= ((k - h0) & mask)) { tj[h0] = tj[k]; tv[h0] = tv[k]; tj[k] = -1; h0 = k; }
-    }
-}
-static void mkr_place(MkRows *R, int i, int j, double v) {     /* j not in row i, room checked */
-    const unsigned mask = (unsigned)R->rcap[i] - 1; int *tj = R->tj + R->rb[i];
-    unsigned s = mkh(j, mask); while (tj[s] >= 0) s = (s + 1) & mask;
-    tj[s] = j; R->tv[R->rb[i] + s] = v; R->rl[i]++;
-}
-static void mkr_room(MkRows *R, int i, int need) {              /* room for need more entries: the row moves, twice as large */
-    if (2 * (R->rl[i] + need) <= R->rcap[i]) return;
-    int nc = R->rcap[i] < 4 ? 4 : R->rcap[i]; while (nc < 2 * (R->rl[i] + need)) nc *= 2;
-    if (R->pu + nc > R->psz) { R->psz = 2 * (R->pu + nc); R->tj = realloc(R->tj, sizeof(int) * (size_t)R->psz); R->tv = realloc(R->tv, sizeof(double) * (size_t)R->psz); if (!R->tj || !R->tv) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } }
-    const long ob = R->rb[i]; const int oc = R->rcap[i];
-    R->rb[i] = R->pu; R->rcap[i] = nc; R->pu += nc; R->rl[i] = 0;
-    for (int s = 0; s < nc; s++) R->tj[R->rb[i] + s] = -1;
-    for (int s = 0; s < oc; s++) if (R->tj[ob + s] >= 0) mkr_place(R, i, R->tj[ob + s], R->tv[ob + s]);
-}
-static int lp_dependent_rows_mkw(int me, int n, const long *ep, const int *ej, const double *ev, const double *eb, char *dep, const volatile int *stop) {
-    /* rows: entries in a pool, each row a segment; columns: the rows that hold them (a superset: entries that became zero
-     * and rows that left are skipped where read); counts exact (over the sparse rows) */
-    long cpsz = 0, cpu = 0;
-    MkRows R; R.psz = 1024; R.pu = 0;
-    for (int t = 0; t < me; t++) { int nc = 2; while (nc < 2 * (ep[t + 1] - ep[t])) nc *= 2; R.psz += nc; }
-    R.psz += R.psz / 4;           /* (room for rows that grow) */
-    R.tj = xm(sizeof(int) * (size_t)R.psz); R.tv = xm(sizeof(double) * (size_t)R.psz);
-    R.rb = xm(sizeof(long) * (size_t)me); R.rl = xz(sizeof(int) * (size_t)me); R.rcap = xz(sizeof(int) * (size_t)me);
-    int *rl = R.rl;
-    long *cb = xm(sizeof(long) * ((size_t)n + 1)); int *cl = xz(sizeof(int) * ((size_t)n + 1)), *ccp = xz(sizeof(int) * ((size_t)n + 1)), *cr = NULL;
-    int *cc = xz(sizeof(int) * ((size_t)n + 1)), *cnt0 = xz(sizeof(int) * ((size_t)n + 1));
-    double *rhs = xm(sizeof(double) * (size_t)me), *bmag = xm(sizeof(double) * (size_t)me), *mag = xm(sizeof(double) * (size_t)me), *rmx = xm(sizeof(double) * (size_t)me);
-    char *ract = xz((size_t)me), *rdense = xz((size_t)me), *cinb = xz((size_t)n + 1);
-    int *rst = xz(sizeof(int) * (size_t)me);
-    int sstamp = 0;
-    /* the pivot rows as they were when chosen (for the dense rows): column, value, side, largest entry, entries */
-    int *pk = xm(sizeof(int) * ((size_t)n + 1)); for (int j = 0; j < n; j++) pk[j] = -1;
-    int *pc = xm(sizeof(int) * (size_t)me); long *ps = xm(sizeof(long) * ((size_t)me + 1));
-    double *pval = xm(sizeof(double) * (size_t)me), *pb = xm(sizeof(double) * (size_t)me), *pmx = xm(sizeof(double) * (size_t)me);
-    long ucap = ep[me] + 1024, used = 0; int *pi = xm(sizeof(int) * (size_t)ucap); double *pv = xm(sizeof(double) * (size_t)ucap);
-    /* the count lists (doubly linked; rows by length 1..n, columns by count 1..me) */
-    int *rh = xm(sizeof(int) * ((size_t)n + 2)), *rn = xm(sizeof(int) * (size_t)me), *rp = xm(sizeof(int) * (size_t)me);
-    int *ch = xm(sizeof(int) * ((size_t)me + 2)), *cn = xm(sizeof(int) * ((size_t)n + 1)), *cpv = xm(sizeof(int) * ((size_t)n + 1));
-    for (int k = 0; k <= n + 1; k++) rh[k] = -1;
-    for (int k = 0; k <= me + 1; k++) ch[k] = -1;
-#define MK_RIN(i_) do { const int i0 = (i_), k0 = rl[i0]; rp[i0] = -1; rn[i0] = rh[k0]; if (rh[k0] >= 0) rp[rh[k0]] = i0; rh[k0] = i0; } while (0)
-#define MK_ROUT(i_) do { const int i0 = (i_); if (rp[i0] >= 0) rn[rp[i0]] = rn[i0]; else rh[rl[i0]] = rn[i0]; if (rn[i0] >= 0) rp[rn[i0]] = rp[i0]; } while (0)
-#define MK_CIN(j_) do { const int j0 = (j_), k0 = cc[j0]; cinb[j0] = 1; cpv[j0] = -1; cn[j0] = ch[k0]; if (ch[k0] >= 0) cpv[ch[k0]] = j0; ch[k0] = j0; } while (0)
-#define MK_COUT(j_) do { const int j0 = (j_); cinb[j0] = 0; if (cpv[j0] >= 0) cn[cpv[j0]] = cn[j0]; else ch[cc[j0]] = cn[j0]; if (cn[j0] >= 0) cpv[cn[j0]] = cpv[j0]; } while (0)
-    /* a column's count changes by d: its place in the lists follows (a column the search left out comes back) */
-#define MK_CADD(j_, d_) do { const int j1 = (j_); if (cinb[j1]) MK_COUT(j1); cc[j1] += (d_); if (cc[j1] > 0 && pk[j1] < 0) MK_CIN(j1); } while (0)
-    /* load: duplicates within a row summed, zeros left out (odd[t]: the row had either, its table is read below instead
-     * of the input) */
-    int ncol = 0; char *odd = xz((size_t)me);
-    for (int t = 0; t < me; t++) {
-        const long len = ep[t + 1] - ep[t]; int nc = 2; while (nc < 2 * len) nc *= 2;
-        if (R.pu + nc > R.psz) { R.psz = 2 * (R.pu + nc); R.tj = realloc(R.tj, sizeof(int) * (size_t)R.psz); R.tv = realloc(R.tv, sizeof(double) * (size_t)R.psz); if (!R.tj || !R.tv) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } }
-        R.rb[t] = R.pu; R.rcap[t] = nc; R.pu += nc;
-        int *tj = R.tj + R.rb[t]; double *tv = R.tv + R.rb[t]; const unsigned mask = (unsigned)nc - 1;
-        for (int s = 0; s < nc; s++) tj[s] = -1;
-        double mx = 0; int l = 0;
-        for (long q = ep[t]; q < ep[t + 1]; q++) {
-            const int j = ej[q]; const double v = ev[q];
-            if (v == 0) { odd[t] = 1; continue; }
-            unsigned h = mkh(j, mask); while (tj[h] >= 0 && tj[h] != j) h = (h + 1) & mask;
-            if (tj[h] == j) { tv[h] += v; odd[t] = 1; continue; }
-            tj[h] = j; tv[h] = v; l++;
-            if (fabs(v) > mx) mx = fabs(v);
-        }
-        rl[t] = l;
-        if (odd[t]) {
-            for (int s = 0; s < nc; s++) { const long at = R.rb[t] + s; if (R.tj[at] >= 0 && R.tv[at] == 0) { mkr_del(&R, t, at); s = -1; } }
-            mx = 0; for (int s = 0; s < nc; s++) if (tj[s] >= 0) { if (fabs(tv[s]) > mx) mx = fabs(tv[s]); if (cnt0[tj[s]]++ == 0) ncol++; }
-        } else for (long q = ep[t]; q < ep[t + 1]; q++) if (cnt0[ej[q]]++ == 0) ncol++;
-        rhs[t] = eb[t]; bmag[t] = fabs(eb[t]); mag[t] = mx; rmx[t] = mx;
-    }
-    const double dlen = fmax(16.0, 10.0 * sqrt((double)ncol));
-    int ndense = 0;
-    for (int t = 0; t < me; t++) if (rl[t] > dlen) { rdense[t] = 1; ndense++; } else if (!odd[t]) { for (long q = ep[t]; q < ep[t + 1]; q++) cc[ej[q]]++; } else for (int s = 0; s < R.rcap[t]; s++) if (R.tj[R.rb[t] + s] >= 0) cc[R.tj[R.rb[t] + s]]++;
-    for (int j = 0; j < n; j++) { cb[j] = cpu; ccp[j] = cc[j] + 2; cpu += ccp[j]; }
-    cpsz = cpu + 1024; cr = xm(sizeof(int) * (size_t)cpsz);
-    for (int t = 0; t < me; t++) if (!rdense[t]) { if (!odd[t]) { for (long q = ep[t]; q < ep[t + 1]; q++) { const int j = ej[q]; cr[cb[j] + cl[j]++] = t; } } else for (int s = 0; s < R.rcap[t]; s++) { const int j = R.tj[R.rb[t] + s]; if (j >= 0) cr[cb[j] + cl[j]++] = t; } }
-    free(odd);
-    int ndep = 0, npiv = 0, aborted = 0, nact = 0;
-    for (int t = 0; t < me; t++) {
-        if (rl[t] == 0) { if (fabs(rhs[t]) <= 1e-9 * (1.0 + bmag[t])) { dep[t] = 1; ndep++; } continue; }
-        if (rdense[t]) continue;
-        ract[t] = 1; nact++; MK_RIN(t);
-    }
-    for (int j = 0; j < n; j++) if (cc[j] > 0) MK_CIN(j);
-    const long nze = ep[me];
-    const long wcap = (getenv("BRISK_LPDEPMKWCAP") ? (long)(atof(getenv("BRISK_LPDEPMKWCAP")) * (double)nze) : 32 * nze) + 100000;
-    const int slim = 4;           /* the lines looked at once a pivot is found (Suhl and Suhl's search limit) */
-    long work = 0, swork = 0;
-    while (nact > 0) {
-        if ((npiv & 255) == 0 && brisk_flag_get(stop)) { aborted = 1; break; }
-        if (work + swork > wcap) { aborted = 1; break; }
-        /* the search: columns of count k, then rows of length k, k = 1, 2, ...; at stage k every entry not yet looked at
-         * has a row of length >= k and a column of count >= k, so the search ends when the best product is <= (k-1)^2,
-         * or when slim lines have been looked at since a pivot was found */
-        int br = -1, bc = -1; long bcost = -1; double bratio = 0; int seenl = 0;
-        const int kmax = me > n ? me : n;
-        for (int k = 1; k <= kmax; k++) {
-            if (br >= 0 && bcost <= (long)(k - 1) * (k - 1)) break;
-            if (k <= me) for (int j = ch[k]; j >= 0; ) {
-                const int jn = cn[j];
-                /* the column's rows (its list compacted: rows that left, repeats); the rows of the least product are read
-                 * first, a row read only while its product can beat the best */
-                ++sstamp; int keep = 0;
-                for (int a = 0; a < cl[j]; a++) { const int i = cr[cb[j] + a]; if (!ract[i] || rst[i] == sstamp) continue; rst[i] = sstamp; cr[cb[j] + keep++] = i; }
-                cl[j] = keep; swork += keep;
-                int found = 0, nread = 0, nhas = 0; long lo = -1;
-                for (;;) {
-                    long mc = -1;
-                    for (int a = 0; a < keep; a++) { const int i = cr[cb[j] + a]; if (rst[i] != sstamp) continue; const long cost = (long)(k - 1) * (rl[i] - 1); if (cost > lo && (mc < 0 || cost < mc)) mc = cost; }
-                    if (mc < 0 || (br >= 0 && mc > bcost)) break;
-                    for (int a = 0; a < keep; a++) {
-                        const int i = cr[cb[j] + a]; if (rst[i] != sstamp || (long)(k - 1) * (rl[i] - 1) != mc) continue;
-                        const long at = mkr_find(&R, i, j); const int has = at >= 0; const double v = has ? R.tv[at] : 0;
-                        swork++; nread++; rst[i] = sstamp - 1;
-                        if (!has) continue;       /* the entry became zero */
-                        nhas++;
-                        if (fabs(v) >= 0.1 * rmx[i]) {
-                            found = 1; const double ratio = fabs(v) / rmx[i];
-                            if (br < 0 || mc < bcost || (mc == bcost && ratio > bratio)) { br = i; bc = j; bcost = mc; bratio = ratio; }
-                        }
-                    }
-                    if (found) break;
-                    lo = mc;
-                }
-                if (!found && nread == keep) MK_COUT(j);   /* no entry passes the threshold: left to the rows' search (Suhl and Suhl) */
-                if (br >= 0 && (bcost <= (long)(k - 1) * (k - 1) || ++seenl >= slim)) break;
-                j = jn;
-            }
-            if (br >= 0 && (bcost <= (long)(k - 1) * (k - 1) || seenl >= slim)) break;
-            if (k <= n) for (int i = rh[k]; i >= 0; i = rn[i]) {
-                const int *tj = R.tj + R.rb[i]; const double *tv = R.tv + R.rb[i]; const int ncap = R.rcap[i];
-                double mx = 0; for (int b = 0; b < ncap; b++) if (tj[b] >= 0 && fabs(tv[b]) > mx) mx = fabs(tv[b]);
-                rmx[i] = mx;
-                for (int b = 0; b < ncap; b++) {
-                    if (tj[b] < 0) continue;
-                    const double v = tv[b]; if (fabs(v) < 0.1 * mx) continue;
-                    const int j = tj[b];
-                    const long cost = (long)(k - 1) * (cc[j] - 1); const double ratio = fabs(v) / mx;
-                    if (br < 0 || cost < bcost || (cost == bcost && ratio > bratio)) { br = i; bc = j; bcost = cost; bratio = ratio; }
-                }
-                swork += ncap;
-                if (br >= 0 && (bcost <= (long)(k - 1) * (k - 1) || ++seenl >= slim)) break;
-            }
-            if (br >= 0 && (bcost <= (long)(k - 1) * (k - 1) || seenl >= slim)) break;
-        }
-        if (br < 0) break;
-        /* the pivot (br, bc): row br leaves, kept as pivot row kp */
-        const int r = br, c = bc, kp = npiv++;
-        MK_ROUT(r); ract[r] = 0; nact--;
-        double a = 0;
-        const int lr = rl[r];
-        if (used + lr > ucap) { ucap = 2 * (used + lr) + 1024; pi = realloc(pi, sizeof(int) * (size_t)ucap); pv = realloc(pv, sizeof(double) * (size_t)ucap); if (!pi || !pv) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } }
-        ps[kp] = used;
-        double rmex = 0;
-        for (int b = 0; b < R.rcap[r]; b++) { const int j = R.tj[R.rb[r] + b]; if (j < 0) continue; const double v = R.tv[R.rb[r] + b]; if (fabs(v) > rmex) rmex = fabs(v); if (j == c) { a = v; continue; } pi[used] = j; pv[used++] = v; MK_CADD(j, -1); }
-        rmx[r] = rmex;
-        ps[kp + 1] = used; pc[kp] = c; pval[kp] = a; pb[kp] = rhs[r]; pmx[kp] = rmx[r];
-        if (cinb[c]) MK_COUT(c);
-        pk[c] = kp;
-        const double rr = rhs[r], rm = rmx[r];
-        for (int a2 = 0; a2 < cl[c]; a2++) {
-            const int i = cr[cb[c] + a2];
-            if (!ract[i]) continue;
-            /* the pivot column's entry out; the entries in the pivot row's columns updated, then the fill (the row's largest
-             * entry kept as a bound: exact at the row search and at its pivot) */
-            const long atc = mkr_find(&R, i, c);
-            if (atc < 0) continue;
-            const double f = R.tv[atc] / a;
-            MK_ROUT(i);
-            mkr_del(&R, i, atc);
-            rhs[i] -= f * rr; if (fabs(f * rr) > bmag[i]) bmag[i] = fabs(f * rr);
-            if (fabs(f) * rm > mag[i]) mag[i] = fabs(f) * rm;
-            const double ztol = 1e-11 * mag[i];
-            double mx = rmx[i];
-            for (long q = ps[kp]; q < ps[kp + 1]; q++) {
-                const int j = pi[q];
-                const long at = mkr_find(&R, i, j);
-                if (at >= 0) {
-                    const double nv = R.tv[at] - f * pv[q];
-                    if (fabs(nv) <= ztol) { mkr_del(&R, i, at); MK_CADD(j, -1); }
-                    else { R.tv[at] = nv; if (fabs(nv) > mx) mx = fabs(nv); }
-                } else {
-                    const double nv = -f * pv[q];
-                    if (fabs(nv) <= ztol) continue;
-                    if (fabs(nv) > mx) mx = fabs(nv);
-                    mkr_room(&R, i, 1); mkr_place(&R, i, j, nv);
-                    if (cl[j] == ccp[j]) {          /* the column's list moves to the end of its pool, twice as long */
-                        const int nc_ = 2 * ccp[j] + 4;
-                        if (cpu + nc_ > cpsz) { cpsz = 2 * (cpu + nc_); cr = realloc(cr, sizeof(int) * (size_t)cpsz); if (!cr) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } }
-                        memcpy(cr + cpu, cr + cb[j], sizeof(int) * (size_t)cl[j]); cb[j] = cpu; ccp[j] = nc_; cpu += nc_;
-                    }
-                    cr[cb[j] + cl[j]++] = i;
-                    MK_CADD(j, 1);
-                    work++;
-                }
-            }
-            work += lr;
-            rmx[i] = mx;
-            if (rl[i] == 0) {                   /* reduced to zero: a combination of the pivot rows */
-                if (fabs(rhs[i]) <= 1e-9 * (1.0 + bmag[i])) { dep[i] = 1; ndep++; }
-                ract[i] = 0; nact--;
-                continue;
-            }
-            MK_RIN(i);
-        }
-        cl[c] = 0;
-    }
-#undef MK_RIN
-#undef MK_ROUT
-#undef MK_CIN
-#undef MK_COUT
-#undef MK_CADD
-    const int npiv1 = npiv;
-    if (ndense > 0 && !aborted) {
-        /* the dense rows, the shortest first, each reduced by the pivot rows in their order (the method above); a row that
-         * does not reduce to zero becomes a pivot row for the dense rows after it */
-        int *dr = xm(sizeof(int) * (size_t)ndense), nd_ = 0;
-        for (int t = 0; t < me; t++) if (rdense[t]) dr[nd_++] = t;
-        for (int x = 1; x < nd_; x++) { const int t = dr[x]; int y = x; while (y > 0 && rl[dr[y - 1]] > rl[t]) { dr[y] = dr[y - 1]; y--; } dr[y] = t; }
-        double *acc = xz(sizeof(double) * ((size_t)n + 1));
-        int *lst = xm(sizeof(int) * ((size_t)n + 1)); char *inl = xz((size_t)n + 1);
-        int *heap = xm(sizeof(int) * ((size_t)me + 1)); int *hst = xm(sizeof(int) * ((size_t)me + 1)); for (int k = 0; k < me; k++) hst[k] = -1;
-        for (int x = 0; x < nd_ && !aborted; x++) {
-            if (brisk_flag_get(stop)) { aborted = 1; break; }
-            const int t = dr[x];
-            int nl = 0, nh = 0; double rhs_ = rhs[t], bm = bmag[t], mg = mag[t];
-            for (int b = 0; b < R.rcap[t]; b++) {
-                const int j = R.tj[R.rb[t] + b]; if (j < 0) continue;
-                if (!inl[j]) { inl[j] = 1; lst[nl++] = j; }
-                acc[j] += R.tv[R.rb[t] + b];
-                const int k = pk[j];
-                if (k >= 0 && hst[k] != x) { hst[k] = x; int q = nh++; while (q > 0 && heap[(q - 1) / 2] > k) { heap[q] = heap[(q - 1) / 2]; q = (q - 1) / 2; } heap[q] = k; }
-            }
-            work += rl[t];
-            while (nh > 0) {
-                const int k = heap[0];
-                { const int last = heap[--nh]; int q = 0; for (;;) { int c2 = 2 * q + 1; if (c2 >= nh) break; if (c2 + 1 < nh && heap[c2 + 1] < heap[c2]) c2++; if (heap[c2] >= last) break; heap[q] = heap[c2]; q = c2; } if (nh > 0) heap[q] = last; }
-                const int jp = pc[k];
-                const double f = acc[jp] / pval[k];
-                if (f == 0) continue;
-                rhs_ -= f * pb[k]; if (fabs(f * pb[k]) > bm) bm = fabs(f * pb[k]);
-                if (fabs(f) * pmx[k] > mg) mg = fabs(f) * pmx[k];
-                for (long q = ps[k]; q < ps[k + 1]; q++) {
-                    const int j = pi[q];
-                    if (!inl[j]) { inl[j] = 1; lst[nl++] = j; }
-                    acc[j] -= f * pv[q];
-                    const int k2 = pk[j];
-                    if (k2 > k && hst[k2] != x) { hst[k2] = x; int q2 = nh++; while (q2 > 0 && heap[(q2 - 1) / 2] > k2) { heap[q2] = heap[(q2 - 1) / 2]; q2 = (q2 - 1) / 2; } heap[q2] = k2; }
-                }
-                acc[jp] = 0;
-                work += ps[k + 1] - ps[k];
-            }
-            double rmax = 0;
-            for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] >= 0) acc[j] = 0; else if (fabs(acc[j]) > rmax) rmax = fabs(acc[j]); }
-            if (rmax <= 1e-11 * mg) {
-                if (fabs(rhs_) <= 1e-9 * (1.0 + bm)) { dep[t] = 1; ndep++; }
-            } else {
-                /* a new pivot row: the entry within a tenth of the largest in the column of the fewest equations */
-                int jb = -1;
-                for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && fabs(acc[j]) >= 0.1 * rmax && (jb < 0 || cnt0[j] < cnt0[jb] || (cnt0[j] == cnt0[jb] && fabs(acc[j]) > fabs(acc[jb])))) jb = j; }
-                long need = 0; for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && j != jb && fabs(acc[j]) > 1e-14 * rmax) need++; }
-                if (used + need + 1 > ucap) { ucap = 2 * (used + need + 1); pi = realloc(pi, sizeof(int) * (size_t)ucap); pv = realloc(pv, sizeof(double) * (size_t)ucap); if (!pi || !pv) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } }
-                const int k = npiv++;
-                pc[k] = jb; pval[k] = acc[jb]; pb[k] = rhs_; pmx[k] = rmax; ps[k] = used;
-                for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && j != jb && fabs(acc[j]) > 1e-14 * rmax) { pi[used] = j; pv[used++] = acc[j]; } }
-                ps[k + 1] = used; pk[jb] = k;
-                work += need;
-            }
-            for (int q = 0; q < nl; q++) { acc[lst[q]] = 0; inl[lst[q]] = 0; }
-            if (work + swork > wcap) aborted = 1;
-        }
-        free(dr); free(acc); free(lst); free(inl); free(heap); free(hst);
-    }
-    if (getenv("BRISK_LPDEPDBG")) fprintf(stderr, "  [dependent rows by Markowitz pivoting: %d equations (%d dense), %d pivots (%d of them dense rows), %d dependent%s; work %ld + search %ld of %ld]\n", me, ndense, npiv, npiv - npiv1, ndep, aborted ? ", stopped at the work cap or the stop flag" : "", work, swork, wcap);
-    free(R.tj); free(R.tv); free(R.rb); free(R.rl); free(R.rcap); free(cr); free(cb); free(cl); free(ccp); free(cc); free(cnt0); free(rhs); free(bmag); free(mag); free(rmx);
-    free(ract); free(rdense); free(cinb); free(rst); free(rh); free(rn); free(rp); free(ch); free(cn); free(cpv);
-    free(pk); free(pc); free(ps); free(pval); free(pb); free(pmx); free(pi); free(pv);
-    return ndep;
-}
-/* (28 October 2026, the night; ISSUES 626) linearly dependent equality rows (Andersen and Andersen 1995, section 4.7; Gurobi's
- * and HiGHS's presolves remove them), for both presolves (lpio.c's and simplex_pre.c's): the caller's equality rows, by rows
- * (ep, ej, ev: the active entries; eb: the sides; columns in [0, n)). Each row, the shortest first, is reduced by Gaussian
- * elimination against the pivot rows found before it; a row that reduces to zero is a combination of rows that stay, and
- * when its side reduces to zero too, dep[t] = 1 (the caller drops it: its dual 0, its logical basic, which keeps a basis
- * nonsingular). A side that does not reduce to zero is a contradiction the solve then finds; the row stays. The pivot: an
- * entry within a tenth of the row's largest, in the column of the fewest equations; among those, the column whose
- * equations are longest in total (4 November 2026, ISSUES 836: before, the first in the row's order, which made the fill,
- * and with it the outcome, follow the order of the columns as read: satellites2-25 and satellites2-40, LPs, need 0.43
- * million units of work in the order as read and 0.70 to 0.96 million on copies with rows and columns permuted, over the cap
- * of 0.46 million, so on the copies about 200 of the 589 dependent equations stayed, with 2,800 to 3,000 more columns after
- * the presolve and 1.6 to 4 times the dual simplex method's time; with this rule 0.29 to 0.33 million on the originals and on
- * every copy. The
- * rows are taken shortest first, so a column whose equations are long is needed by later rows only, and a pivot row
- * applied late spreads its fill into fewer rows still to come. BRISK_LPDEPTIE=0: the first column of the fewest
- * equations, as before). Stops at a work cap (the pivot rows'
- * fill; what was found stands: each row found is a combination of pivot rows, which stay; *capped = 1) and at the stop
- * flag. Returns the number found. The robustness copies of an independent tester's LPs with a tenth more rows each the sum of two equations
- * took 5 to 12 times the original's time (the quantile regressions: the dual form's 899 free variables; the coupled
- * networks: the dependent rows joined the network's parts in the factorization, the solves 10 times dearer), where
- * Gurobi's time hardly changed */
-/* (8 November 2026; BRISK_LPELIMFAST, on by default) a row of the presolve's eliminator kept with a map of its columns
+/* (the linearly dependent equality rows: lp_dependent_rows, deprows.c) */
+/* (8 November 2026) a row of the presolve's eliminator kept with a map of its columns
  * (map[k] = the position of column k in the row + 1, 0 when absent): an entry that leaves the row is marked by column -1
  * and stays in place; compacting drops the marked entries and keeps the order of the others, so the row reads as the
  * row compacted at every change would */
@@ -943,123 +617,19 @@ static void elim_row_compact(int *rc, double *rv, int *rn, int *map) {
 }
 static _Thread_local int g_lp_nodep = 0;
 void lp_set_nodeprows(int v) { g_lp_nodep = v; }
-static int lp_dependent_rows_order(int me, int n, const long *ep, const int *ej, const double *ev, const double *eb, char *dep, const volatile int *stop, int *capped) {
-    memset(dep, 0, (size_t)me);
-    if (me < 2) return 0;
-    const long nze = ep[me];
-    int *rows = xm(sizeof(int) * (size_t)me), *cnt = xz(sizeof(int) * ((size_t)n + 1));
-    {   int mx = 0; for (int t = 0; t < me; t++) if (ep[t + 1] - ep[t] > mx) mx = (int)(ep[t + 1] - ep[t]);
-        int *b = xz(sizeof(int) * ((size_t)mx + 2));
-        for (int t = 0; t < me; t++) b[ep[t + 1] - ep[t] + 1]++;
-        for (int k = 0; k <= mx; k++) b[k + 1] += b[k];
-        for (int t = 0; t < me; t++) rows[b[ep[t + 1] - ep[t]]++] = t;
-        free(b);
-        {   const char *e_ = getenv("BRISK_LPDEPORDER"); const int mo = e_ ? atoi(e_) : 0;   /* (experiment: the order within a length) */
-            if (mo) { int s0 = 0; while (s0 < me) { int s1 = s0; const long l0 = ep[rows[s0] + 1] - ep[rows[s0]]; while (s1 < me && ep[rows[s1] + 1] - ep[rows[s1]] == l0) s1++;
-                if (mo == 1) for (int a = s0, z = s1 - 1; a < z; a++, z--) { const int tmp = rows[a]; rows[a] = rows[z]; rows[z] = tmp; }
-                else { unsigned long long r = (unsigned long long)mo * 0x9E3779B97F4A7C15ULL; for (int a = s1 - 1; a > s0; a--) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; const int z = s0 + (int)(r % (unsigned long long)(a - s0 + 1)); const int tmp = rows[a]; rows[a] = rows[z]; rows[z] = tmp; } }
-                s0 = s1; } }
-        } }
-    for (long q = 0; q < nze; q++) if (ev[q] != 0) cnt[ej[q]]++;
-    static int tie = -1; if (tie < 0) { const char *e_ = getenv("BRISK_LPDEPTIE"); tie = !(e_ && atoi(e_) == 0); }
-    long *colw = NULL;   /* the total length of each column's equations (the pivot's tie rule above) */
-    if (tie) { colw = xz(sizeof(long) * ((size_t)n + 1)); for (int t = 0; t < me; t++) for (long q = ep[t]; q < ep[t + 1]; q++) if (ev[q] != 0) colw[ej[q]] += ep[t + 1] - ep[t]; }
-    int *pk = xm(sizeof(int) * ((size_t)n + 1)); for (int j = 0; j < n; j++) pk[j] = -1;   /* the pivot of column j */
-    int *pc = xm(sizeof(int) * (size_t)me); long *ps = xm(sizeof(long) * ((size_t)me + 1));
-    double *pval = xm(sizeof(double) * (size_t)me), *pb = xm(sizeof(double) * (size_t)me), *pmx = xm(sizeof(double) * (size_t)me);
-    long cap = 2 * nze + 1024, used = 0; int *pi = xm(sizeof(int) * (size_t)cap); double *pv = xm(sizeof(double) * (size_t)cap);
-    double *acc = xz(sizeof(double) * ((size_t)n + 1)); int *lst = xm(sizeof(int) * ((size_t)n + 1)); char *inl = xz((size_t)n + 1);
-    int *heap = xm(sizeof(int) * ((size_t)me + 1)); int *hst = xm(sizeof(int) * ((size_t)me + 1)); for (int k = 0; k < me; k++) hst[k] = -1;
-    /* (the work: entries of pivot rows applied and stored; capped at 4 nnz + 50,000: the copies' dependent rows were found within
-     * 1.5 nnz, while a transportation problem's rows taken by length fill until the cap, 40 nnz at first: n_transport_07, LP,
-     * 0.016 -> 0.041 s for none found) */
-    const long wcap = (getenv("BRISK_LPDEPCAP") ? (long)(atof(getenv("BRISK_LPDEPCAP")) * (double)nze) : 4 * nze) + 50000;   /* (BRISK_LPDEPCAP: the cap's units per entry, experiments) */
-    long work = 0; int npiv = 0, ndep = 0, aborted = 0;
-    for (int tt = 0; tt < me && !aborted; tt++) {
-        if ((tt & 255) == 0 && brisk_flag_get(stop)) { aborted = 1; break; }
-        const int t = rows[tt];
-        int nl = 0, nh = 0; double smax = 0, rhs = eb[t], bmag = fabs(rhs);
-        for (long q = ep[t]; q < ep[t + 1]; q++) {
-            const int j = ej[q]; const double a = ev[q];
-            if (a == 0) continue;
-            if (!inl[j]) { inl[j] = 1; lst[nl++] = j; }
-            acc[j] += a; if (fabs(a) > smax) smax = fabs(a);
-            const int k = pk[j];
-            if (k >= 0 && hst[k] != tt) { hst[k] = tt; int r = nh++; while (r > 0 && heap[(r - 1) / 2] > k) { heap[r] = heap[(r - 1) / 2]; r = (r - 1) / 2; } heap[r] = k; }
-        }
-        double mag = smax;
-        while (nh > 0) {
-            const int k = heap[0];       /* (the earliest pivot first: its row holds no column of an earlier pivot) */
-            { const int last = heap[--nh]; int r = 0; for (;;) { int c = 2 * r + 1; if (c >= nh) break; if (c + 1 < nh && heap[c + 1] < heap[c]) c++; if (heap[c] >= last) break; heap[r] = heap[c]; r = c; } if (nh > 0) heap[r] = last; }
-            const int jp = pc[k];
-            const double f = acc[jp] / pval[k];
-            if (f == 0) continue;
-            rhs -= f * pb[k]; if (fabs(f * pb[k]) > bmag) bmag = fabs(f * pb[k]);
-            if (fabs(f) * pmx[k] > mag) mag = fabs(f) * pmx[k];
-            for (long q = ps[k]; q < ps[k + 1]; q++) {
-                const int j = pi[q];
-                if (!inl[j]) { inl[j] = 1; lst[nl++] = j; }
-                acc[j] -= f * pv[q];
-                const int k2 = pk[j];
-                if (k2 > k && hst[k2] != tt) { hst[k2] = tt; int r = nh++; while (r > 0 && heap[(r - 1) / 2] > k2) { heap[r] = heap[(r - 1) / 2]; r = (r - 1) / 2; } heap[r] = k2; }
-            }
-            acc[jp] = 0;
-            work += ps[k + 1] - ps[k];
-        }
-        /* what is left on the columns not yet pivots (a pivot column's entry is eliminated; its residue is rounding) */
-        double rmax = 0;
-        for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] >= 0) acc[j] = 0; else if (fabs(acc[j]) > rmax) rmax = fabs(acc[j]); }
-        if (rmax <= 1e-11 * mag) {
-            if (fabs(rhs) <= 1e-9 * (1.0 + bmag)) { dep[t] = 1; ndep++; }
-        } else {
-            int jb = -1;
-            for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && fabs(acc[j]) >= 0.1 * rmax && (jb < 0 || cnt[j] < cnt[jb] || (tie && cnt[j] == cnt[jb] && colw[j] > colw[jb]))) jb = j; }
-            long need = 0; for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && j != jb && fabs(acc[j]) > 1e-14 * rmax) need++; }
-            if (used + need + 1 > cap) { cap = 2 * (used + need + 1); int *pi2 = realloc(pi, sizeof(int) * (size_t)cap); double *pv2 = realloc(pv, sizeof(double) * (size_t)cap);
-                if (!pi2 || !pv2) { fprintf(stderr, "brisk: out of memory (LP presolve)\n"); exit(1); } pi = pi2; pv = pv2; }
-            const int k = npiv++;
-            pc[k] = jb; pval[k] = acc[jb]; pb[k] = rhs; pmx[k] = rmax; ps[k] = used;
-            for (int q = 0; q < nl; q++) { const int j = lst[q]; if (pk[j] < 0 && j != jb && fabs(acc[j]) > 1e-14 * rmax) { pi[used] = j; pv[used++] = acc[j]; } }
-            ps[k + 1] = used; pk[jb] = k;
-            work += need;
-        }
-        for (int q = 0; q < nl; q++) { acc[lst[q]] = 0; inl[lst[q]] = 0; }
-        if (work > wcap) { aborted = 1; *capped = 1; }
-    }
-    if (getenv("BRISK_LPDEPDBG")) fprintf(stderr, "  [dependent rows: %d equations, %d pivots, %d dependent%s; work %ld of %ld]\n", me, npiv, ndep, aborted ? ", stopped at the work cap or the stop flag" : "", work, wcap);
-    free(colw); free(rows); free(cnt); free(pk); free(pc); free(ps); free(pval); free(pb); free(pmx); free(pi); free(pv); free(acc); free(lst); free(inl); free(heap); free(hst);
-    return ndep;
-}
-/* (5 November 2026, ISSUES 836) BRISK_LPDEPMKW: 0 (the default) the search in the fixed order above; 1 the search by
- * Markowitz pivoting (lp_dependent_rows_mkw) alone; 2 the search in the fixed order, and the search by Markowitz pivoting
- * in its place when it reaches its work cap. The search in the fixed order costs least when its fill stays small, which it
- * does on 97 of 113 LPs with dependent equations (the shifted geometric mean of its time 0.6 ms, the search by Markowitz
- * pivoting 1.7 ms: its row tables and column lists cost a few times the entries); on the other 16 it reaches its cap, and
- * its result depends on the order of the input. With 2, every one of them (as read and on three copies with rows and
- * columns permuted) has all its dependent equations found, but for the quadratic assignment relaxations' copies (see
- * lp_dependent_rows_mkw), in 0.8 ms (shifted geometric mean, all 113 LPs) */
-int lp_dependent_rows(int me, int n, const long *ep, const int *ej, const double *ev, const double *eb, char *dep, const volatile int *stop) {
-    static int mkw = -1; if (mkw < 0) { const char *e_ = getenv("BRISK_LPDEPMKW"); mkw = e_ ? atoi(e_) : 0; }
-    if (mkw == 1) { memset(dep, 0, (size_t)me); return me < 2 ? 0 : lp_dependent_rows_mkw(me, n, ep, ej, ev, eb, dep, stop); }
-    int capped = 0;
-    const int nd = lp_dependent_rows_order(me, n, ep, ej, ev, eb, dep, stop, &capped);
-    if (mkw != 2 || !capped) return nd;
-    memset(dep, 0, (size_t)me);
-    return lp_dependent_rows_mkw(me, n, ep, ej, ev, eb, dep, stop);
-}
 int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, double **ub) {
     const int bform = ub != NULL;
     /* (11 November 2026) the switches of the experiments and diagnostics read once here, not in the loops over rows and columns:
      * each getenv passes the whole environment (about 1,100 instructions in this container), and a test inside the row and
      * column loops made 30,000 calls on a triangular LP of 10,000 rows, 11 % of the instructions of its whole solve */
-    const int e_dbgred = getenv("BRISK_LPDBGRED") != NULL, e_noforcing = getenv("BRISK_LPNOFORCING") != NULL,
-              e_nodualfix = getenv("BRISK_LPNODUALFIX") != NULL, e_lpdbg = getenv("BRISK_LPDBG") != NULL;
+    const int e_dbgred = getenv("BRISK_LPDBGRED") != NULL,
+              e_lpdbg = getenv("BRISK_LPDBG") != NULL;
     /* (4 November 2026) stopped before it starts (the dual simplex method beside it has its result): the standard form without
      * the presolve, which is all the caller then needs (ns1111636, LP: 0.27 s of presolve after the race was decided) */
-    if (presolve > 0 && brisk_flag_get(g_lp_stopf) && !getenv("BRISK_LPFOLDNOSTOP")) presolve = 0;
+    if (presolve > 0 && brisk_flag_get(g_lp_stopf)) presolve = 0;
     const int m = L->m, n = L->n;
     memset(S, 0, sizeof(*S)); memset(M, 0, sizeof(*M));
-    g_ps.nop = 0; g_ps.nrows = 0;
+    M->ps = xz(sizeof(struct LpPs)); g_psp = M->ps;     /* (this standard form's record of operations) */
     M->n0 = n; M->m0 = m; M->maxim = L->maxim;
     /* minimization */
     double *c = xm(sizeof(double) * (n + 1)); double c0 = L->maxim ? -L->c0 : L->c0;
@@ -1084,15 +654,15 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
         for (int p_ = L->Ap[jj]; p_ < L->Ap[jj + 1]; p_++) { const int ii = L->Ai[p_]; if (!ra[ii]) continue; rcnt[ii]--; \
             if (vv != 0.0) { if (rl[ii] > -LP_INF) rl[ii] -= L->Ax[p_] * vv; if (ru[ii] < LP_INF) ru[ii] -= L->Ax[p_] * vv; } } } while (0)
 #define DROPROW(i_) do { const int ii = (i_); ra[ii] = 0; nrowrm++; for (int q_ = Rp[ii]; q_ < Rp[ii + 1]; q_++) if (ca[Rj[q_]]) ccnt[Rj[q_]]--; } while (0)
-    for (int pass = 0; presolve > 0 && pass < 50 && status == 0 && !(brisk_flag_get(g_lp_stopf) && !getenv("BRISK_LPFOLDNOSTOP")); pass++) {   /* (4 November 2026: and stopped, the passes made so far kept) */
+    for (int pass = 0; presolve > 0 && pass < 50 && status == 0 && !brisk_flag_get(g_lp_stopf); pass++) {   /* (4 November 2026: and stopped, the passes made so far kept) */
         int changed = 0;
         int act0 = 0; for (int i = 0; i < m; i++) act0 += ra[i] != 0; for (int j = 0; j < n; j++) act0 += ca[j] != 0;
         /* (4 November 2026) the stop flag read every 4,096 rows and columns as well: a pass of a large problem takes a tenth
          * of a second or more (ns1111636, LP: 0.22 s of passes after the dual simplex method beside it had its result) */
-        const int stopok = !getenv("BRISK_LPFOLDNOSTOP"); int pstop = 0;
+        int pstop = 0;
         /* rows */
         for (int i = 0; i < m && status == 0 && !pstop; i++) {
-            if ((i & 4095) == 4095 && stopok && brisk_flag_get(g_lp_stopf)) { pstop = 1; break; }
+            if ((i & 4095) == 4095 && brisk_flag_get(g_lp_stopf)) { pstop = 1; break; }
             if (!ra[i]) continue;
             if (rl[i] > ru[i] + ftol * (1.0 + fabs(rl[i]))) { status = 1; break; }
             if (rcnt[i] == 0) {
@@ -1128,10 +698,9 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
              * far upper bound) dropped at a least activity of 0, and the interior-point method's point violated it by 0.97 of
              * its activity (the crossover then took 149 s); atlanta-ip (LP) lost 236 rows and msc98-ip (LP) 177, rows such
              * as "activity <= 0" whose most activity is 3, dropped with a tolerance of 1e-9 times a least activity of
-             * -2e10 (-2e15 in msc98-ip). BRISK_LPREDSCALE=0: the larger scale for every test, as before; BRISK_LPDBGRED=1:
+             * -2e10 (-2e15 in msc98-ip). BRISK_LPDBGRED=1:
              * the rows the per-side scale keeps, printed */
-            static int rsc = -1; if (rsc < 0) { const char *e_ = getenv("BRISK_LPREDSCALE"); rsc = !(e_ && atoi(e_) == 0); }   /* (on since 7 November 2026, judged with the far-bound rule; BRISK_LPREDSCALE=0: the old tolerance) */
-            const double sc0 = 1.0 + fmax(fabs(amin), fabs(amax)), scn = rsc ? 1.0 + smin : sc0, scx = rsc ? 1.0 + smax : sc0;
+            const double sc0 = 1.0 + fmax(fabs(amin), fabs(amax)), scn = 1.0 + smin, scx = 1.0 + smax;
             if (!imax && rl[i] > -LP_INF && amax < rl[i] - 1e-7 * (scx + fabs(rl[i]))) { status = 1; break; }
             if (!imin && ru[i] < LP_INF && amin > ru[i] + 1e-7 * (scn + fabs(ru[i]))) { status = 1; break; }
             if (e_dbgred && !imin && rl[i] > -LP_INF && rl[i] != ru[i] && amin >= rl[i] - ftol * (sc0 + fabs(rl[i])) && !(amin >= rl[i] - ftol * (1.0 + smin + fabs(rl[i])))) printf("   [row %d: lower side kept by the per-side scale: amin %.9g rl %.9g smin %.3g amax %.3g (%d inf)]\n", i, amin, rl[i], smin, amax, imax);
@@ -1143,7 +712,6 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
             int force = 0;
             if (!imax && rl[i] > -LP_INF && fabs(amax - rl[i]) <= ftol * (scx + fabs(rl[i]))) force = 1;       /* at amax */
             else if (!imin && ru[i] < LP_INF && fabs(amin - ru[i]) <= ftol * (scn + fabs(ru[i]))) force = -1;   /* at amin */
-            if (force && e_noforcing) force = 0;     /* (experiments) */
             /* (27 October 2026, the night) only when the points the fixing removes lie within each column's tolerance of
              * its bound: they have activities between the side and the extreme one (gap apart), column j at most
              * gap / |a_ij| from its bound. The gap's test against the row's tolerance alone depends on the row's scale (a
@@ -1170,7 +738,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
         if (status) break;
         /* columns */
         for (int j = 0; j < n && status == 0 && !pstop; j++) {
-            if ((j & 4095) == 4095 && stopok && brisk_flag_get(g_lp_stopf)) { pstop = 1; break; }
+            if ((j & 4095) == 4095 && brisk_flag_get(g_lp_stopf)) { pstop = 1; break; }
             if (!ca[j]) continue;
             if (l[j] > u[j] + ftol * (1.0 + fabs(l[j]))) { status = 1; break; }
             if (l[j] > -LP_INF && u[j] < LP_INF && u[j] - l[j] <= 1e-13 * (1.0 + fabs(l[j]))) { FIXCOL(j, l[j]); changed = 1; continue; }
@@ -1190,7 +758,6 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                 if (a > 0) { if (rl[i] > -LP_INF) down_ok = 0; if (ru[i] < LP_INF) up_ok = 0; }
                 else { if (ru[i] < LP_INF) down_ok = 0; if (rl[i] > -LP_INF) up_ok = 0; }
             }
-            if (e_nodualfix) down_ok = up_ok = 0;      /* (experiments) */
             if (down_ok && c[j] > 0) { if (l[j] <= -LP_INF) continue; FIXCOL(j, l[j]); changed = 1; continue; }
             if (up_ok && c[j] < 0) { if (u[j] >= LP_INF) continue; FIXCOL(j, u[j]); changed = 1; continue; }
             if (down_ok && c[j] == 0 && l[j] > -LP_INF) { FIXCOL(j, l[j]); changed = 1; continue; }
@@ -1237,9 +804,9 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
          * (all the other entries of the row of one sign, from finite lower bounds): no optimum has x_j > u_j then, so
          * dropping the bound leaves the optimal set as it is. Set covering, x in [0, 1] and A x >= 1: y_i <= the least
          * cost of a column covering row i, and a column costlier than the sum of those over its rows goes (lp_setcover_5k:
-         * 33,000 of 40,001 columns). BRISK_LPNODOMCOL=1: off. */
+         * 33,000 of 40,001 columns). */
         if (pstop) break;
-        if (!changed && presolve > 1 && status == 0 && !getenv("BRISK_LPNODOMCOL")) {
+        if (!changed && presolve > 1 && status == 0) {
             double *ylo = xm(sizeof(double) * (m + 1)), *yhi = xm(sizeof(double) * (m + 1)), *slp = xz(sizeof(double) * (m + 1)), *sln = xz(sizeof(double) * (m + 1));
             int *npos = xz(sizeof(int) * (m + 1)), *nneg = xz(sizeof(int) * (m + 1)), *nplinf = xz(sizeof(int) * (m + 1)), *nnlinf = xz(sizeof(int) * (m + 1));
             for (int i = 0; i < m; i++) {
@@ -1308,11 +875,10 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
         if (!changed) break;
         /* (4 November 2026) a pass that removed less than a thousandth of the rows and columns, from the third: a chain that
          * moves a link a pass, as the simplex methods' presolve stops it (simplex_pre.c, snp-02-004-104). ofi (LP), the
-         * problem the simplex methods' presolve left: 50 passes of 35 ms, 1.75 s, for 493 rows and 150 columns.
-         * BRISK_LPPRESTALL=0: up to the 50 passes */
-        {   static int pst = -1; if (pst < 0) { const char *e_ = getenv("BRISK_LPPRESTALL"); pst = !(e_ && atoi(e_) == 0); }
+         * problem the simplex methods' presolve left: 50 passes of 35 ms, 1.75 s, for 493 rows and 150 columns. */
+        {
             int act1 = 0; for (int i = 0; i < m; i++) act1 += ra[i] != 0; for (int j = 0; j < n; j++) act1 += ca[j] != 0;
-            if (pst && pass >= 2 && (double)(act0 - act1) < 1e-3 * act0) break; }
+            if (pass >= 2 && (double)(act0 - act1) < 1e-3 * act0) break; }
     }
     /* the bounded form: a pair of columns x_j, x_k >= 0 with a_k = -a_j and c_k = -c_j is one free
      * variable x_j - x_k (its split has no interior on the dual side: z_j + z_k = 0) */
@@ -1357,7 +923,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
      * and the interior-point method has one bound less. Row by row, each test with the current
      * bounds, so that no bound is dropped on the strength of one dropped before. */
     int nredb = 0; double *udrop = NULL;        /* (the bounds dropped: a substitution of a row of two entries may need them back) */
-    if (bform && presolve > 1 && status == 0 && !getenv("BRISK_LPNOREDB")) {
+    if (bform && presolve > 1 && status == 0) {
         for (int i = 0; i < m; i++) {
             if (!ra[i] || rcnt[i] < 2) continue;
             double smin = 0, smax = 0; int imin = 0, imax = 0;
@@ -1394,7 +960,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
      * Taken when the substitution cannot add nonzeros: (len(row) - 1)(len(col) - 1) <= len(row) + len(col) - 1 */
     const int *A2p = L->Ap, *A2i = L->Ai; const double *A2x = L->Ax;
     int *E_p = NULL, *E_i = NULL; double *E_x = NULL; int nelim = 0;
-    if (bform && presolve > 1 && status == 0 && !getenv("BRISK_LPNOELIM")) {
+    if (bform && presolve > 1 && status == 0) {
         struct timespec el_t0_; clock_gettime(CLOCK_MONOTONIC, &el_t0_); double el_op_ = 0;   /* (the eliminator's time, for BRISK_LPDBG) */
         int **rc = xz(sizeof(int *) * (m + 1)), *rn = xz(sizeof(int) * (m + 1)), *rcap = xz(sizeof(int) * (m + 1)); double **rv = xz(sizeof(double *) * (m + 1));
         int **cr = xz(sizeof(int *) * (n + 1)), *cn = xz(sizeof(int) * (n + 1)), *ccap = xz(sizeof(int) * (n + 1)), *cl = xz(sizeof(int) * (n + 1));
@@ -1406,27 +972,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
         int *pos = xz(sizeof(int) * (n + 1)); long dbg[6] = {0, 0, 0, 0, 0, 0}, d2[4] = {0, 0, 0, 0};
         const int maxlc = getenv("BRISK_LPELIMLC") ? atoi(getenv("BRISK_LPELIMLC")) : 12;
         const int xfill = getenv("BRISK_LPELIMFILL") ? atoi(getenv("BRISK_LPELIMFILL")) : 40;
-        const int dbl2 = getenv("BRISK_LPELIM2") ? atoi(getenv("BRISK_LPELIM2")) : 1;
-        /* (7 November 2026, BRISK_LPELIMSCALE=1, off) the eliminator's tests made independent of the scaling of the rows and
-         * the columns: (1) the pivot's two size tests (not below 1e-2 of the row's largest entry, nor of the column's) compare
-         * entries of different columns (rows), which a column (row) scaling changes: they are made on the matrix scaled by the
-         * least-squares scaling of its entries (lpsolve.c, lp_canon_scale; the matrix alone: a component's free shift
-         * cancels in both tests), whose scaled entries do not depend on the input's scaling; (2) the tolerance of the implied
-         * bounds 1e-9 (1 + |b| + |rmin| + |rmax|) loses its 1, an absolute part; (3) an entry that cancels in a substitution
-         * is dropped when it is below the rounding of the two terms it came from, not below 1e-13 absolute. On
-         * neos-1420546's (LP) column-rescaled copy the eliminator took 4 of the original's 9 */
-        static int esc = -1; if (esc < 0) esc = getenv("BRISK_LPELIMSCALE") && atoi(getenv("BRISK_LPELIMSCALE")) > 0;
-        double *ers = NULL, *ecs = NULL; int ecr = 0;   /* (the factors computed when a candidate first reaches the size tests) */
-#define ESC_NEED() do { if (esc && !ecr) { ecr = 1; ers = xm(sizeof(double) * (m + 1)); ecs = xm(sizeof(double) * (n + 1)); \
-            int its_ = 0; double rr_ = 0; const double te_ = (double)clock() / CLOCKS_PER_SEC; \
-            /* (the tests compare a scaled entry with 1e-2 of another: factors to about a percent decide them alike, and the \
-             * matrix alone converges slowly, map14860-20 (LP) 681 steps to 1e-14: a residual of 1e-6, at most 100 steps) */ \
-            const int ok_ = lp_canon_scale_tol(m, n, L->Ap, L->Ai, L->Ax, NULL, NULL, NULL, NULL, NULL, ers, ecs, &its_, &rr_, 1e-6, 100); \
-            if (getenv("BRISK_LPDBG")) printf("   [eliminator on the scaled data: the scaling %d conjugate gradient steps, relative residual %.1e (%.3fs of the processor)]\n", its_, rr_, (double)clock() / CLOCKS_PER_SEC - te_); \
-            if (!ok_) { free(ers); free(ecs); ers = ecs = NULL; } } } while (0)
-#define ESC_R(i_) (ers ? ers[i_] : 1.0)
-#define ESC_C(j_) (ecs ? ecs[j_] : 1.0)
-        /* (8 November 2026; on by default, BRISK_LPELIMFAST=0: off) a substitution through row i updates every other row r of the column:
+        /* (8 November 2026) a substitution through row i updates every other row r of the column:
          * found by a scan of row r, a substitution cost the length of r, and a long row in the columns of thousands of short
          * pivot rows cost its length thousands of times (neos-2669500-cust, LP: 29,400 substitutions, rows of up to 37,633
          * entries, 0.55 s). A row whose scans have cost as much as a map of all the columns (n + 1 entries) gets one, and
@@ -1437,8 +983,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
          * (Gurobi 0.39 s), neos-520729 0.40 -> 0.24 s, neos-4984115-canche at one thread 43.6 -> 6.2 s; the same bits on 93 of 99
          * LPs at 4 threads (the other 6 the race's timing) and on all 14 checked at one thread */
         int **rmap = NULL, *rdead = NULL; char *rswept = NULL; long *rscan = NULL, mbud = 0;
-        {   const char *e_ = getenv("BRISK_LPELIMFAST");
-            if (!(e_ && atoi(e_) == 0)) { rmap = xz(sizeof(int *) * (m + 1)); rdead = xz(sizeof(int) * (m + 1)); rswept = xz(m + 1); rscan = xz(sizeof(long) * (m + 1)); mbud = (64L << 20) / (long)sizeof(int); } }
+        rmap = xz(sizeof(int *) * (m + 1)); rdead = xz(sizeof(int) * (m + 1)); rswept = xz(m + 1); rscan = xz(sizeof(long) * (m + 1)); mbud = (64L << 20) / (long)sizeof(int);
         for (int round = 0; round < 6; round++) {
             int did = 0;
             for (int i = 0; i < m; i++) {
@@ -1455,15 +1000,14 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                     if (a > 0) { if (l[k] > -LP_INF) smin += a * l[k]; else imin++; if (u[k] < LP_INF) smax += a * u[k]; else imax++; }
                     else { if (u[k] < LP_INF) smin += a * u[k]; else imin++; if (l[k] > -LP_INF) smax += a * l[k]; else imax++; }
                 }
-                int bj = -1, bq = -1, blc = 1 << 30, amsc = 0;   /* (amsc: the row's largest scaled entry taken) */
+                int bj = -1, bq = -1, blc = 1 << 30;
                 for (int q = 0; q < lr; q++) {
                     const int j = rc[i][q]; const double a = rv[i][q];
                     const int lc = cl[j];
-                    if (lc > maxlc && (lr != 2 || dbl2 == 0)) { dbg[0]++; if (lr == 2) d2[0]++; continue; }
+                    if (lc > maxlc && lr != 2) { dbg[0]++; continue; }
                     if (lc >= blc) continue;
                     if ((long)(lr - 1) * (lc - 1) > (long)lr + lc - 1 + xfill) { dbg[1]++; continue; }
-                    if (esc && !amsc) { ESC_NEED(); amsc = 1; if (ecs) { amax = 0; for (int q2 = 0; q2 < lr; q2++) amax = fmax(amax, fabs(rv[i][q2]) * ecs[rc[i][q2]]); } }
-                    if (fabs(a) * ESC_C(j) < 1e-2 * amax) { if (lr == 2) d2[1]++; continue; }
+                    if (fabs(a) < 1e-2 * amax) { if (lr == 2) d2[1]++; continue; }
                     /* the rest of the row: [rmin, rmax] */
                     double rmin, rmax; int fmin_ = 1, fmax_ = 1;       /* finite */
                     { double cmin, cmax; int nmin = imin, nmax = imax;
@@ -1471,10 +1015,14 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                       else { cmin = u[j] < LP_INF ? a * u[j] : 0.0; if (u[j] >= LP_INF) nmin--; cmax = l[j] > -LP_INF ? a * l[j] : 0.0; if (l[j] <= -LP_INF) nmax--; }
                       rmin = smin - cmin; rmax = smax - cmax; fmin_ = nmin == 0; fmax_ = nmax == 0; }
                     /* x_j = (b - rest) / a in [lo, hi] */
-                    const double b = rl[i], tl = 1e-9 * ((esc ? 0.0 : 1.0) + fabs(b) + fabs(rmin) + fabs(rmax));
+                    /* (24 November 2026) each test's tolerance from the sum that test uses. One tolerance from both sums
+                     * let a huge sum on the other side decide: with the rest of the row in [-1e9, 0] and b = -0.5625 the
+                     * lower bound 0 of x_j = b - rest counted as implied (the tolerance was 1), and shs1023 (LP) came back
+                     * with two columns at -0.5625 below their bound 0 and the status OPTIMAL */
+                    const double b = rl[i], tmn = 1e-9 * (1.0 + fabs(b) + fabs(rmin)), tmx = 1e-9 * (1.0 + fabs(b) + fabs(rmax));
                     int lo_ok, hi_ok;
-                    if (a > 0) { lo_ok = l[j] <= -LP_INF || (fmax_ && (b - rmax) >= a * l[j] - tl); hi_ok = u[j] >= LP_INF || (fmin_ && (b - rmin) <= a * u[j] + tl); }
-                    else { lo_ok = l[j] <= -LP_INF || (fmin_ && (b - rmin) <= a * l[j] + tl); hi_ok = u[j] >= LP_INF || (fmax_ && (b - rmax) >= a * u[j] - tl); }
+                    if (a > 0) { lo_ok = l[j] <= -LP_INF || (fmax_ && (b - rmax) >= a * l[j] - tmx); hi_ok = u[j] >= LP_INF || (fmin_ && (b - rmin) <= a * u[j] + tmn); }
+                    else { lo_ok = l[j] <= -LP_INF || (fmin_ && (b - rmin) <= a * l[j] + tmn); hi_ok = u[j] >= LP_INF || (fmax_ && (b - rmax) >= a * u[j] - tmx); }
                     /* a row of two columns: the bounds of x_j become bounds of the other column (taken below) */
                     if (!lo_ok || !hi_ok) {
                         /* a row of two columns: the bounds of x_j become bounds of the other column (below) -
@@ -1484,19 +1032,19 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                         const int k2 = rc[i][1 - q]; const double ak = rv[i][1 - q];
                         const int needs_lo = a > 0 ? u[j] < LP_INF : l[j] > -LP_INF, needs_hi = a > 0 ? l[j] > -LP_INF : u[j] < LP_INF;   /* sides of ak x_k */
                         const int new_l = ak > 0 ? needs_lo : needs_hi, new_u = ak > 0 ? needs_hi : needs_lo;
-                        if ((new_l && l[k2] <= -LP_INF) || (new_u && u[k2] >= LP_INF && !(dbl2 && udrop && udrop[k2] < LP_INF))) { dbg[2 + (lo_ok ? 1 : 0)]++; d2[2]++; continue; }
+                        if ((new_l && l[k2] <= -LP_INF) || (new_u && u[k2] >= LP_INF && !(udrop && udrop[k2] < LP_INF))) { dbg[2 + (lo_ok ? 1 : 0)]++; d2[2]++; continue; }
                     }
                     /* a pivot that is not small in its column either. (28 October 2026, the night) The column's largest
                      * entry only where the test applies: a row of two entries takes candidate columns of any length,
                      * and the scan of each of their rows for the column was made for every such row and never used;
                      * neos-4984115-canche (LP, MIPLIB 2017 collection; 119,078 rows of two entries taken) spent 45 s
                      * of its 46 s presolve here. The same substitutions */
-                    if (lr != 2 || dbl2 == 0) {
+                    if (lr != 2) {
                         double cmaxa = 0;
                         for (int t = 0; t < cn[j]; t++) { const int r = cr[j][t]; if (!ra[r]) continue;
-                            if (rmap && rmap[r]) { const int e = rmap[r][j]; if (e) cmaxa = fmax(cmaxa, fabs(rv[r][e - 1]) * ESC_R(r)); continue; }
-                            for (int e = 0; e < rn[r]; e++) if (rc[r][e] == j) { cmaxa = fmax(cmaxa, fabs(rv[r][e]) * ESC_R(r)); break; } }
-                        if (fabs(a) * ESC_R(i) < 1e-2 * cmaxa) { if (lr == 2) d2[3]++; continue; }
+                            if (rmap && rmap[r]) { const int e = rmap[r][j]; if (e) cmaxa = fmax(cmaxa, fabs(rv[r][e - 1])); continue; }
+                            for (int e = 0; e < rn[r]; e++) if (rc[r][e] == j) { cmaxa = fmax(cmaxa, fabs(rv[r][e])); break; } }
+                        if (fabs(a) < 1e-2 * cmaxa) { if (lr == 2) d2[3]++; continue; }
                     }
                     bj = j; bq = q; blc = lc;
                 }
@@ -1546,7 +1094,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                         for (int q = 0; q < lr; q++) {
                             if (q == bq) continue;
                             const int k = rc[i][q]; const double dv = -f * rv[i][q]; int e = mp[k] - 1;
-                            if (e >= 0) { const double o_ = rv[r][e]; rv[r][e] += dv; if (esc && fabs(rv[r][e]) <= 64 * DBL_EPSILON * (fabs(o_) + fabs(dv))) rv[r][e] = 0.0; }
+                            if (e >= 0) { rv[r][e] += dv; }
                             else {
                                 if (rn[r] == rcap[r]) { rcap[r] = 2 * rcap[r] + 4; rc[r] = realloc(rc[r], sizeof(int) * rcap[r]); rv[r] = realloc(rv[r], sizeof(double) * rcap[r]); }
                                 e = rn[r]; rc[r][e] = k; rv[r][e] = dv; mp[k] = ++rn[r];
@@ -1554,7 +1102,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                                 cr[k][cn[k]++] = r; cl[k]++;
                             }
                             /* an entry that cancelled leaves the row (once the row is swept: before, the sweep below) */
-                            if (rswept[r] && (esc ? rv[r][e] == 0.0 : fabs(rv[r][e]) < 1e-13)) { rc[r][e] = -1; mp[k] = 0; cl[k]--; rdead[r]++; }
+                            if (rswept[r] && fabs(rv[r][e]) < 1e-13) { rc[r][e] = -1; mp[k] = 0; cl[k]--; rdead[r]++; }
                         }
                         if (rl[r] > -LP_INF) rl[r] -= f * b;
                         if (ru[r] < LP_INF) ru[r] -= f * b;
@@ -1563,7 +1111,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                              * it (entries of the problem as read among them), as in the compaction without a map; from
                              * then on only the entries a substitution changes can fall below the limit */
                             int w2 = 0;
-                            for (int e = 0; e < rn[r]; e++) { const int k = rc[r][e]; mp[k] = 0; if (k == j) continue; if (esc ? rv[r][e] == 0.0 : fabs(rv[r][e]) < 1e-13) { cl[k]--; continue; } rc[r][w2] = k; rv[r][w2++] = rv[r][e]; mp[k] = w2; }
+                            for (int e = 0; e < rn[r]; e++) { const int k = rc[r][e]; mp[k] = 0; if (k == j) continue; if (fabs(rv[r][e]) < 1e-13) { cl[k]--; continue; } rc[r][w2] = k; rv[r][w2++] = rv[r][e]; mp[k] = w2; }
                             rn[r] = w2; rswept[r] = 1; rdead[r] = 0;
                         } else {
                             rc[r][ej] = -1; mp[j] = 0; rdead[r]++;
@@ -1578,7 +1126,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                         for (int q = 0; q < lr; q++) {
                             if (q == bq) continue;
                             const int k = rc[i][q]; const double dv = -f * rv[i][q];
-                            if (pos[k]) { const double o_ = rv[r][pos[k] - 1]; rv[r][pos[k] - 1] += dv; if (esc && fabs(rv[r][pos[k] - 1]) <= 64 * DBL_EPSILON * (fabs(o_) + fabs(dv))) rv[r][pos[k] - 1] = 0.0; }
+                            if (pos[k]) { rv[r][pos[k] - 1] += dv; }
                             else {
                                 if (rn[r] == rcap[r]) { rcap[r] = 2 * rcap[r] + 4; rc[r] = realloc(rc[r], sizeof(int) * rcap[r]); rv[r] = realloc(rv[r], sizeof(double) * rcap[r]); }
                                 rc[r][rn[r]] = k; rv[r][rn[r]++] = dv; pos[k] = rn[r];
@@ -1591,7 +1139,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
                     }
                     for (int e = 0; e < rn[r]; e++) pos[rc[r][e]] = 0;
                     /* x_j and the entries that cancelled leave the row */
-                    if (ej >= 0) { int w2 = 0; for (int e = 0; e < rn[r]; e++) { const int k = rc[r][e]; if (k == j) continue; if (esc ? rv[r][e] == 0.0 : fabs(rv[r][e]) < 1e-13) { cl[k]--; continue; } rc[r][w2] = k; rv[r][w2++] = rv[r][e]; } rn[r] = w2; }
+                    if (ej >= 0) { int w2 = 0; for (int e = 0; e < rn[r]; e++) { const int k = rc[r][e]; if (k == j) continue; if (fabs(rv[r][e]) < 1e-13) { cl[k]--; continue; } rc[r][w2] = k; rv[r][w2++] = rv[r][e]; } rn[r] = w2; }
                 }
                 for (int q = 0; q < lr; q++) if (q != bq) cl[rc[i][q]]--;
                 ra[i] = 0; nrowrm++; ca[j] = 0; nfixed++; nelim++; did = 1;
@@ -1600,14 +1148,11 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
             }
             if (!did || status || (brisk_flag_get(g_lp_stopf))) break;
         }
-        free(pos); free(ers); free(ecs);
+        free(pos);
         if (rmap) {         /* the rows as without the maps, for what reads them below */
             for (int i = 0; i < m; i++) if (rmap[i]) { if (rdead[i]) elim_row_compact(rc[i], rv[i], &rn[i], rmap[i]); free(rmap[i]); }
             free(rmap); free(rdead); free(rswept); free(rscan);
         }
-#undef ESC_R
-#undef ESC_C
-#undef ESC_NEED
         if (getenv("BRISK_LPDBG")) { struct timespec el_t1_; clock_gettime(CLOCK_MONOTONIC, &el_t1_); printf("   [eliminator: %.3f s, the substitutions %.3f s]\n", (el_t1_.tv_sec - el_t0_.tv_sec) + 1e-9 * (el_t1_.tv_nsec - el_t0_.tv_nsec), el_op_); }
         if (getenv("BRISK_LPDBG")) printf("   [eliminator: %d taken; candidates refused: column too long %ld, fill %ld, lower bound not implied %ld, upper bound not implied %ld; rows of two entries: %ld refused, %ld taken (candidates refused: long %ld, small in the row %ld, a new bound on a free column %ld, small in the column %ld)]\n", nelim, dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], d2[0], d2[1], d2[2], d2[3]);
         if (nelim) {
@@ -1645,9 +1190,9 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
      * so a bound that a row implies does not hold for its iterates until that row does. neos-914441 (LP, MIPLIB 2017
      * collection): 14,884 bounds dropped, none of their columns substituted; the method's steps fell below 0.03 from the
      * fourth iteration and it stopped at the iteration limit, its objective 2.9e6 for 5.66e6; with the bounds it ends
-     * optimal. A bound implied by the rows leaves the feasible set as it is. BRISK_LPREDBALL=1: all stay dropped, as before */
+     * optimal. A bound implied by the rows leaves the feasible set as it is. */
     int nredb_back = 0;
-    if (udrop && status == 0 && !getenv("BRISK_LPREDBALL"))
+    if (udrop && status == 0)
         for (int j = 0; j < n; j++) if (ca[j] && udrop[j] < u[j]) { u[j] = udrop[j]; nredb_back++; }
     if (nredb_back && verbose > 0) printf("presolve: %d of the %d upper bounds dropped as implied kept (their columns not substituted)\n", nredb_back, nredb);
     /* ---- bounds far larger than the bounds the rows imply tightened to those (the interior-point method's form, at
@@ -1658,7 +1203,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
      * before this step, so each follows from the rows and all hold together (unlike dropping implied bounds, where
      * x + y = 1, 0 <= x, y <= 1 lets either go but not both); no bound is added where there is none. */
     int ntight = 0;
-    if (bform && status == 0 && !getenv("BRISK_LPNOTIGHT")) {
+    if (bform && status == 0) {
         double *amn = xz(sizeof(double) * (m + 1)), *amx = xz(sizeof(double) * (m + 1)), *asc = xz(sizeof(double) * (m + 1));
         int *imn = xz(sizeof(int) * (m + 1)), *imx = xz(sizeof(int) * (m + 1));
         for (int j = 0; j < n; j++) {
@@ -1715,8 +1260,8 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
     for (int j = 0; j < n; j++) { M->ckind[j] = 3; M->cpos[j] = -1; M->cval[j] = xfix[j]; }
     for (int i = 0; i < m; i++) { M->rpos[i] = -1; M->rsgn[i] = 1; }
     /* (28 October 2026, the night; ISSUES 626) the linearly dependent equality rows, once after the passes (lp_dependent_rows
-     * above): dropped as the redundant rows are, their duals 0. BRISK_LPDEPROWS=0: kept */
-    if (status == 0 && presolve > 0 && !g_lp_nodep && !(brisk_flag_get(g_lp_stopf)) && !(getenv("BRISK_LPDEPROWS") && atoi(getenv("BRISK_LPDEPROWS")) == 0)) {
+     * above): dropped as the redundant rows are, their duals 0. */
+    if (status == 0 && presolve > 0 && !g_lp_nodep && !(brisk_flag_get(g_lp_stopf))) {
         int me = 0; for (int i = 0; i < m; i++) if (ra[i] && rcnt[i] > 0 && rl[i] == ru[i] && rl[i] > -LP_INF) me++;
         if (me >= 2) {
             int *erow = xm(sizeof(int) * (size_t)me), *ei = xm(sizeof(int) * ((size_t)m + 1)); long *ep = xz(sizeof(long) * ((size_t)me + 2));
@@ -1760,14 +1305,13 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
     S->b = xz(sizeof(double) * (ms + 1)); S->c = xz(sizeof(double) * (ns + 1));
     /* right-hand sides: an equality b = rl; a >= row: a'x - s = rl; a <= row: a'x + s = ru; a range: a'x - s = rl, s + t = ru - rl */
     for (int i = 0; i < m; i++) if (ra[i]) S->b[M->rpos[i]] = rl[i] > -LP_INF ? rl[i] : ru[i];
-    /* (7 November 2026, BRISK_LPSTDBZERO, on by default since that day; 0: off) a side that is zero up to the rounding of the terms it was computed from
+    /* (7 November 2026) a side that is zero up to the rounding of the terms it was computed from
      * (the side as read, the fixed columns' and the shifted columns' terms a_ij v_j) made zero: where the exact value is zero
      * the computed one is noise of either sign, or zero, depending on the input's scaling, and a side's being zero or not
      * decides the folding's classes and the scaling the folding takes on rescaled copies (graphdraw-grafo2's (LP)
      * column-rescaled copy: 268 such rows, the fold of its standard form 52,712 rows lost to 97,241) */
-    static int bzero = -1; if (bzero < 0) bzero = !(getenv("BRISK_LPSTDBZERO") && atoi(getenv("BRISK_LPSTDBZERO")) == 0);   /* (on by default since 7 November 2026: the default route, 4 threads, 23 problem LPs 1.006, 40 development LPs 1.008, 46 fresh rescaled copies 1.003, the iterations the same but on 4; BRISK_LPSTDBZERO=0: off) */
     double *bterm = NULL;
-    if (bzero) {
+    {
         bterm = xz(sizeof(double) * (m + 1));
         for (int i = 0; i < m; i++) if (ra[i]) bterm[i] = fabs(S->b[M->rpos[i]]) + (L->rl[i] > -LP_INF ? fabs(L->rl[i]) : 0) + (L->ru[i] < LP_INF ? fabs(L->ru[i]) : 0);
         for (int j = 0; j < n; j++) if (!ca[j] && xfix[j] != 0) for (int p = L->Ap[j]; p < L->Ap[j + 1]; p++) bterm[L->Ai[p]] += fabs(L->Ax[p] * xfix[j]);
@@ -1813,6 +1357,7 @@ int lp_to_std(LpProb *L, int presolve, int verbose, SedumiProb *S, LpMap *M, dou
 
 double lp_recover(const LpProb *L, const LpMap *M, const double *xstd, double *x) {
     const int n = L->n;
+    g_psp = M->ps ? M->ps : &g_ps_none;
     for (int j = 0; j < n; j++) {
         if (M->ckind[j] == 3) x[j] = M->cval[j];
         else if (M->ckind[j] == 2) x[j] = xstd[M->cpos[j]];
@@ -1882,9 +1427,9 @@ double lp_recover(const LpProb *L, const LpMap *M, const double *xstd, double *x
  * duals of the rows the solved problem kept (0 for the others) and is completed in place; the caller measures the result
  * (the duals are returned only when exact). Before, every removed row's dual was 0: 31 of netlib's 98 LPs returned no duals
  * when the interior-point method gave the result. */
-void lp_dual_postsolve(const LpProb *L, const double *x, double *y) {
+void lp_dual_postsolve(const LpProb *L, const LpMap *M, const double *x, double *y) {
     const int n = L->n;
-    if (getenv("BRISK_LPDUALDBG")) for (int e = 0; e < g_ps.nop; e++) fprintf(stderr, "[duals] op %d: kind %d column %d row/at %d value %.6g\n", e, g_ps.op[e].kind, g_ps.op[e].j, g_ps.op[e].i, g_ps.op[e].v);
+    g_psp = M->ps ? M->ps : &g_ps_none;
     /* the reverse pass repeated until the duals stop changing: a substitution can use a row that an earlier one changed (scfxm1,
      * LP: two columns substituted one after the other, each by a row holding the other's column), so their equations form a
      * small system over the original matrix; repeated passes solve it (each pass is exact for the operations it can order) */
@@ -2009,6 +1554,22 @@ double lp_rowviol_act(const LpProb *L, const double *x) {
     for (int i = 0; i < m; i++) {
         if (L->rl[i] > -LP_INF) ea = fmax(ea, (L->rl[i] - ax[i]) / (1.0 + fabs(L->rl[i]) + an[i]));
         if (L->ru[i] < LP_INF) ea = fmax(ea, (ax[i] - L->ru[i]) / (1.0 + fabs(L->ru[i]) + an[i]));
+    }
+    if (getenv("BRISK_LPROWDBG")) {     /* (a diagnostic: the rows off by more than 1e-3 of their activity, the first ten, with their columns) */
+        int *Rp = xz(sizeof(int) * (m + 2)), shown = 0, nbad = 0;
+        for (int j = 0; j < n; j++) for (int p = L->Ap[j]; p < L->Ap[j + 1]; p++) Rp[L->Ai[p] + 1]++;
+        for (int i = 0; i < m; i++) {
+            const double v1 = L->rl[i] > -LP_INF ? (L->rl[i] - ax[i]) / (1.0 + fabs(L->rl[i]) + an[i]) : 0, v2 = L->ru[i] < LP_INF ? (ax[i] - L->ru[i]) / (1.0 + fabs(L->ru[i]) + an[i]) : 0;
+            if (fmax(v1, v2) <= 1e-3) continue;
+            nbad++;
+            if (shown++ >= 10) continue;
+            fprintf(stderr, "   [row %d: sides %.6g .. %.6g, activity %.6g (sum of |terms| %.3g), %d entries:", i, L->rl[i], L->ru[i], ax[i], an[i], Rp[i + 1]);
+            int k = 0;
+            for (int j = 0; j < n && k < 8; j++) for (int p = L->Ap[j]; p < L->Ap[j + 1]; p++) if (L->Ai[p] == i) { fprintf(stderr, " %g*x%d(%.4g in [%.4g, %.4g])", L->Ax[p], j, x[j], L->l[j], L->u[j]); k++; }
+            fprintf(stderr, "]\n");
+        }
+        fprintf(stderr, "   [%d rows off by more than 1e-3 of their activity]\n", nbad);
+        free(Rp);
     }
     free(ax); free(an);
     return ea;
@@ -2224,4 +1785,135 @@ static int cbf_read_core(const char *fname, SedumiProb *S, double *c0_out, int *
     }
     free(vgk); free(vgd); free(cgk); free(cgd); free(ai); free(aj); free(av); free(cobj); free(bcon); free(intv);
     return rc;
+}
+
+/* ---- (8 December 2026, ISSUES 978: the outside audit found certificates returned unchecked through the solution's fields,
+ * some of them wrong) the certificates of a problem in general form and its dual objective, on the data as given (lpio.h) */
+void lpg_from_lp(LpgForm *F, const LpProb *L) {
+    memset(F, 0, sizeof *F);
+    F->n = L->n; F->m = L->m; F->Ap = L->Ap; F->Ai = L->Ai; F->Ax = L->Ax; F->c = L->c;
+    F->rl = L->rl; F->ru = L->ru; F->xl = L->l; F->xu = L->u; F->sg = L->maxim ? -1 : 1; F->binf = 1e29;
+}
+static int lpg_fin(const LpgForm *F, const double *v, int k) { return v && fabs(v[k]) < F->binf; }
+/* how far scale * v restricted to a second-order cone (head first) or a rotated one (two heads first) is from the cone:
+ * max(0, |rest| - head), the rotated cone taken as the second-order cone of ((a + b) / sqrt 2, (a - b) / sqrt 2, rest) */
+static double lpg_cone_viol(const double *v, const int *idx, int len, int rot, double scale) {
+    double rho = 0, h;
+    for (int t = rot ? 2 : 1; t < len; t++) { const double a = scale * v[idx[t]]; rho += a * a; }
+    if (rot) {
+        const double a = scale * v[idx[0]], b = scale * v[idx[1]], d = (a - b) / sqrt(2.0);
+        h = (a + b) / sqrt(2.0); rho += d * d;
+    } else h = scale * v[idx[0]];
+    return fmax(0.0, sqrt(rho) - h);
+}
+int lpg_ray_check(const LpgForm *F, const double *d, double *viol) {
+    const int n = F->n, m = F->m;
+    if (viol) *viol = INFINITY;
+    if (!d) return 0;
+    double cd = 0;
+    for (int j = 0; j < n; j++) { if (!isfinite(d[j])) return 0; cd += F->c[j] * d[j]; }
+    cd *= F->sg;
+    if (!(cd < 0)) return 0;
+    const double s = -1.0 / cd;            /* (d normalized to sg c'd = -1) */
+    double v = 0;
+    double *r = brisk_try_calloc((size_t)m + 1, sizeof(double)), *ra = brisk_try_calloc((size_t)m + 1, sizeof(double));
+    if (!r || !ra) { free(r); free(ra); return 0; }
+    for (int j = 0; j < n; j++) {
+        const double dj = s * d[j];
+        if (lpg_fin(F, F->xl, j) && dj < 0) v = fmax(v, -dj);
+        if (lpg_fin(F, F->xu, j) && dj > 0) v = fmax(v, dj);
+        if (dj != 0) for (int p = F->Ap[j]; p < F->Ap[j + 1]; p++) { r[F->Ai[p]] += F->Ax[p] * dj; ra[F->Ai[p]] += fabs(F->Ax[p] * dj); }
+    }
+    for (int i = 0; i < m; i++) {
+        double e = 0;
+        if (lpg_fin(F, F->rl, i) && r[i] < 0) e = -r[i];
+        if (lpg_fin(F, F->ru, i) && r[i] > 0) e = r[i];
+        v = fmax(v, e / (1.0 + ra[i]));
+    }
+    free(r); free(ra);
+    if (F->Hp) {                           /* H d = 0 (H's lower triangle by columns) */
+        double *h = brisk_try_calloc((size_t)n + 1, sizeof(double)), *ha = brisk_try_calloc((size_t)n + 1, sizeof(double));
+        if (!h || !ha) { free(h); free(ha); return 0; }
+        for (int j = 0; j < n; j++) for (int p = F->Hp[j]; p < F->Hp[j + 1]; p++) {
+            const int i = F->Hi[p]; const double a = F->Hx[p];
+            h[i] += a * s * d[j]; ha[i] += fabs(a * s * d[j]);
+            if (i != j) { h[j] += a * s * d[i]; ha[j] += fabs(a * s * d[i]); }
+        }
+        for (int j = 0; j < n; j++) v = fmax(v, fabs(h[j]) / (1.0 + ha[j]));
+        free(h); free(ha);
+    }
+    for (int k = 0; k < F->nq; k++) v = fmax(v, lpg_cone_viol(d, F->qi + F->qp[k], F->qp[k + 1] - F->qp[k], 0, s));
+    for (int k = 0; k < F->nr; k++) v = fmax(v, lpg_cone_viol(d, F->ri + F->rp[k], F->rp[k + 1] - F->rp[k], 1, s));
+    if (viol) *viol = v;
+    return v <= 1e-6;
+}
+int lpg_farkas_check(const LpgForm *F, const double *y, const double *w, double *zout, double *viol) {
+    const int n = F->n, m = F->m;
+    if (viol) *viol = INFINITY;
+    if (!y) return 0;
+    for (int i = 0; i < m; i++) if (!isfinite(y[i])) return 0;
+    double *z = zout ? zout : malloc(sizeof(double) * ((size_t)n + 1)), *za = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
+    char *inc = brisk_try_calloc((size_t)n + 1, 1);       /* (1: a variable of a cone) */
+    if (!z || !za || !inc) { if (!zout) free(z); free(za); free(inc); return 0; }
+    for (int k = 0; k < F->nq; k++) for (int t = F->qp[k]; t < F->qp[k + 1]; t++) inc[F->qi[t]] = 1;
+    for (int k = 0; k < F->nr; k++) for (int t = F->rp[k]; t < F->rp[k + 1]; t++) inc[F->ri[t]] = 1;
+    for (int j = 0; j < n; j++) {
+        double a = 0, aa = 0;
+        for (int p = F->Ap[j]; p < F->Ap[j + 1]; p++) { a -= F->Ax[p] * y[F->Ai[p]]; aa += fabs(F->Ax[p] * y[F->Ai[p]]); }
+        z[j] = a; za[j] = aa;
+    }
+    /* the support value; a multiplier of the wrong sign (its bound absent) is a violation, its term dropped */
+    double sup = 0, vy = 0;
+    for (int i = 0; i < m; i++) {
+        if (y[i] > 0) { if (lpg_fin(F, F->rl, i)) sup += y[i] * F->rl[i]; else vy = fmax(vy, y[i]); }
+        else if (y[i] < 0) { if (lpg_fin(F, F->ru, i)) sup += y[i] * F->ru[i]; else vy = fmax(vy, -y[i]); }
+    }
+    for (int j = 0; j < n; j++) {
+        const double b = inc[j] ? (w ? w[j] : 0.0) : z[j];      /* (the part of z_j that belongs to x_j's bounds) */
+        if (b > 0 && lpg_fin(F, F->xl, j)) sup += b * F->xl[j];
+        else if (b < 0 && lpg_fin(F, F->xu, j)) sup += b * F->xu[j];
+    }
+    int ok = 0; double v = INFINITY;
+    if (sup > 0 && isfinite(sup)) {
+        const double s = 1.0 / sup;             /* (normalized to a support value of 1) */
+        v = s * vy;
+        for (int j = 0; j < n; j++) {
+            const double b = s * (inc[j] ? (w ? w[j] : 0.0) : z[j]); double e = 0;
+            if (b > 0 && !lpg_fin(F, F->xl, j)) e = b; else if (b < 0 && !lpg_fin(F, F->xu, j)) e = -b;
+            v = fmax(v, inc[j] ? e : e / (1.0 + s * za[j]));
+        }
+        if (F->nq || F->nr) {                   /* the cones' part z - w in the dual cone (both kinds are self-dual) */
+            double *sc = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
+            if (sc) {
+                for (int j = 0; j < n; j++) sc[j] = z[j] - (w && inc[j] ? w[j] : 0.0);
+                for (int k = 0; k < F->nq; k++) v = fmax(v, lpg_cone_viol(sc, F->qi + F->qp[k], F->qp[k + 1] - F->qp[k], 0, s));
+                for (int k = 0; k < F->nr; k++) v = fmax(v, lpg_cone_viol(sc, F->ri + F->rp[k], F->rp[k + 1] - F->rp[k], 1, s));
+                free(sc);
+            } else v = INFINITY;
+        }
+        ok = v <= 1e-6;
+    }
+    if (viol) *viol = v;
+    if (!zout) free(z);
+    free(za); free(inc);
+    return ok;
+}
+double lpg_dual_objective(const LpgForm *F, double c0, const double *y) {
+    const int n = F->n, m = F->m;
+    double d = c0;
+    for (int i = 0; i < m; i++) {
+        const double v = F->sg * y[i]; if (v == 0) continue;
+        const int hl = lpg_fin(F, F->rl, i), hu = lpg_fin(F, F->ru, i);
+        if (v > 0) { if (hl) d += y[i] * F->rl[i]; else if (hu) d += y[i] * F->ru[i]; }
+        else { if (hu) d += y[i] * F->ru[i]; else if (hl) d += y[i] * F->rl[i]; }
+    }
+    for (int j = 0; j < n; j++) {
+        double z = F->c[j];
+        for (int p = F->Ap[j]; p < F->Ap[j + 1]; p++) z -= F->Ax[p] * y[F->Ai[p]];
+        const double v = F->sg * z; if (v == 0) continue;
+        const int hl = lpg_fin(F, F->xl, j), hu = lpg_fin(F, F->xu, j);
+        if (v > 0) { if (hl) d += z * F->xl[j]; else if (hu) d += z * F->xu[j]; }
+        else { if (hu) d += z * F->xu[j]; else if (hl) d += z * F->xl[j]; }
+    }
+    return d;
 }

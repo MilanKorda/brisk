@@ -704,7 +704,6 @@ int bound_certify(const PSOrig *O, int side, double **X, const double *y, int na
                 copy_blocks(O, Xap, XA[a]);
                 scaled_step(O, Xap, 0);
                 project_p(O, G, Xap);
-                if (getenv("BRISK_BOUNDDBG")) printf("   [bound anchor %d/%d: lambda_min rel %.2e, <C,X> %.10e]\n", a, na, lam_rel(O, Xap, work), opA(O, Xap, tmp));
                 if (margin_ok(O, Xap, margin, work)) {
                     theta = bisect_theta(O, Xp, Xap, margin, T, work);
                     blend(O, Xp, Xp, Xap, theta);
@@ -749,9 +748,8 @@ int bound_certify(const PSOrig *O, int side, double **X, const double *y, int na
                         const int n = abs(O->bs[k]);
                         for (int i = 0; i < n; i++) { if (O->bs[k] < 0) Xr[k][i] += eps; else Xr[k][i + (size_t)i * n] += eps; }
                     }
-                    if (!scaled_step(O, Xr, 0)) { if (getenv("BRISK_BOUNDDBG")) printf("   [bound eps %.2e: scaled step not possible]\n", eps); break; }
+                    if (!scaled_step(O, Xr, 0)) { break; }
                     project_p(O, G, Xr);
-                    if (getenv("BRISK_BOUNDDBG")) printf("   [bound eps %.2e: lambda_min rel %.2e, <C,X> %.10e]\n", eps, lam_rel(O, Xr, work), opA(O, Xr, tmp));
                     if (margin_ok(O, Xr, margin, work)) { copy_blocks(O, Xp, Xr); done = 1; theta = eps; how = "shifted by eps I and stepped back onto A(X) = b"; }
                 }
                 bound_free_blocks(Xr, O->nblk);
@@ -846,7 +844,6 @@ int bound_certify(const PSOrig *O, int side, double **X, const double *y, int na
                     if (!scaled_step_d(O, yt, Z, delta, 0)) break;
                     if (np > 0) project_pairs(O, np, P1, PK, yt);
                     build_Z(O, yt, T);
-                    if (getenv("BRISK_BOUNDDBG")) { double by = 0; for (int i = 0; i < O->m; i++) by += O->b[i] * yt[i]; printf("   [bound d delta %.2e: lambda_min rel %.2e, b'y %.10e]\n", delta, lam_rel(O, T, work), by); }
                     if (margin_ok(O, T, margin, work)) { memcpy(yc, yt, sizeof(double) * O->m); copy_blocks(O, Z, T); done = 1; theta = delta; how = "Z + delta I and the barrier-metric y-step back"; }
                 }
                 free(yt);
@@ -876,3 +873,7 @@ int bound_certify(const PSOrig *O, int side, double **X, const double *y, int na
     free(tmp); free(work);
     return 1;
 }
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the mask of a call
+ * cleared, as the call's end leaves it (its blocks are the aborted solve's: the registry frees them) */
+void bound_abort_reset(void) { g_pairmask = NULL; }

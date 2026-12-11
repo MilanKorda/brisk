@@ -10,7 +10,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************
 * This function performs an edge-based FM refinement
 **************************************************************************/
@@ -21,7 +20,6 @@ void FM_2WayRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t niter)
   else
     FM_Mc2WayCutRefine(ctrl, graph, ntpwgts, niter);
 }
-
 
 /*************************************************************************/
 /*! This function performs a cut-focused FM refinement */
@@ -154,7 +152,6 @@ void FM_2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t niter
 
     }
 
-
     /****************************************************************
     * Roll back computations
     *****************************************************************/
@@ -200,7 +197,6 @@ void FM_2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t niter
   WCOREPOP;
 }
 
-
 /*************************************************************************/
 /*! This function performs a cut-focused multi-constraint FM refinement */
 /*************************************************************************/
@@ -242,7 +238,6 @@ void FM_Mc2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t nit
 
   limit = gk_min(gk_max(0.01*nvtxs, 25), 150);
 
-
   /* Determine a fudge factor to allow the refinement routines to get out 
      of tight balancing constraints. */
   ffactor = .5/gk_max(20, nvtxs);
@@ -263,7 +258,6 @@ void FM_Mc2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t nit
   origbal = ComputeLoadImbalanceDiffVec(graph, 2, ctrl->pijbm, ctrl->ubfactors, ubfactors);
   for (i=0; i<ncon; i++) 
     ubfactors[i] = (ubfactors[i] > 0 ? ctrl->ubfactors[i]+ubfactors[i] : ctrl->ubfactors[i]);
-
 
   IFSET(ctrl->dbglvl, METIS_DBG_REFINE, 
       Print2WayRefineStats(ctrl, graph, ntpwgts, origbal, -2));
@@ -337,7 +331,6 @@ void FM_Mc2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t nit
             minbal, ComputeLoadImbalance(graph, 2, ctrl->pijbm), newbal);
       }
 
-
       /**************************************************************
       * Update the id[i]/ed[i] values of the affected nodes
       ***************************************************************/
@@ -383,7 +376,6 @@ void FM_Mc2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t nit
       }
 
     }
-
 
     /****************************************************************
     * Roll back computations
@@ -431,7 +423,6 @@ void FM_Mc2WayCutRefine(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts, idx_t nit
   WCOREPOP;
 }
 
-
 /*************************************************************************/
 /*! This function selects the partition number and the queue from which
     we will move vertices out. */
@@ -461,7 +452,6 @@ void SelectQueue(graph_t *graph, real_t *pijbm, real_t *ubfactors,
       }
     }
   }
-
 
   if (*from != -1) {
     /* in case the desired queue is empty, select a queue from the same side */
@@ -507,7 +497,6 @@ void SelectQueue(graph_t *graph, real_t *pijbm, real_t *ubfactors,
     */
   }
 }
-
 
 /*************************************************************************/
 /*! Prints statistics about the refinement */

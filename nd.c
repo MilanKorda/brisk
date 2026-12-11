@@ -23,6 +23,83 @@
 #include <math.h>
 #include <time.h>
 #include "amd/amd.h"
+#include <unistd.h>
+#include <sys/resource.h>
+/* (1 December 2026) every allocation of this file is checked, where one that failed wrote through the null pointer before
+ * (thk_48 of Mittelmann's LPopt set, LP: the dissection of the 6.4 million rows of the interior-point method's normal
+ * equations, beside the simplex method, under a 14 GB limit; a segmentation fault in nd_rec). nd_order_w declines
+ * beforehand when its graphs would not fit (nd_fits).
+ * (2 December 2026, ISSUES 975) a failed allocation no longer ends the process (a library's host would end with it): every
+ * block of this file is kept in a list of the calling thread, and the failure returns to nd_order_w, which frees the
+ * list and reports "no order" (1), as at its work budget; the caller keeps its other order. BRISK_NDFAULT=k (a test): the
+ * k-th allocation of each call fails */
+#include <setjmp.h>
+#if defined(BRISK_LIBRARY)
+/* (8 December 2026, ISSUES 978) in the library a fatal error returns to the caller (brisk_exit, main.c), as in the sources
+ * that include brisk.h: exit() here ended the host process */
+void brisk_exit(int code) __attribute__((noreturn));
+#define exit(c) brisk_exit(c)
+#endif
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library) */
+/* (8 December 2026, ISSUES 978) the blocks of this file are the C library's own, outside the registry: the file keeps them in
+ * its list and frees them on its own when one fails (nd_order_w returns "no order"); a failure turned into the end of the
+ * solve (the registry's rule for the other sources) left the list and the call's flag set, and every later order of the
+ * thread was refused */
+typedef struct NdBlk { struct NdBlk *prev, *next; } NdBlk;      /* (before each block: 16 bytes, the block stays aligned) */
+static _Thread_local NdBlk *g_nd_blk = NULL; static _Thread_local jmp_buf g_nd_jmp; static _Thread_local int g_nd_jmp_on = 0;
+static _Thread_local long g_nd_nalloc = 0;
+static long nd_fault_at(void) { static long k = -2; if (k == -2) { const char *e_ = getenv("BRISK_NDFAULT"); k = e_ ? atol(e_) : -1; } return k; }
+static void nd_oom(void) {
+    if (g_nd_jmp_on) longjmp(g_nd_jmp, 1);
+    fprintf(stderr, "brisk: out of memory (the nested dissection ordering)\n"); exit(1);     /* (not reached: every allocation is made inside nd_order_w) */
+}
+static void *nd_link(NdBlk *b) { b->prev = NULL; b->next = g_nd_blk; if (g_nd_blk) g_nd_blk->prev = b; g_nd_blk = b; return b + 1; }
+static void nd_unlink(NdBlk *b) { if (b->prev) b->prev->next = b->next; else g_nd_blk = b->next; if (b->next) b->next->prev = b->prev; }
+static void *nd_m(size_t n) {
+    NdBlk *b = ++g_nd_nalloc == nd_fault_at() ? NULL : (malloc)(sizeof(NdBlk) + (n ? n : 1));
+    if (!b) nd_oom();
+    return nd_link(b);
+}
+static void *nd_z(size_t a, size_t b_) {
+    const size_t n = a && b_ ? a * b_ : 1;
+    NdBlk *b = (a && b_ && n / a != b_) || ++g_nd_nalloc == nd_fault_at() ? NULL : (calloc)(1, sizeof(NdBlk) + n);
+    if (!b) nd_oom();
+    return nd_link(b);
+}
+static void *nd_r(void *q, size_t n) {
+    if (!q) return nd_m(n);
+    NdBlk *b = (NdBlk *)q - 1; nd_unlink(b);
+    NdBlk *b2 = ++g_nd_nalloc == nd_fault_at() ? NULL : (realloc)(b, sizeof(NdBlk) + (n ? n : 1));
+    if (!b2) { nd_link(b); nd_oom(); }
+    return nd_link(b2);
+}
+static void nd_f(void *q) { if (!q) return; NdBlk *b = (NdBlk *)q - 1; nd_unlink(b); (free)(b); }
+static void nd_free_all(void) { while (g_nd_blk) { NdBlk *b = g_nd_blk; g_nd_blk = b->next; (free)(b); } }
+#undef malloc
+#undef calloc
+#undef realloc
+#undef free
+#define malloc(n) nd_m(n)
+#define calloc(a, b) nd_z(a, b)
+#define realloc(q, n) nd_r(q, n)
+#define free(q) nd_f(q)
+/* the dissection's own graphs fit in the memory the process has left: at their peak they take about 24 bytes for each entry
+ * of the adjacency lists and 64 for each vertex (the copy with the weights, the copy without the hubs or the two sides', the
+ * coarser levels and their maps); the memory left is the address-space limit when it is the binding one, else the physical
+ * memory, less what the process holds (Linux's /proc/self/statm; elsewhere nothing is counted and the answer is yes). Three
+ * quarters of it at most: the rest is for the jobs that run beside the caller. BRISK_NDMEMDBG=1: the numbers on stderr */
+static int nd_fits(int n, long nz) {
+    double mem = (double)sysconf(_SC_PHYS_PAGES) * (double)sysconf(_SC_PAGESIZE); int aslim = 0;
+    struct rlimit rl; if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && (double)rl.rlim_cur < mem) { mem = (double)rl.rlim_cur; aslim = 1; }
+    if (!(mem > 0)) return 1;
+    long sz = 0, rs = 0; FILE *f_ = fopen("/proc/self/statm", "r");
+    if (!f_) return 1;
+    if (fscanf(f_, "%ld %ld", &sz, &rs) != 2) sz = rs = 0;
+    fclose(f_);
+    const double used = (double)(aslim ? sz : rs) * (double)sysconf(_SC_PAGESIZE), need = 24.0 * (double)nz + 64.0 * (double)n;
+    if (getenv("BRISK_NDMEMDBG")) fprintf(stderr, "   [nested dissection: %d vertices, %ld entries, about %.2f GB; memory %.2f GB, in use %.2f GB (%s)]\n", n, nz, need / 1e9, mem / 1e9, used / 1e9, aslim ? "address space" : "resident");
+    return need <= 0.75 * (mem - used);
+}
 
 typedef struct { int n; int *xadj, *adj, *ew, *vw; long tvw; } Gr;
 
@@ -32,9 +109,9 @@ typedef struct { int n; int *xadj, *adj, *ew, *vw; long tvw; } Gr;
  * refinements' passes, the vertex cover, the leaves' AMD), so the order is the same on every run and at any load; the
  * clock made it depend on the host and on the other threads (triptim1, LP: factors of 7.8 and 14.1 million entries from
  * one run to the next). The caller's seconds are converted at ND_RATE units a second; thread-local, since orderings run
- * on several threads at once. BRISK_NDCLOCK=1: the wall clock as before. */
+ * on several threads at once. */
 #define ND_RATE 2e8
-static _Thread_local double g_nd_wdead = 0, g_nd_work = 0, g_nd_dead = 0; static _Thread_local int g_nd_abort = 0;
+static _Thread_local double g_nd_wdead = 0, g_nd_work = 0; static _Thread_local int g_nd_abort = 0;
 /* (24 October 2026, the night) the flops of the order the dissection must beat (AMD's), for the bounds on its first
  * bisection (bisect, nd_rec); 0: none. g_nd_first: the first bisection not yet made; g_nd_top: the vertices already put
  * last above it (hubs) */
@@ -49,13 +126,12 @@ static int nd_first_hopeless(double s, double small) {
     return st * st * st / 3.0 > g_nd_target;
 }
 static double nd_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
-static int nd_clock(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_NDCLOCK"); c = e && atoi(e) == 1; } return c; }
 void nd_set_deadline(double seconds) {
-    g_nd_wdead = seconds > 0 ? g_nd_work + seconds * ND_RATE : 0; g_nd_dead = seconds > 0 ? nd_now() + seconds : 0; g_nd_abort = 0;
+    g_nd_wdead = seconds > 0 ? g_nd_work + seconds * ND_RATE : 0; g_nd_abort = 0;
 }
 double nd_work_count(void) { return g_nd_work; }
 double nd_work_rate(void) { return ND_RATE; }
-static int nd_past(void) { return nd_clock() ? (g_nd_dead > 0 && nd_now() > g_nd_dead) : (g_nd_wdead > 0 && g_nd_work > g_nd_wdead); }
+static int nd_past(void) { return g_nd_wdead > 0 && g_nd_work > g_nd_wdead; }
 /* (22 October 2026, the SOCP developer, for the QP method) a budget of work set by the caller (sparsechol.c, when the
  * QP method sets the ordering's budget): the vertices and edges the coarsening and the refinement passes go through,
  * counted as on its branch (ND_WORK), so that the QP method's orders are those it was measured with; 0: none. Merged on
@@ -152,32 +228,10 @@ static int coarsen(const Gr *g, Gr *c, int *cmap, long maxvw) {
     return 0;
 }
 
-/* a binary max-heap of (gain, vertex) with lazy deletion */
-typedef struct { int *g, *v; int n, cap; } Heap;
-static void hpush(Heap *h, int gain, int v) {
-    if (h->n == h->cap) { h->cap = 2 * h->cap + 64; h->g = realloc(h->g, sizeof(int) * h->cap); h->v = realloc(h->v, sizeof(int) * h->cap); }
-    int i = h->n++;
-    while (i > 0) { const int p = (i - 1) >> 1; if (h->g[p] >= gain) break; h->g[i] = h->g[p]; h->v[i] = h->v[p]; i = p; }
-    h->g[i] = gain; h->v[i] = v;
-}
-static void hpop(Heap *h) {
-    const int gain = h->g[--h->n], v = h->v[h->n];
-    int i = 0;
-    for (;;) {
-        int c = 2 * i + 1;
-        if (c >= h->n) break;
-        if (c + 1 < h->n && h->g[c + 1] > h->g[c]) c++;
-        if (h->g[c] <= gain) break;
-        h->g[i] = h->g[c]; h->v[i] = h->v[c]; i = c;
-    }
-    h->g[i] = gain; h->v[i] = v;
-}
-
 /* (24 October 2026) the same heap indexed by vertex: a vertex is in it at most once and a new gain updates its entry in
  * place, where the plain heap took a new entry and left the old one to be popped as stale (a vertex pushed once for every
  * neighbour that moved: on rail01, LP, 14 million pops in the analysis, a sixth of its time). The choices are those of
- * the plain heap up to the order among equal gains. BRISK_NDIHEAP=0: the plain heap */
-static int nd_iheap(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_NDIHEAP"); c = !(e && atoi(e) == 0); } return c; }
+ * the plain heap up to the order among equal gains. */
 typedef struct { int *g, *v, *pos; int n, cap; } IHeap;
 static void ih_init(IHeap *h, int nv) { h->g = h->v = NULL; h->n = h->cap = 0; h->pos = malloc(sizeof(int) * ((size_t)nv + 1)); for (int i = 0; i < nv; i++) h->pos[i] = -1; }
 static void ih_free(IHeap *h) { free(h->g); free(h->v); free(h->pos); }
@@ -210,16 +264,16 @@ static void ih_pop(IHeap *h) {
     h->g[0] = h->g[h->n]; h->v[0] = h->v[h->n]; h->pos[h->v[0]] = 0; ih_down(h, 0);
 }
 
-/* the heap of the refinements: indexed or plain (nd_iheap) */
-typedef struct { Heap h; IHeap ih; int idx; } PQ;
-static void pq_init(PQ *q, int nv) { q->idx = nd_iheap(); q->h.g = q->h.v = NULL; q->h.n = q->h.cap = 0; if (q->idx) ih_init(&q->ih, nv); }
-static void pq_free(PQ *q) { if (q->idx) ih_free(&q->ih); else { free(q->h.g); free(q->h.v); } }
-static void pq_clear(PQ *q) { if (q->idx) ih_clear(&q->ih); else q->h.n = 0; }
-static inline int pq_n(const PQ *q) { return q->idx ? q->ih.n : q->h.n; }
-static inline int pq_v(const PQ *q) { return q->idx ? q->ih.v[0] : q->h.v[0]; }
-static inline int pq_g(const PQ *q) { return q->idx ? q->ih.g[0] : q->h.g[0]; }
-static inline void pq_push(PQ *q, int gain, int v) { if (q->idx) ih_set(&q->ih, gain, v); else hpush(&q->h, gain, v); }
-static inline void pq_pop(PQ *q) { if (q->idx) ih_pop(&q->ih); else hpop(&q->h); }
+/* the heap of the refinements (the indexed heap) */
+typedef struct { IHeap ih; } PQ;
+static void pq_init(PQ *q, int nv) { ih_init(&q->ih, nv); }
+static void pq_free(PQ *q) { ih_free(&q->ih); }
+static void pq_clear(PQ *q) { ih_clear(&q->ih); }
+static inline int pq_n(const PQ *q) { return q->ih.n; }
+static inline int pq_v(const PQ *q) { return q->ih.v[0]; }
+static inline int pq_g(const PQ *q) { return q->ih.g[0]; }
+static inline void pq_push(PQ *q, int gain, int v) { ih_set(&q->ih, gain, v); }
+static inline void pq_pop(PQ *q) { ih_pop(&q->ih); }
 
 /* refinement of the bisection part[] (0/1); returns the cut */
 static long refine(const Gr *g, char *part, long maxside, int npass) {
@@ -244,10 +298,7 @@ static long refine(const Gr *g, char *part, long maxside, int npass) {
         const int ok0 = w[0] <= maxside && w[1] <= maxside;
         long best = ok0 ? cut : LONG_MAX, cur = cut, bestimb = labs(w[0] - w[1]);
         int nm = 0, bestk = 0, bad = 0;
-        /* (27 October 2026, the SOCP developer, a test: BRISK_NDFMLIM=1) METIS's limit of moves without gain in a two-way pass,
-         * min(max(boundary / 100, 15), 100), against 100 + n / 50 (20,100 on a graph of a million vertices) */
-        static int fmlim = -1; if (fmlim < 0) { const char *e_ = getenv("BRISK_NDFMLIM"); fmlim = e_ ? atoi(e_) : 0; }
-        const int limit = fmlim == 1 ? (nbnd / 100 < 15 ? 15 : nbnd / 100 > 100 ? 100 : nbnd / 100) : 100 + n / 50;
+        const int limit = 100 + n / 50;
         while (bad < limit) {
             /* the side to move from: the one over its limit, else the better gain */
             int side = -1;
@@ -413,28 +464,9 @@ static int bisect(const Gr *g0, char *part0, int mode) {
     return g_nd_abort ? 1 : 0;
 }
 
-/* maximum matching in the bipartite graph of the cut edges (Kuhn's augmenting paths) */
-static _Thread_local const volatile int *g_nd_stopf;
-static int aug(int a, const Gr *g, const char *part, const int *bidx, int *mb, int *seen, int stamp, const int *alist) {
-    if (g_nd_sstop || (g_nd_stopf && *g_nd_stopf)) return 0;     /* (28 October 2026: stopped by the caller; the loop below then gives up) */
-    const int v = alist[a];
-    /* (24 October 2026, the night: the edges each search goes over counted in the work: uncounted, the matching of a set
-     * covering's dense cut, most of its dissection's time, ran past the budget: lp_setcover_8k, LP, 4.3e8 units counted in
-     * 15.7 s) */
-    for (int p = g->xadj[v]; p < g->xadj[v + 1]; p++) {
-        g_nd_work += 1.0;
-        const int u = g->adj[p];
-        if (part[u] == part[v]) continue;
-        const int b = bidx[u];
-        if (seen[b] == stamp) continue;
-        seen[b] = stamp;
-        if (mb[b] < 0 || aug(mb[b], g, part, bidx, mb, seen, stamp, alist)) { mb[b] = a; return 1; }
-    }
-    return 0;
-}
-/* (28 October 2026, on trial: BRISK_NDHK=1) a maximum matching of the cut edges by Hopcroft and Karp (1973): in each phase
+/* (28 October 2026) a maximum matching of the cut edges by Hopcroft and Karp (1973): in each phase
  * a breadth-first layering from the unmatched A vertices, then depth-first searches along the layers for shortest
- * augmenting paths, O(E sqrt(V)) in all, where the search of aug above, one per A vertex, is O(V E): it was most of
+ * augmenting paths, O(E sqrt(V)) in all, where Kuhn's search, one per A vertex, is O(V E): it was most of
  * satellites2-25's 10.8 s analysis (LP). Iterative (no recursion depth); the same counted work and stop. mb[b]: the A
  * vertex matched to b, or -1. Returns 1 when stopped or past the budget */
 static int hk_match(const Gr *g, const char *part, const int *bidx, const int *alist, int na, int nb, int *mb) {
@@ -507,31 +539,13 @@ static void vertex_cover(const Gr *g, const char *part, char *sep) {
         if (!b) continue;
         if (part[v] == 0) { bidx[v] = na; alist[na++] = v; } else { bidx[v] = nb; blist[nb++] = v; }
     }
-    int *mb = malloc(sizeof(int) * (nb + 1)), *seen = calloc((size_t)nb + 1, sizeof(int)), *ma = malloc(sizeof(int) * (na + 1));
+    int *mb = malloc(sizeof(int) * (nb + 1)), *ma = malloc(sizeof(int) * (na + 1));
     for (int b = 0; b < nb; b++) mb[b] = -1;
-    static int hk = -1; if (hk < 0) { const char *e = getenv("BRISK_NDHK"); hk = !(e && atoi(e) == 0); }   /* (on by default since 9 November 2026; BRISK_NDHK=0: Kuhn's search) */
-    if (hk) {
-        if (hk_match(g, part, bidx, alist, na, nb, mb)) {      /* (past the budget, or stopped: the smaller side) */
-            g_nd_abort = 1;
-            if (na <= nb) for (int a2 = 0; a2 < na; a2++) sep[alist[a2]] = 1; else for (int b = 0; b < nb; b++) sep[blist[b]] = 1;
-            free(bidx); free(alist); free(blist); free(mb); free(seen); free(ma);
-            return;
-        }
-    } else {
-    if (na > 20000) {                               /* (deep recursion: the smaller side instead) */
-        if (na <= nb) for (int a = 0; a < na; a++) sep[alist[a]] = 1; else for (int b = 0; b < nb; b++) sep[blist[b]] = 1;
-        free(bidx); free(alist); free(blist); free(mb); free(seen); free(ma);
+    if (hk_match(g, part, bidx, alist, na, nb, mb)) {      /* (past the budget, or stopped: the smaller side) */
+        g_nd_abort = 1;
+        if (na <= nb) for (int a2 = 0; a2 < na; a2++) sep[alist[a2]] = 1; else for (int b = 0; b < nb; b++) sep[blist[b]] = 1;
+        free(bidx); free(alist); free(blist); free(mb); free(ma);
         return;
-    }
-    for (int a = 0; a < na; a++) {
-        if (((a & 31) == 0 || g_nd_sstop || (g_nd_stopf && *g_nd_stopf)) && nd_over()) {      /* (past the time budget, or stopped: the smaller side) */
-            g_nd_abort = 1;
-            if (na <= nb) for (int a2 = 0; a2 < na; a2++) sep[alist[a2]] = 1; else for (int b = 0; b < nb; b++) sep[blist[b]] = 1;
-            free(bidx); free(alist); free(blist); free(mb); free(seen); free(ma);
-            return;
-        }
-        aug(a, g, part, bidx, mb, seen, a + 1, alist);
-    }
     }
     for (int a = 0; a < na; a++) ma[a] = -1;
     for (int b = 0; b < nb; b++) if (mb[b] >= 0) ma[mb[b]] = b;
@@ -552,7 +566,7 @@ static void vertex_cover(const Gr *g, const char *part, char *sep) {
     }
     for (int a = 0; a < na; a++) if (!za[a]) sep[alist[a]] = 1;
     for (int b = 0; b < nb; b++) if (zb[b]) sep[blist[b]] = 1;
-    free(bidx); free(alist); free(blist); free(mb); free(seen); free(ma); free(za); free(zb); free(st);
+    free(bidx); free(alist); free(blist); free(mb); free(ma); free(za); free(zb); free(st);
 }
 
 /* refinement of the vertex separator: st[v] = 0, 1 (the sides) or 2 (separator). A separator
@@ -581,7 +595,7 @@ static inline void nd_setst(const Gr *g, char *st, int *pw, int v, int s) {
  * back to the smallest separator it passed (ties: the better balance); the end when two passes in a row gain nothing.
  * The two-sided refinement below locks a vertex once moved, so a separator shifts by about one layer a pass. Over 14 LP
  * normal equations 0.663 -> 0.623 of AMD's flops in the geometric mean (dfl001 7.8e8 -> 5.0e8, rail01 1.07e10 -> 9.1e9,
- * s250r10 1.21e9 -> 9.8e8), the order no slower. BRISK_NDREF=0: the two-sided refinement (experiments). */
+ * s250r10 1.21e9 -> 9.8e8), the order no slower. */
 static void node_refine1(const Gr *g, char *st, int niter) {
     const int n = g->n;
     g_nd_work += (double)(niter + 1) * (g->xadj[n] + n);
@@ -610,7 +624,7 @@ static void node_refine1(const Gr *g, char *st, int niter) {
             const int v = pq_v(&H);
             if (st[v] != 2) { pq_pop(&H); continue; }
             const int gn = g->vw[v] - pw[2 * v + other];
-            if (gn != pq_g(&H)) { if (H.idx) pq_push(&H, gn, v); else { pq_pop(&H); pq_push(&H, gn, v); } continue; }
+            if (gn != pq_g(&H)) { pq_push(&H, gn, v); continue; }
             if (w[to] + g->vw[v] > maxside) break;
             pq_pop(&H);
             nd_setst(g, st, pw, v, to); w[2] -= g->vw[v]; w[to] += g->vw[v];
@@ -639,77 +653,8 @@ static void node_refine1(const Gr *g, char *st, int niter) {
     }
     free(pw); free(mv); free(mp); free(pulled); pq_free(&H);
 }
-static void node_refine2(const Gr *g, char *st, int npass);
-static int nd_nodesep(void);
 static void node_refine(const Gr *g, char *st, int npass) {
-    static int r1 = -1; if (r1 < 0) { const char *e = getenv("BRISK_NDREF"); r1 = !(e && atoi(e) == 0); }
-    if (r1) { node_refine1(g, st, 10); if (nd_nodesep()) node_refine2(g, st, npass); } else node_refine2(g, st, npass);
-}
-static void node_refine2(const Gr *g, char *st, int npass) {
-    const int n = g->n;
-    g_nd_work += (double)(npass + 1) * (g->xadj[n] + n);
-    ND_WORK((double)npass * (n + g->xadj[n]));
-    int *pw = calloc(2 * (size_t)n + 2, sizeof(int));
-    for (int v = 0; v < n; v++)
-        for (int p = g->xadj[v]; p < g->xadj[v + 1]; p++) { const int u = g->adj[p]; if (st[u] < 2) pw[2 * v + st[u]] += g->vw[u]; }
-    char *lock = malloc((size_t)n + 1);
-    int *mv = malloc(sizeof(int) * (n + 1)), *ms = malloc(sizeof(int) * (n + 1)), *mp = malloc(sizeof(int) * (n + 2));
-    int *pulled = NULL, npl = 0, plcap = 0;
-    Heap H[2] = { { NULL, NULL, 0, 0 }, { NULL, NULL, 0, 0 } };
-    long w[3] = { 0, 0, 0 };
-    for (int v = 0; v < n; v++) w[(int)st[v]] += g->vw[v];
-    const long maxside = (long)(0.62 * (double)g->tvw) + 1;
-    for (int pass = 0; pass < npass; pass++) {
-        memset(lock, 0, (size_t)n);
-        H[0].n = H[1].n = 0; npl = 0;
-        for (int v = 0; v < n; v++) if (st[v] == 2) { hpush(&H[0], node_gain(g, pw, v, 0), v); hpush(&H[1], node_gain(g, pw, v, 1), v); }
-        long cur = w[2], best = w[2];
-        int nm = 0, bestk = 0, bad = 0;
-        const int limit = 60 + n / 100;
-        while (bad < limit) {
-            for (int s = 0; s < 2; s++)
-                while (H[s].n > 0) {
-                    const int v = H[s].v[0];
-                    if (st[v] != 2 || lock[v]) { hpop(&H[s]); continue; }
-                    const int gn = node_gain(g, pw, v, s);
-                    if (gn != H[s].g[0]) { hpop(&H[s]); hpush(&H[s], gn, v); continue; }
-                    break;
-                }
-            int side = -1;
-            if (H[0].n > 0 && H[1].n > 0) side = H[0].g[0] > H[1].g[0] ? 0 : H[0].g[0] < H[1].g[0] ? 1 : (w[0] <= w[1] ? 0 : 1);
-            else if (H[0].n > 0) side = 0;
-            else if (H[1].n > 0) side = 1;
-            if (side < 0) break;
-            /* the lighter side when the better one is full */
-            if (w[side] + g->vw[H[side].v[0]] > maxside) { if (H[1 - side].n > 0 && w[1 - side] + g->vw[H[1 - side].v[0]] <= maxside) side = 1 - side; else break; }
-            const int v = H[side].v[0], gain = H[side].g[0];
-            hpop(&H[side]);
-            nd_setst(g, st, pw, v, side); lock[v] = 1; w[2] -= g->vw[v]; w[side] += g->vw[v];
-            mv[nm] = v; ms[nm] = side; mp[nm] = npl;
-            for (int p = g->xadj[v]; p < g->xadj[v + 1]; p++) {
-                const int u = g->adj[p];
-                if (st[u] != 1 - side) continue;
-                nd_setst(g, st, pw, u, 2); w[1 - side] -= g->vw[u]; w[2] += g->vw[u];
-                if (npl == plcap) { plcap = 2 * plcap + 256; pulled = realloc(pulled, sizeof(int) * plcap); }
-                pulled[npl++] = u;
-                if (!lock[u]) { hpush(&H[0], node_gain(g, pw, u, 0), u); hpush(&H[1], node_gain(g, pw, u, 1), u); }
-                /* the separator neighbours of u no longer draw it in when they go to the side of v */
-                for (int q = g->xadj[u]; q < g->xadj[u + 1]; q++) { const int x = g->adj[q]; if (st[x] == 2 && !lock[x] && x != u) hpush(&H[side], node_gain(g, pw, x, side), x); }
-            }
-            /* the separator neighbours of v can now go to its side for less */
-            for (int p = g->xadj[v]; p < g->xadj[v + 1]; p++) { const int u = g->adj[p]; if (st[u] == 2 && !lock[u]) hpush(&H[side], node_gain(g, pw, u, side), u); }
-            nm++; mp[nm] = npl;
-            cur -= gain;
-            if (cur < best || (cur == best && labs(w[0] - w[1]) < 0)) { best = cur; bestk = nm; bad = 0; } else bad++;
-        }
-        for (int k = nm - 1; k >= bestk; k--) {
-            const int v = mv[k], side = ms[k];
-            for (int q = mp[k]; q < mp[k + 1]; q++) { const int u = pulled[q]; nd_setst(g, st, pw, u, 1 - side); w[1 - side] += g->vw[u]; w[2] -= g->vw[u]; }
-            nd_setst(g, st, pw, v, 2); w[side] -= g->vw[v]; w[2] += g->vw[v];
-        }
-        if (bestk == 0) break;
-    }
-    free(pw); free(lock); free(mv); free(ms); free(mp); free(pulled); free(H[0].g); free(H[0].v); free(H[1].g); free(H[1].v);
+    node_refine1(g, st, 10);
 }
 
 /* AMD on the graph g; its vertices' original names in name[]; appended to perm at *np */
@@ -800,76 +745,6 @@ void nd_set_target(double flops) { g_nd_target = flops; }
 /* (20 October 2026, LP/SOCP) the number of bisections per level and the leaf size, set by a caller for one order (-1: the
  * defaults, 4 or 2 and 200, or BRISK_NDTRY / BRISK_NDLEAF); the cone solver's full system takes one try and leaves of
  * 5,000: the prism's order in 0.9 s instead of 10 s at 0.63 of AMD's work instead of 0.43 */
-/* (7 November 2026, BRISK_NDNODESEP=1; 0, the default: off) the separators of a graph whose vertices have very unequal degrees.
- * ofi (LP): its normal equations (104,800 rows, median degree 7, largest 47,470) without the 256 longest columns: the edge
- * bisection (mode 0) gave a first separator of 831 vertices (421 to 950 over sixteen tries), the bisection that refines the
- * vertex separator at every level (mode 1) 28 to 40 (METIS: at most 50). The edge bisection is tried first, and the rule
- * that makes another try only where the separator's dense block is worth a try's work stopped after it: the second kind
- * was never tried there, and the order cost 4.7e9 flops (AMD 2.09e9, METIS 9.3e8, Gurobi's nested dissection 7.96e8).
- * An edge cut is the wrong measure where a vertex of high degree joins the two sides: cutting its edges costs thousands,
- * putting it into the separator one. With the switch: (1) both kinds are tried before that rule may stop the tries (each
- * wins on other graphs: set coverings and meshes by the edge bisection), the smaller separator kept as before; (2) each
- * level's refinement of the separator adds the two-sided pass after the one-sided ones (METIS refines its separators by
- * moves from both sides; on ofi's full pattern the first separator 397 -> 196, METIS's about 195). ofi without its 256
- * longest columns: 4.7e9 -> 1.06e9 flops. */
-static int nd_nodesep(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_NDNODESEP"); c = e ? atoi(e) : 0; } return c; }
-/* (7 November 2026, BRISK_NDSUBAMD=1, an experiment; 0: off) each dissected subgraph's order against AMD's order of the same
- * subgraph, by the factorization's flops on that subgraph (the elimination tree and the column counts by the row subtrees);
- * the cheaper kept. Where a region is a union of large cliques (an LP's long columns, each a clique of its rows) no small
- * separator exists, and the separators stacked along a branch fill into one dense block: ofi (LP, full pattern), one branch
- * with separators of 196, 328, 672, 308, 645, 371, 196 and 169 vertices on subgraphs of 63,142 down to 2,044 vertices
- * (about 2,600^3/3 = 5.9e9 flops); with both switches ofi 2.06e9 flops (AMD 2.53e9, METIS 1.7e9-1.8e9), without its 256
- * longest columns 9.3e8. Its work (an AMD order and two counts per subgraph) passes the dissection's budget in the LP
- * method's analysis (mzzv11, sing17: the order lost), hence off. g_nd_loc: a caller's vertex's position in the subgraph */
-static _Thread_local int *g_nd_loc = NULL;
-static int nd_subamd(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_NDSUBAMD"); c = e ? atoi(e) : 0; } return c; }
-static double gr_order_flops(const Gr *g, const int *ord) {
-    const int n = g->n;
-    int *inv = malloc(sizeof(int) * (n + 1)), *par = malloc(sizeof(int) * (n + 1)), *anc = malloc(sizeof(int) * (n + 1)), *mark = malloc(sizeof(int) * (n + 1));
-    long *cnt = calloc((size_t)n + 1, sizeof(long));
-    if (!inv || !par || !anc || !mark || !cnt) { free(inv); free(par); free(anc); free(mark); free(cnt); return 1e300; }
-    for (int k = 0; k < n; k++) inv[ord[k]] = k;
-    for (int k = 0; k < n; k++) { par[k] = anc[k] = mark[k] = -1; }
-    for (int k = 0; k < n; k++) {
-        const int o = ord[k];
-        for (int p = g->xadj[o]; p < g->xadj[o + 1]; p++) {
-            int i = inv[g->adj[p]]; if (i >= k) continue;
-            while (i != -1 && i < k) { const int a = anc[i]; anc[i] = k; if (a == -1) { par[i] = k; break; } i = a; }
-        }
-    }
-    double wk = 0;
-    for (int k = 0; k < n; k++) {
-        const int o = ord[k]; mark[k] = k;
-        for (int p = g->xadj[o]; p < g->xadj[o + 1]; p++) {
-            int j = inv[g->adj[p]]; if (j >= k) continue;
-            while (j != -1 && mark[j] != k) { mark[j] = k; cnt[j]++; j = par[j]; wk += 1; }
-        }
-    }
-    double fl = 0;
-    for (int j = 0; j < n; j++) { const double c = (double)cnt[j] + 1; fl += c * c; }
-    g_nd_work += 2.0 * (g->xadj[n] + n) + wk; ND_WORK(2.0 * (g->xadj[n] + n) + wk);
-    free(inv); free(par); free(anc); free(mark); free(cnt);
-    return fl;
-}
-/* the dissection's order of g, perm[start .. start + n), against AMD's: AMD's written there when it is cheaper */
-static void nd_judge_sub(const Gr *g, const int *name, int *perm, int start) {
-    const int n = g->n;
-    if (!g_nd_loc || n < 3) return;
-    int *od = malloc(sizeof(int) * (n + 1)), *P = malloc(sizeof(int) * (n + 1));
-    if (!od || !P) { free(od); free(P); return; }
-    for (int v = 0; v < n; v++) g_nd_loc[name[v]] = v;
-    for (int k = 0; k < n; k++) od[k] = g_nd_loc[perm[start + k]];
-    double Control[AMD_CONTROL], Info[AMD_INFO];
-    amd_defaults(Control);
-    g_nd_work += 10.0 * (g->xadj[n] + n);
-    const int st = amd_order(n, g->xadj, g->adj, P, Control, Info);
-    if (st == AMD_OK || st == AMD_OK_BUT_JUMBLED) {
-        const double fd = gr_order_flops(g, od), fa = gr_order_flops(g, P);
-        if (getenv("BRISK_NDDBG") && atoi(getenv("BRISK_NDDBG")) >= 3 && n > 2000) fprintf(stderr, "   [nd: subgraph of %d vertices: the dissection %.3g flops, AMD %.3g%s]\n", n, fd, fa, fa < fd ? " (AMD taken)" : "");
-        if (fa < fd) for (int k = 0; k < n; k++) perm[start + k] = name[P[k]];
-    }
-    free(od); free(P);
-}
 static int g_nd_try_set = -1, g_nd_leaf_set = -1;
 void nd_set_params(int ntry, int leaf) { g_nd_try_set = ntry; g_nd_leaf_set = leaf; }
 static void nd_rec(Gr *g, int *name, int *perm, int *np, int leaf, int depth) {
@@ -982,8 +857,7 @@ nohubs:;
     const int ntry = g_nd_try_set > 0 ? g_nd_try_set : getenv("BRISK_NDTRY") ? atoi(getenv("BRISK_NDTRY")) : g_nd_hubs ? 4 : 2;
     long bestscore = -1;
     /* (31 October 2026) the separator by degree first (block-angular structure, degree_sep), scored as the bisections are */
-    static int dsep = -1; if (dsep < 0) { const char *e = getenv("BRISK_NDDEGSEP"); dsep = !(e && atoi(e) == 0); }
-    if (dsep) {
+    {
         const int ns = degree_sep(g, part);
         if (ns >= 0) {
             long c[3] = { 0, 0, 0 };
@@ -1023,7 +897,7 @@ nohubs:;
          * (negative: every try) */
         {
             static double tc = -2; if (tc < -1) { const char *e = getenv("BRISK_NDTRYC"); tc = e ? atof(e) : 10.0; }
-            if (tc >= 0 && t + 1 < ntry && !(nd_nodesep() && t == 0)) {
+            if (tc >= 0 && t + 1 < ntry) {
                 long bs = 0; for (int v = 0; v < n; v++) bs += bsep[v] * g->vw[v];
                 const double sb = (double)bs;
                 if (sb * sb * sb / 3.0 < tc * wtry) break;
@@ -1059,20 +933,27 @@ nohubs:;
     int *sepname = malloc(sizeof(int) * ((size_t)n + 1)), ns = 0;
     for (int v = 0; v < n; v++) if (sep[v]) sepname[ns++] = name[v];
     free(part); free(sep); free(loc);
-    const int judge = nd_subamd() && g_nd_loc;      /* (BRISK_NDSUBAMD: this level's graph kept to judge its order) */
-    const int start = *np;
-    if (!judge) { gr_free(g); free(name); }          /* (this level's graph is no longer needed) */
+    gr_free(g); free(name);          /* (this level's graph is no longer needed) */
     for (int s = 0; s < 2; s++) nd_rec(&sub[s], sname[s], perm, np, leaf, depth + 1);
     for (int i = 0; i < ns; i++) perm[(*np)++] = sepname[i];
     free(sepname);
-    if (judge) { if (!g_nd_abort && *np - start == n) nd_judge_sub(g, name, perm, start); gr_free(g); free(name); }
 }
 
 /* 7 November 2026: with vertex and edge weights (vwgt, ewgt; NULL: 1), for a graph compressed by its indistinguishable
  * vertices (a vertex the class, its weight the class's size, an edge's weight the original edges it stands for): the
  * separators, the balance and the leaves are measured in weights. Unit weights give the unweighted order bit for bit. */
+static int nd_order_w_in(int n, const int *xadj, const int *adjncy, const int *vwgt, const int *ewgt, int *perm);
 int nd_order_w(int n, const int *xadj, const int *adjncy, const int *vwgt, const int *ewgt, int *perm) {
     if (n <= 0) return 1;
+    if (!nd_fits(n, xadj[n])) return 1;     /* (1 December 2026: the caller keeps its other order) */
+    if (g_nd_jmp_on) return 1;              /* (not entered from inside itself) */
+    g_nd_nalloc = 0; g_nd_jmp_on = 1;
+    if (setjmp(g_nd_jmp)) { nd_free_all(); g_nd_jmp_on = 0; return 1; }      /* (an allocation failed: ISSUES 975) */
+    const int rc_ = nd_order_w_in(n, xadj, adjncy, vwgt, ewgt, perm);
+    nd_free_all(); g_nd_jmp_on = 0;       /* (nothing of this file outlives the call) */
+    return rc_;
+}
+static int nd_order_w_in(int n, const int *xadj, const int *adjncy, const int *vwgt, const int *ewgt, int *perm) {
     nd_seed = 12345u;
     g_nd_first = 1; g_nd_top = 0;
     Gr g; g.n = n; g.tvw = 0;
@@ -1087,14 +968,7 @@ int nd_order_w(int n, const int *xadj, const int *adjncy, const int *vwgt, const
     }
     g.xadj[n] = w;
     int np = 0;
-    if (nd_subamd()) g_nd_loc = malloc(sizeof(int) * ((size_t)n + 1));
     nd_rec(&g, name, perm, &np, g_nd_leaf_set > 0 ? g_nd_leaf_set : getenv("BRISK_NDLEAF") ? atoi(getenv("BRISK_NDLEAF")) : 200, 0);
-    free(g_nd_loc); g_nd_loc = NULL;
-    /* (23 October 2026, a test: BRISK_NDPARTIAL=1) past the budget the rest is ordered by AMD (leaf_order): that order, the
-     * top levels' separators and AMD below, is a valid permutation, offered to the caller, who keeps it when its factor is
-     * cheaper than AMD's; without it the dissection's work up to the budget is thrown away */
-    { static int part = -1; if (part < 0) { const char *e = getenv("BRISK_NDPARTIAL"); part = e && atoi(e) == 1; }
-      if (part && np == n) return 0; }
     return np == n && !g_nd_abort ? 0 : 1;
 }
 int nd_order(int n, const int *xadj, const int *adjncy, int *perm) { return nd_order_w(n, xadj, adjncy, NULL, NULL, perm); }

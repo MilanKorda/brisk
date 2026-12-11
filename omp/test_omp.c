@@ -213,6 +213,22 @@ int main(int argc, char **argv) {
                 inner_bad += !ok;
             }
             CHECK(inner_bad == 0, "nested: %d bad", inner_bad);
+            /* the number in the innermost team of more than one thread, through a one-thread region nested in the team
+             * (omp_get_team_size, omp_get_ancestor_thread_num: the sparse Cholesky's per-thread scratch) */
+            int anc_bad = 0;
+            #pragma omp parallel num_threads(nt) reduction(+:anc_bad)
+            {
+                const int me = omp_get_thread_num(), lv1 = omp_get_level(), nto = omp_get_num_threads();
+                #pragma omp parallel num_threads(1)
+                {
+                    int t = -1;
+                    for (int lv = omp_get_level(); lv >= 1; lv--) if (omp_get_team_size(lv) > 1) { t = omp_get_ancestor_thread_num(lv); break; }
+                    if (omp_get_level() != lv1 + 1 || omp_get_team_size(omp_get_level()) != 1 || omp_get_ancestor_thread_num(omp_get_level()) != 0) anc_bad++;
+                    if (nt > 1 && (t != me || omp_get_team_size(lv1) != nto)) anc_bad++;
+                    if (omp_get_team_size(0) != 1 || omp_get_ancestor_thread_num(0) != 0 || omp_get_team_size(lv1 + 2) != -1) anc_bad++;
+                }
+            }
+            CHECK(anc_bad == 0, "team size and ancestor thread number: %d bad", anc_bad);
             double s3 = 0;
             #pragma omp parallel for reduction(+:s3) if(0)
             for (int i = 0; i < N; i++) s3 += x[i];

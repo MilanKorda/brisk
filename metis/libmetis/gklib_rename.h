@@ -12,7 +12,6 @@
  *
  */
 
-
 #ifndef _LIBMETIS_GKLIB_RENAME_H_
 #define _LIBMETIS_GKLIB_RENAME_H_
 
@@ -23,7 +22,6 @@
 #define iargmax libmetis__iargmax
 #define iargmax_n libmetis__iargmax_n
 #define iargmin libmetis__iargmin
-#define iarray2csr libmetis__iarray2csr
 #define iaxpy libmetis__iaxpy
 #define icopy libmetis__icopy
 #define idot libmetis__idot
@@ -38,25 +36,10 @@
 #define ikvsmalloc libmetis__ikvsmalloc
 #define ikvsortd libmetis__ikvsortd
 #define ikvsorti libmetis__ikvsorti
-#define ikvsortii libmetis__ikvsortii
 #define imalloc libmetis__imalloc
 #define imax libmetis__imax
 #define imin libmetis__imin
 #define inorm2 libmetis__inorm2
-#define ipqCheckHeap libmetis__ipqCheckHeap
-#define ipqCreate libmetis__ipqCreate
-#define ipqDelete libmetis__ipqDelete
-#define ipqDestroy libmetis__ipqDestroy
-#define ipqFree libmetis__ipqFree
-#define ipqGetTop libmetis__ipqGetTop
-#define ipqInit libmetis__ipqInit
-#define ipqInsert libmetis__ipqInsert
-#define ipqLength libmetis__ipqLength
-#define ipqReset libmetis__ipqReset
-#define ipqSeeKey libmetis__ipqSeeKey
-#define ipqSeeTopKey libmetis__ipqSeeTopKey
-#define ipqSeeTopVal libmetis__ipqSeeTopVal
-#define ipqUpdate libmetis__ipqUpdate
 #define isrand libmetis__isrand
 #define irand libmetis__irand
 #define irandArrayPermute libmetis__irandArrayPermute
@@ -67,7 +50,6 @@
 #define iset libmetis__iset
 #define ismalloc libmetis__ismalloc
 #define isortd libmetis__isortd
-#define isorti libmetis__isorti
 #define isrand libmetis__isrand
 #define isum libmetis__isum
 #define rAllocMatrix libmetis__rAllocMatrix
@@ -89,7 +71,6 @@
 #define rkvset libmetis__rkvset
 #define rkvsmalloc libmetis__rkvsmalloc
 #define rkvsortd libmetis__rkvsortd
-#define rkvsorti libmetis__rkvsorti
 #define rmalloc libmetis__rmalloc
 #define rmax libmetis__rmax
 #define rmin libmetis__rmin
@@ -112,11 +93,7 @@
 #define rscale libmetis__rscale
 #define rset libmetis__rset
 #define rsmalloc libmetis__rsmalloc
-#define rsortd libmetis__rsortd
-#define rsorti libmetis__rsorti
 #define rsum libmetis__rsum
-#define uvwsorti libmetis__uvwsorti
 
 #endif
-
 

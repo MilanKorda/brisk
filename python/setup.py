@@ -2,7 +2,9 @@
 
 Builds the shared library libbrisk with the BRISK Makefile (`make libbrisk`, in the source
 directory one level up) and puts a copy inside the package, so that the installed package does
-not depend on the source tree. The metadata is in pyproject.toml.
+not depend on the source tree; with it the package's compiled calls (brisk/_fast.abi3.so, built
+by the same command from brisk/_fast.c with a C compiler alone: one file for every Python from
+3.9 on; without it the package uses ctypes). The metadata is in pyproject.toml.
 
 Environment:
   BRISK_MAKEFLAGS   extra make arguments, e.g. "BLAS=scipy" or "BLASLIB=-lopenblas" or "OMP=0"
@@ -45,6 +47,11 @@ class BuildPyWithLibbrisk(build_py):
             dest = os.path.join(self.build_lib, "brisk")
             os.makedirs(dest, exist_ok=True)
             shutil.copy2(lib, os.path.join(dest, LIBNAME))
+            # (10 December 2026) the compiled calls, built with libbrisk (python/brisk/_fast.c; Python's stable interface, one
+            # file for every Python from 3.9 on); without them the package calls the library through ctypes
+            fast = os.path.join(HERE, "brisk", "_fast.abi3.so")
+            if os.path.exists(fast):
+                shutil.copy2(fast, os.path.join(dest, "_fast.abi3.so"))
         elif not os.environ.get("BRISK_NO_BUILD"):
             raise RuntimeError(f"make libbrisk did not produce {lib}")
 

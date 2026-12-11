@@ -140,5 +140,19 @@ else
     echo "repro_suite: the C library: one result per problem in 54 solves (6 problems, 1, 2 and $T threads, alternated)"
   fi
 fi
+# the MPC model (brisk_mpc: the condensed active-set method, the stage-wise method, the automatic choice) and the QP
+# model's route through it: two problems of the same dimensions alternated in one process, three rounds, at 1, 2 and
+# $T threads (tools/mpc_test.c, its repro mode: one hash a stream of steps)
+if ! $CC -O1 -std=gnu11 -I. -o "$W/mpc_test" tools/mpc_test.c -L. -lbrisk -Wl,-rpath,"$PWD" -lm 2> "$W/cc2.log"; then
+  cat "$W/cc2.log"; echo "repro_suite: FAIL: the MPC model's driver did not build (make libbrisk first)"; fail=1
+else
+  for t in 1 2 "$T"; do OMP_NUM_THREADS=$t run "$W/mpc_test" repro > "$W/mpc_$t.txt" 2>&1; done
+  nd=$(sort "$W/mpc_1.txt" | uniq | wc -l); nl=$(grep -c "^mpc problem" "$W/mpc_1.txt")
+  if [ "$nl" != 24 ] || [ "$nd" != 8 ] || ! cmp -s "$W/mpc_1.txt" "$W/mpc_2.txt" || ! cmp -s "$W/mpc_1.txt" "$W/mpc_$T.txt"; then
+    echo "repro_suite: FAIL: the MPC model gave different results ($nl streams, $nd distinct of 8; 1, 2 and $T threads)"; fail=1
+  else
+    echo "repro_suite: the MPC model and the QP model's route: one result per problem and method in 24 streams (2 problems alternated, 3 rounds, 1, 2 and $T threads)"
+  fi
+fi
 [ $fail = 0 ] && echo "repro_suite: PASSED" || echo "repro_suite: FAILED"
 exit $fail

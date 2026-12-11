@@ -2,6 +2,7 @@
 #include "brisk.h"
 void schol_set_nd(int on); int schol_set_amd(int mode); void schol_set_perm(const int *perm);
 #include "socp.h"
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -218,6 +219,7 @@ void params_default(Params *p) {
     p->bound_side = 0; p->bound_tol = 1e-10; p->bound_margin = 1e-13; p->bound_track_tol = -1; p->btrack = NULL; p->btrack2 = NULL; p->bound_xfile = NULL; p->bound_yfile = NULL; p->bound_prior = 1; p->bound_prec = -1;
     p->t_start = 0;
     p->retry_acc = 1e-7;     /* results within 1e-7 are returned as they are (no second solve) */
+    p->dd_relax = 10.0;      /* the owner's rules of 24 November and 10 December 2026: a point within 1e-7 is OPTIMAL under the default tolerance (-tol, -acc: 1) */
     p->dd_factor = 1.0;      /* endgame may cost at most as much as the solve itself ... */
     p->dd_minwork = 1e11;    /* ... or this floor, whichever is more (5.16: was 2e9, one dd iteration where three are the minimum on qap7-qap10; +2 % time on SDPLIB) */
     p->dd_done = 0;
@@ -233,7 +235,6 @@ void params_default(Params *p) {
     p->mixed_frac = 0.4;
     p->fom = -1; p->fom_halpern = 0; p->fom_maxit = 100000; p->fom_tol = 0; p->fom_sigma = 0; p->fom_sigrule = 2; p->fom_sigint = 20; p->fom_aa = 25; p->fom_bm = 0; p->fom_bm_rank0 = 10; p->fom_bm_outer = 100; p->fom_bm_inner = 300; p->fom_bm_rho = 1.0; p->fom_bm_gtol = 1e-7; p->fom_bm_negtol = 1e-6; p->fom_ssn = 1; p->fom_ssn_after = 300; p->fom_ssn_res = 1e-3; p->fom_ssn_rho = 3.0; p->fom_ssn_prec = 1; p->fom_ssn_sig0 = 10.0; p->fom_ssn_eta = 0.1; p->fom_ssn_warm = 0; p->fom_ssn_outer = 200; p->fom_ssn_newton = 30; p->fom_ssn_cg = 200; p->fom_aasafe = 2.0; p->fom_sigmax = 2.0;
     p->warm_lam = 0;
-    { const char *e = getenv("BRISK_WARM"); if (e) p->warm_lam = atof(e); }
     p->warm_X = p->warm_Z = NULL; p->warm_y = NULL;
 }
 
@@ -273,7 +274,7 @@ static int mem_fits(double bytes, double *avail_out) {
     { FILE *f = fopen("/proc/meminfo", "r");
       if (f) { char ln[160]; while (fgets(ln, sizeof ln, f)) { double kb; if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) { if (kb * 1024.0 < avail) avail = kb * 1024.0; break; } } fclose(f); } }
     if (avail_out) *avail_out = avail;
-    return getenv("BRISK_NOMEMCHECK") || !(lim > 0) || bytes <= 0.95 * avail;
+    return !(lim > 0) || bytes <= 0.95 * avail;
 }
 static void mem_check(double bytes, const char *what, int m) {
     extern double brisk_mem_limit(void);
@@ -281,7 +282,7 @@ static void mem_check(double bytes, const char *what, int m) {
     double avail = lim - mem_rss();
     { FILE *f = fopen("/proc/meminfo", "r");     /* what is free now, when the system says (other processes count) */
       if (f) { char ln[160]; while (fgets(ln, sizeof ln, f)) { double kb; if (sscanf(ln, "MemAvailable: %lf", &kb) == 1) { if (kb * 1024.0 < avail) avail = kb * 1024.0; break; } } fclose(f); } }
-    if (getenv("BRISK_NOMEMCHECK") || !(lim > 0) || bytes <= 0.95 * avail) return;
+    if (!(lim > 0) || bytes <= 0.95 * avail) return;
     fprintf(stderr, "brisk: out of memory: %s (m = %d) needs %.1f GB; %.1f GB are available.\n"
                     "       For problems this large use the first-order engine (-fom 1) or, for large sparse\n"
                     "       problems, the low-rank method (-lralm 1); see OPTIONS.md.\n", what, m, bytes / 1e9, avail / 1e9);
@@ -294,6 +295,18 @@ static void *amalloc(size_t n) {
 }
 /* 5.12: zeroed and checked (setup_residual_pattern dereferenced a NULL calloc under a memory cap) */
 static void *ccalloc(size_t n) { void *p = calloc(n ? n : 1, 1); if (!p) { fprintf(stderr, "brisk: out of memory\n"); exit(1); } return p; }
+/* (8 December 2026, ISSUES 978) the allocations made inside an OpenMP parallel region, as amalloc and malloc: a failure there
+ * is recorded (brisk_par_fail, brisk.h) and NULL returned; the caller skips the rest of its share and the thread that started
+ * the region raises it after the region (brisk_par_raise). Outside a region, and on the command line always, the process
+ * ends with the message, as amalloc's. (They replace amalloc, ccalloc and the unchecked malloc and calloc at the sites that
+ * handle a NULL; amalloc and ccalloc keep ending the process at once) */
+static void *pamalloc(size_t n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 64, n ? n : 64)) { fprintf(stderr, "brisk: out of memory\n"); brisk_par_fail(1); return NULL; }
+    return p;
+}
+static void *pmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory\n"); brisk_par_fail(1); } return p; }
+static void *pcalloc(size_t n, size_t s) { void *p = calloc(n ? n : 1, s ? s : 1); if (!p) { fprintf(stderr, "brisk: out of memory\n"); brisk_par_fail(1); } return p; }
 
 /* ------------------------------------------------------------------------ */
 /* sparsity pattern of a middle matrix F in products Zi * F * R              */
@@ -316,7 +329,6 @@ typedef struct BS {
     int rcap;            /* rows allocated in the row-subset work arrays */
     double *Fr, *T1, *Zc;
     double *lq, *v1, *v2;   /* lq: the Lanczos basis (LANCZOS_K columns) and, after it, the warm-start vectors of X and Z (5.12) */
-    int lzw_ok[2];          /* a warm-start vector is there (X, Z) */
     double *Ct, *Dxc;    /* centrality correctors: trial product/eigvecs, correction */
     double *ev;          /* eigenvalues */
     double *dtmp;        /* nd */
@@ -531,7 +543,6 @@ static void btrack_offer1(BoundTrack *T, const Problem *P, struct BS *S, const d
     if (!T->have || fabs(sc - T->score) > 1e-9 * (1 + fabs(sc))) T->it_imp = it;
     btrack_copy(P, S, y, tau, T->X, T->y);
     T->have = 1; T->score = sc; T->mu = mu; T->it = it; T->res = res;
-    if (getenv("BRISK_BOUNDDBG")) { printf("   [bound track it %d score %.10e mu %.2e res %.1e; anchors", it, sc, mu, res); for (int a = 0; a < T->na; a++) printf(" %.1e", T->mu_a[a]); printf("]\n"); }
 }
 /* every side asked for (-bound pd: two trackers) */
 static void btrack_offer(const Params *par, const Problem *P, struct BS *S, const double *y, double tau,
@@ -601,7 +612,6 @@ static void lower_to_full(int n, double *A) {
  * those take a global buffer lock (2 threads each calling dtrmm at n = 5: 3x slower per
  * call, dpotrf 4.4x, dpotri 7x, dsytrd 6x, dsymv 9x; dgemm and dgemv scale) */
 #define LOCKFREE_N 64
-static int g_lockfree = 1;     /* BRISK_LOCKFREE=0: the 4.23 kernel choices */
 
 /* inverse of a symmetric positive definite matrix from its lower Cholesky factor */
 static void inv_from_chol_small(int n, double *A) {
@@ -630,7 +640,6 @@ static void inv_from_chol_small(int n, double *A) {
  * (no query call; on the stack up to order 16). 50,000 blocks of order 2-5 (tiny_lmi, SDP) made 100,000 dsyevd calls and
  * 100,000 allocations an iteration. BRISK_SMALLEIG=0: dsyevd always */
 #define SMALLEIG_N 7
-static int g_smalleig = -1;
 static int sym_eig_jacobi(int n, double *A, int lda, double *w) {
     double a[SMALLEIG_N * SMALLEIG_N], v[SMALLEIG_N * SMALLEIG_N];
     for (int j = 0; j < n; j++) for (int i = j; i < n; i++) a[i + j * n] = a[j + i * n] = A[i + (size_t)j * lda];
@@ -660,16 +669,15 @@ static int sym_eig_jacobi(int n, double *A, int lda, double *w) {
     return 0;
 }
 static int sym_eig(int n, double *A, int lda, double *w) {
-    if (g_smalleig < 0) { const char *e = getenv("BRISK_SMALLEIG"); g_smalleig = !(e && atoi(e) == 0); }
     if (n <= 0) return 0;
-    if (g_smalleig && n <= SMALLEIG_N) return sym_eig_jacobi(n, A, lda, w);
+    if (n <= SMALLEIG_N) return sym_eig_jacobi(n, A, lda, w);
     int lwork = 1 + 6 * n + 2 * n * n, liwork = 3 + 5 * n, info = 0;
     if (n <= 16) {
         double work[1 + 6 * 16 + 2 * 16 * 16]; int iwork[3 + 5 * 16];
         BL(dsyevd_)("V", "L", &n, A, &lda, w, work, &lwork, iwork, &liwork, &info);
         return info;
     }
-    double *work = malloc(sizeof(double) * lwork); int *iwork = malloc(sizeof(int) * liwork);
+    double *work = brisk_try_malloc(sizeof(double) * lwork); int *iwork = brisk_try_malloc(sizeof(int) * liwork);
     if (!work || !iwork) { free(work); free(iwork); return -1; }
     BL(dsyevd_)("V", "L", &n, A, &lda, w, work, &lwork, iwork, &liwork, &info);
     free(work); free(iwork);
@@ -677,7 +685,7 @@ static int sym_eig(int n, double *A, int lda, double *w) {
 }
 
 static int chol_lower(int n, double *A) {
-    if (n <= (g_lockfree ? LOCKFREE_N : 12)) {   /* inline: no LAPACK call overhead or lock */
+    if (n <= LOCKFREE_N) {   /* inline: no LAPACK call overhead or lock */
         for (int j = 0; j < n; j++) {
             double d = A[j + j * n];
             for (int k = 0; k < j; k++) d -= A[j + k * n] * A[j + k * n];
@@ -810,8 +818,7 @@ static double add_norm2(size_t len, double *F, const double *Z) {
 }
 
 static int g_free_hsd = 0;  /* 4.24: embedding chosen for split free pairs in this solve */
-static int g_noflat = 0;
-static int g_fl_maxpcg = 4;   /* 4.31: single precision is dropped once a PCG run needs more steps than this (was 8) */   /* 4.23: BRISK_NOFLAT: per-constraint SpSym loops in blk_Aop / blk_ATy */
+static const int g_fl_maxpcg = 4;   /* 4.31: single precision is dropped once a PCG run needs more steps than this (was 8) */
 /* 4.24: order-preserving parallel A(.): inside a parallel block loop, blk_Aop into a
  * registered output writes each block's values to its own slots; aop_end then adds them
  * per constraint in block order, the exact sequence of additions of the serial loop. */
@@ -830,20 +837,26 @@ static int g_aop_on = 0; static double *g_aop_out[AOP_NS]; static double *g_aop_
 static void aop_map_build(const Problem *P) {
     if (g_am.blk0 == P->blk && g_am.nb == P->nblk && g_am.m == P->m && g_am.boff && g_am.solve == g_solve_cur) return;
     free(g_am.boff); free(g_am.cptr); free(g_am.cidx);
+    g_am.boff = NULL; g_am.cptr = NULL; g_am.cidx = NULL; g_am.solve = 0;   /* (8 December 2026: nothing freed left behind, should an allocation below end the solve) */
     const int nb = P->nblk, m = P->m;
     g_am.blk0 = P->blk; g_am.nb = nb; g_am.m = m; g_am.solve = g_solve_cur;
-    g_am.boff = malloc(sizeof(size_t) * (nb + 1));
-    g_am.cptr = calloc(m + 1, sizeof(int));
+    /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h; each one at
+     * once, before the next allocation, which may end the solve) */
+    g_am.boff = malloc(sizeof(size_t) * (nb + 1)); brisk_persist(g_am.boff);
+    g_am.cptr = calloc(m + 1, sizeof(int)); brisk_persist(g_am.cptr);
     size_t tot = 0;
     for (int k = 0; k < nb; k++) { g_am.boff[k] = tot; tot += P->blk[k].ncon; for (int t = 0; t < P->blk[k].ncon; t++) g_am.cptr[P->blk[k].con[t] + 1]++; }
     g_am.boff[nb] = tot;
     for (int i = 0; i < m; i++) g_am.cptr[i + 1] += g_am.cptr[i];
-    g_am.cidx = malloc(sizeof(size_t) * (tot + 1));
+    g_am.cidx = malloc(sizeof(size_t) * (tot + 1)); brisk_persist(g_am.cidx);
+    g_am.solve = g_solve_cur;
     int *fill = malloc(sizeof(int) * (m + 1)); memcpy(fill, g_am.cptr, sizeof(int) * m);
     for (int k = 0; k < nb; k++) for (int t = 0; t < P->blk[k].ncon; t++) g_am.cidx[fill[P->blk[k].con[t]]++] = g_am.boff[k] + t;
     free(fill);
     if (tot + 1 > g_aop_cap) {
-        for (int b = 0; b < AOP_NS; b++) { free(g_aop_vals[b]); g_aop_vals[b] = calloc(tot + 1, sizeof(double)); }
+        for (int b = 0; b < AOP_NS; b++) { free(g_aop_vals[b]); g_aop_vals[b] = NULL; }
+        g_aop_cap = 0;
+        for (int b = 0; b < AOP_NS; b++) { g_aop_vals[b] = calloc(tot + 1, sizeof(double)); brisk_persist(g_aop_vals[b]); }
         g_aop_cap = tot + 1;
     }
 }
@@ -899,13 +912,13 @@ static long blk_nnz(const Block *B) { long z = 0; for (int t = 0; t < B->ncon; t
  * constraints, r2_reglmi_N100k, SDP with SOCP, applied A and A' on one thread, 3.8 s of its 7 s of solve, and the
  * parallel block loops counted it as a small block) */
 static void lp_rows_build(Block *B) {
-    if (B->ltr_off || B->type == BLK_SDP || blk_nnz(B) < LP_PAR_NNZ || getenv("BRISK_LPPAR0")) return;
+    if (B->ltr_off || B->type == BLK_SDP || blk_nnz(B) < LP_PAR_NNZ) return;
     const int n = B->n; const long z = blk_nnz(B);
-    int *off = calloc((size_t)n + 1, sizeof(int)), *tt = malloc(sizeof(int) * (size_t)z); double *vv = malloc(sizeof(double) * (size_t)z);
+    int *off = brisk_try_calloc((size_t)n + 1, sizeof(int)), *tt = brisk_try_malloc(sizeof(int) * (size_t)z); double *vv = brisk_try_malloc(sizeof(double) * (size_t)z);
     if (!off || !tt || !vv || z > 2000000000L) { free(off); free(tt); free(vv); return; }
     for (int t = 0; t < B->ncon; t++) for (int q = 0; q < B->A[t].nnz; q++) off[B->A[t].row[q] + 1]++;
     for (int i = 0; i < n; i++) off[i + 1] += off[i];
-    int *pos = malloc(sizeof(int) * (size_t)n); if (!pos) { free(off); free(tt); free(vv); return; }
+    int *pos = brisk_try_malloc(sizeof(int) * (size_t)n); if (!pos) { free(off); free(tt); free(vv); return; }
     memcpy(pos, off, sizeof(int) * (size_t)n);
     for (int t = 0; t < B->ncon; t++) for (int q = 0; q < B->A[t].nnz; q++) { const int i = B->A[t].row[q]; tt[pos[i]] = t; vv[pos[i]++] = B->A[t].val[q]; }
     free(pos);
@@ -936,7 +949,7 @@ static void blk_Aop_serial(const Block *B, BS *s, const double *D, double *out, 
         free(T);
         return;
     }
-    if (B->lfoff && !g_noflat) {
+    if (B->lfoff) {
         /* 4.23: the block's flattened entries (contiguous, built by analyze_sdp_block) instead
          * of one SpSym per constraint: its row/col/val arrays are three scattered loads per
          * constraint (0.85 us per 3x3 block in blk_ATy on TSSOS case6468). Same entries in
@@ -1058,7 +1071,7 @@ static void blk_ATy(const Block *B, BS *s, const double *y, double *F) {
         for (int a = 0; a < nd; a++) s->dtmp[a] = y[B->con[B->dlist[a]]];
         BL(dgemv_)("N", &n2, &nd, &DONE, B->Ad, &n2, s->dtmp, &IONE, &DZERO, F, &IONE);
     } else pzero((size_t)n * n, F);
-    if (B->foff && !g_noflat) {
+    if (B->foff) {
         const int *foff = B->foff, *ffr = B->ffr, *ffc = B->ffc, *sl = B->slist, *con = B->con;
         const double *ffv = B->ffv;
         for (int a = 0; a < B->ns; a++) {
@@ -1095,15 +1108,7 @@ static double sp_inner(const Block *B, const SpSym *S, const double *D) {
 }
 
 static long cnt_prod3 = 0, cnt_zfr = 0, cnt_refine_try = 0;
-/* 5.12 debug (BRISK_ZTIME): time per phase of the standard loop */
-static double g_zt[12]; static int g_ztime = -1;
-static const char *g_ztn[12] = { "Zi", "residuals", "predictor", "pred steps X", "pred steps Z", "corrector rhs", "corrector dX", "refine", "corr steps X", "corr steps Z", "try X", "try Z" };
-static double g_zpt[2];
-static void ztime_print(void) { fprintf(stderr, "   [loop phases:"); for (int i = 0; i < 12; i++) fprintf(stderr, " %s %.3f", g_ztn[i], g_zt[i]); fprintf(stderr, "; sparse products: F R %.3f, solves %.3f]\n", g_zpt[0], g_zpt[1]); }
-#define ZT_ON() (g_ztime < 0 ? (g_ztime = getenv("BRISK_ZTIME") != NULL, g_ztime ? atexit(ztime_print) : 0, g_ztime) : g_ztime)
 /* out = A * B * C with A, C symmetric (full storage), B general. W workspace. */
-static int g_p3chk = -1; static double g_p3asym = 0;
-static void p3chk_print(void) { printf("   [prod3 symmetry check (exit): max relative asymmetry %.2e]\n", g_p3asym); }
 /* (26 October 2026, ISSUES 291: the call counters, shared by the threads, are counted only when they are printed,
  * BRISK_DEBUG; an atomic increment on every product of a 2 x 2 block was a cache line passed between the threads) */
 static int g_cnt_on = -1;
@@ -1113,23 +1118,9 @@ static void prod3(int n, const double *A, const double *Bm, const double *C, dou
         #pragma omp atomic
         cnt_prod3++;
     }
-    if (g_p3chk < 0) { g_p3chk = getenv("BRISK_P3CHK") != NULL; if (g_p3chk) atexit(p3chk_print); }
-    if (g_p3chk) {
-        for (int j = 0; j < n; j++) for (int i = j + 1; i < n; i++) {
-            double da = fabs(A[i + (size_t)j * n] - A[j + (size_t)i * n]) / (fabs(A[i + (size_t)j * n]) + 1e-300);
-            double dc = fabs(C[i + (size_t)j * n] - C[j + (size_t)i * n]) / (fabs(C[i + (size_t)j * n]) + 1e-300);
-            if (fabs(A[i + (size_t)j * n]) > 1e-300 && da > g_p3asym) g_p3asym = da;
-            if (fabs(C[i + (size_t)j * n]) > 1e-300 && dc > g_p3asym) g_p3asym = dc;
-        }
-    }
     /* 4.23: A and C are kept in full symmetric storage (checked with BRISK_P3CHK on the dev
      * set: asymmetry exactly 0), so two dgemm (OpenBLAS small-matrix kernels) replace the
      * symmetric products: 0.05 against 0.14 us at n = 3, 2.1 against 13.7 us at n = 32 */
-    if (g_xsymm_loops) {
-        xsymm("L", "L", &n, &n, &DONE, A, &n, Bm, &n, &DZERO, W, &n);
-        xsymm("R", "L", &n, &n, &DONE, C, &n, W, &n, &DZERO, out, &n);
-        return;
-    }
     pdgemm("N", "N", &n, &n, &n, &DONE, A, &n, Bm, &n, &DZERO, W, &n);
     pdgemm("N", "N", &n, &n, &n, &DONE, W, &n, C, &n, &DZERO, out, &n);
 }
@@ -1156,12 +1147,15 @@ static double norm2_plus_R0(const BS *s, size_t len, const double *D, double the
         /* 5.12: in chunks of whole columns on the threads, each column formed in a buffer and
          * summed in eight lanes, the chunk sums in order (the same bits for any thread count) */
         const int n = s->n, cpc = PN_CH / n > 0 ? PN_CH / n : 1, nch = (n + cpc - 1) / cpc;
-        double *part = malloc(sizeof(double) * nch), v = 0;
+        double *part = pmalloc(sizeof(double) * nch), v = 0;
+        if (!part) return 0;      /* (8 December 2026, ISSUES 978) inside a region (called from the per-block regions): recorded, raised after it */
+        const int pm_ = brisk_par_mark();
         #pragma omp parallel if (!omp_in_parallel())
         {
-            double *col = malloc(sizeof(double) * n);
+            double *col = pmalloc(sizeof(double) * n);
             #pragma omp for schedule(static)
             for (int c = 0; c < nch; c++) {
+                if (!col) continue;     /* (8 December 2026, ISSUES 978) (not checked before) */
                 const int j0 = c * cpc, j1 = j0 + cpc < n ? j0 + cpc : n;
                 int e = 0;
                 if (!s->R0) { int lo = 0, hi = s->r0n; while (lo < hi) { const int mid = (lo + hi) / 2; if (s->r0c[mid] < j0) lo = mid + 1; else hi = mid; } e = lo; }
@@ -1179,6 +1173,7 @@ static double norm2_plus_R0(const BS *s, size_t len, const double *D, double the
             }
             free(col);
         }
+        if (brisk_par_failed(pm_)) { free(part); brisk_par_raise(pm_); return 0; }
         for (int c = 0; c < nch; c++) v += part[c];
         free(part);
         return v;
@@ -1235,7 +1230,6 @@ static int pat_route(int n, double nf, int nr, double cs, double cb) {
  * The columns of T are formed independently (any thread count gives the same bits).        */
 static void prod_zsp(int n, BS *s, const double *F, const double *Rm, double *out) {
     double *T = (out == F || out == Rm) ? s->W : out;
-    const double zt0_ = omp_get_wtime();
     #pragma omp parallel for schedule(static) if (n >= 256 && !omp_in_parallel())
     for (int i = 0; i < n; i++) {
         double *restrict ti = T + (size_t)i * n;
@@ -1248,18 +1242,14 @@ static void prod_zsp(int n, BS *s, const double *F, const double *Rm, double *ou
             for (int r = 0; r < n; r++) ti[r] += f * rk[r];
         }
     }
-    const double zt1_ = omp_get_wtime();
     schol_solve_rows(s->zf, T, n, n);
     if (T != out) memcpy(out, T, sizeof(double) * (size_t)n * n);
-    g_zpt[0] += zt1_ - zt0_; g_zpt[1] += omp_get_wtime() - zt1_;
 }
 
-static int zmerge_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("BRISK_ZMERGE"); on = !(e && e[0] == '0'); } return on; }
 /* 5.12: prod_zsp of F1 R1 + F2 R2, where F2 is given on the pattern only (f2[q] for zri[q] in
  * column i): the corrector's Zi (dZc X + dZp dXp) in one set of sparse solves instead of two. */
 static void prod_zsp2(int n, BS *s, const double *F1, const double *R1, const double *f2, const double *R2, double *out) {
     double *T = (out == F1 || out == R1 || out == R2) ? s->W : out;
-    const double zt0_ = omp_get_wtime();
     #pragma omp parallel for schedule(static) if (n >= 256 && !omp_in_parallel())
     for (int i = 0; i < n; i++) {
         double *restrict ti = T + (size_t)i * n;
@@ -1273,10 +1263,8 @@ static void prod_zsp2(int n, BS *s, const double *F1, const double *R1, const do
             else if (g != 0) for (int r = 0; r < n; r++) ti[r] += g * qk[r];
         }
     }
-    const double zt1_ = omp_get_wtime();
     schol_solve_rows(s->zf, T, n, n);
     if (T != out) memcpy(out, T, sizeof(double) * (size_t)n * n);
-    g_zpt[0] += zt1_ - zt0_; g_zpt[1] += omp_get_wtime() - zt1_;
 }
 /* 5.12: F (symmetric, on the pattern of zcp/zri) as values in the pattern's order: fq[q] =
  * F(zri[q], i) for q in column i (= F(i, zri[q])) */
@@ -1473,7 +1461,7 @@ static int zsp_r0(BS *s) {
 static void zsp_pattern_setup(const Block *B, BS *s) {
     const int n = B->n, nzp = s->zcp[n];
     s->zpat = 0; s->nzp = nzp; s->zbc = s->zrc = 0;
-    if (!B->foff || g_noflat || B->nd) return;
+    if (!B->foff || B->nd) return;
     s->zpos = malloc(sizeof(size_t) * (nzp + 1));
     for (int c = 0; c < n; c++) for (int q = s->zcp[c]; q < s->zcp[c + 1]; q++) s->zpos[q] = (size_t)s->zri[q] + (size_t)c * n;
     s->zfq = calloc(nzp + 1, sizeof(double)); s->zcq = calloc(nzp + 1, sizeof(double)); s->zr0q = calloc(nzp + 1, sizeof(double));
@@ -1555,7 +1543,6 @@ static int zsp_setup(const Block *B, BS *s, const Params *par, int kblk) {
         deg[i] = d; tot += d;
     }
     SChol *F = (double)tot <= cap ? schol_analyze_adj(n, deg, nbr, (size_t)cap + 1000) : NULL;
-    if (getenv("BRISK_ZSPDBG")) printf("   [zsparse block %d: n %d, %zu entries off the diagonal, factor %zu (cap %.0f)]\n", kblk + 1, n, tot, F ? schol_nnz(F) : 0, cap);
     if (F && (double)schol_nnz(F) > cap) { schol_free(F); F = NULL; }
     if (F) {
         schol_gather_dense(F, s->Z);
@@ -1725,10 +1712,10 @@ static inline void env_add(const Envelope *E, size_t r, size_t c, double v) {
 /* 4.24: C (uplo triangle, R x R, ld ldc) = V' V (V: n x R, ld ldv) without the locked
  * OpenBLAS dsyrk path: dgemm into a thread-local buffer, then the triangle */
 static void xsyrk_t(const char *uplo, int R, int n, const double *V, int ldv, double *C, int ldc) {
-    if (!g_lockfree || R > 256) { BL(dsyrk_)(uplo, "T", &R, &n, &DONE, V, &ldv, &DZERO, C, &ldc); return; }
+    if (R > 256) { BL(dsyrk_)(uplo, "T", &R, &n, &DONE, V, &ldv, &DZERO, C, &ldc); return; }
     static __thread double *buf = NULL; static __thread size_t cap = 0;
     const size_t need = (size_t)R * R;
-    if (need > cap) { free(buf); cap = need; buf = malloc(sizeof(double) * cap); }
+    if (need > cap) { free(buf); buf = NULL; cap = 0; buf = malloc(sizeof(double) * need); brisk_persist(buf); cap = buf ? need : 0; }   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
     pdgemm("T", "N", &R, &R, &n, &DONE, V, &ldv, V, &ldv, &DZERO, buf, &R);
     const int lo = uplo[0] == 'L';
     for (int c = 0; c < R; c++)
@@ -1753,15 +1740,21 @@ static void lowrank_alloc(const Block *B, BS *s) {
         int mx = 0;
         for (int t = 0; t < nc; t++) if (B->lr_off[t + 1] - B->lr_off[t] > mx) mx = B->lr_off[t + 1] - B->lr_off[t];
         s->lr_w = mx > LR_TILE_W ? mx : LR_TILE_W;
-        s->lrV = amalloc(sizeof(double) * 2 * (size_t)n * R);
+        s->lrV = pamalloc(sizeof(double) * 2 * (size_t)n * R);
     } else {
-        s->lrV = amalloc(sizeof(double) * (size_t)n * R);
-        s->lrPQ = amalloc(sizeof(double) * (size_t)R * R);
-        if (16.0 * R * R <= s->lr_mem) s->lrQ = amalloc(sizeof(double) * (size_t)R * R);
+        s->lrV = pamalloc(sizeof(double) * (size_t)n * R);
+        s->lrPQ = pamalloc(sizeof(double) * (size_t)R * R);
+        if (16.0 * R * R <= s->lr_mem) s->lrQ = pamalloc(sizeof(double) * (size_t)R * R);
     }
-    s->lrPd = amalloc(sizeof(double) * R);
-    s->lrQd = amalloc(sizeof(double) * R);
-    s->lr_owner = malloc(sizeof(int) * R);
+    s->lrPd = pamalloc(sizeof(double) * R);
+    s->lrQd = pamalloc(sizeof(double) * R);
+    s->lr_owner = pmalloc(sizeof(int) * R);
+    /* (8 December 2026, ISSUES 978) inside a per-block region a failure is recorded and nothing kept (s->lrV null: schur_lowrank returns) */
+    if (!s->lrV || (s->lr_w == 0 && (!s->lrPQ || (16.0 * R * R <= s->lr_mem && !s->lrQ))) || !s->lrPd || !s->lrQd || !s->lr_owner) {
+        free(s->lrV); free(s->lrPQ); free(s->lrQ); free(s->lrPd); free(s->lrQd); free(s->lr_owner);
+        s->lrV = s->lrPQ = s->lrQ = s->lrPd = s->lrQd = NULL; s->lr_owner = NULL; s->lr_w = 0;
+        return;
+    }
     for (int t = 0; t < nc; t++)
         for (int k = B->lr_off[t]; k < B->lr_off[t + 1]; k++) s->lr_owner[k] = t;
 }
@@ -1801,7 +1794,8 @@ static void schur_lowrank_tiles(const Block *B, BS *s, int m, double *M, int ide
     const int rt = w > LR_TILE_R ? w : LR_TILE_R;        /* rows of a tile: at least the columns of a chunk */
     /* the chunks of columns: whole constraints, about w columns each (one constraint can be wider) */
     int nch = 0;
-    int *ch = malloc(sizeof(int) * (nc + 1));
+    int *ch = pmalloc(sizeof(int) * (nc + 1));
+    if (!ch) return;                                   /* (8 December 2026, ISSUES 978) inside a per-block region: recorded, raised after it */
     for (int t0 = 0; t0 < nc; ) {
         int t1 = t0 + 1;
         while (t1 < nc && off[t1 + 1] - off[t0] <= w) t1++;
@@ -1809,15 +1803,16 @@ static void schur_lowrank_tiles(const Block *B, BS *s, int m, double *M, int ide
     }
     ch[nch] = nc;
     ASM_TL_MASTER;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (nch > 1 && nthreads() > 1 && !in_par())
     {
         ASM_TL_TEAM;
-        int cap = 0;
+        int cap = 0, bad_ = 0;
         double *Pt = NULL, *Qt = NULL;
         #pragma omp for schedule(dynamic, 1)
         for (int c = 0; c < nch; c++) {
             const int t0 = ch[c], t1 = ch[c + 1], k0 = off[t0], wk = off[t1] - k0;
-            if (wk == 0) continue;
+            if (wk == 0 || bad_) continue;
             for (int u0 = t0; u0 < nc; ) {                 /* row tiles of whole constraints, from the chunk's first */
                 const int l0 = off[u0];
                 int u1 = u0 + 1;
@@ -1826,7 +1821,8 @@ static void schur_lowrank_tiles(const Block *B, BS *s, int m, double *M, int ide
                 if (rows == 0) { u0 = u1; continue; }
                 if ((size_t)rows * wk > (size_t)cap) {
                     free(Pt); free(Qt); cap = rows * wk;
-                    Pt = malloc(sizeof(double) * cap); Qt = VZ == VX ? NULL : malloc(sizeof(double) * cap);
+                    Pt = pmalloc(sizeof(double) * cap); Qt = VZ == VX ? NULL : pmalloc(sizeof(double) * cap);
+                    if (!Pt || (VZ != VX && !Qt)) { bad_ = 1; break; }    /* (8 December 2026, ISSUES 978) (not checked before: the failure recorded, this thread's chunks skipped) */
                 }
                 BL(dgemm_)("T", "N", &rows, &wk, &n, &DONE, VX + (size_t)l0 * n, &n, VX + (size_t)k0 * n, &n, &DZERO, Pt, &rows);
                 if (VZ != VX) BL(dgemm_)("T", "N", &rows, &wk, &n, &DONE, VZ + (size_t)l0 * n, &n, VZ + (size_t)k0 * n, &n, &DZERO, Qt, &rows);
@@ -1857,13 +1853,14 @@ static void schur_lowrank_tiles(const Block *B, BS *s, int m, double *M, int ide
         ASM_TL_DONE;
     }
     free(ch);
+    brisk_par_raise(pm_);
     if (ENV_ON("BRISK_DEBUG")) printf("     [lowrank in tiles (%d columns, %d rows): factors %.3fs, tiles and sums %.3fs]\n", w, rt, tl1 - tl0, wtime() - tl1);
 }
 static void schur_lowrank(const Block *B, BS *s, int m, double *M, int identity) {
     const int n = B->n, R = B->lrR, nc = B->ncon;
     if (R == 0) return;
     const size_t nR = (size_t)n * R;
-    if (!s->lrV) lowrank_alloc(B, s);
+    if (!s->lrV) { lowrank_alloc(B, s); if (!s->lrV) return; }
     if (s->lr_w > 0) { schur_lowrank_tiles(B, s, m, M, identity); return; }
     double *V = s->lrV, *PQ = s->lrPQ;
     double tl0 = wtime();
@@ -1891,12 +1888,14 @@ static void schur_lowrank(const Block *B, BS *s, int m, double *M, int identity)
     const double *sig = B->lr_sig;
     const int *own = s->lr_owner;
     ASM_TL_MASTER;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (nc > 32 && nthreads() > 1 && !in_par())
     {
         ASM_TL_TEAM;
-        double *qtmp = two ? NULL : malloc(sizeof(double) * R);
+        double *qtmp = two ? NULL : pmalloc(sizeof(double) * R);
         #pragma omp for schedule(dynamic, 1)
         for (int t = 0; t < nc; t++) {                       /* writes go to column con[t] */
+            if (!two && !qtmp) continue;                     /* (8 December 2026, ISSUES 978) (not checked before: the failure recorded) */
             const size_t ct = B->con[t];
             for (int k = B->lr_off[t]; k < B->lr_off[t + 1]; k++) {
                 const double sk = sig[k];
@@ -1923,6 +1922,7 @@ static void schur_lowrank(const Block *B, BS *s, int m, double *M, int identity)
         free(qtmp);
         ASM_TL_DONE;
     }
+    brisk_par_raise(pm_);
     if (ENV_ON("BRISK_DEBUG")) printf("     [lowrank: blas %.3fs, aggregate %.3fs]\n", tl1 - tl0, wtime() - tl1);
 }
 
@@ -1961,11 +1961,6 @@ static void dict_form(const Block *B, int n, const double *M, double *out, doubl
 }
 
 static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity);
-static int g_asmdbg = 0; static double g_asmf[4], g_asmr[6];
-static int g_ntupper = 1;   /* (14 November 2026) NT: the symmetric product's upper triangle only; BRISK_NTUPPER=0: dsyr2k as before (set in brisk_solve) */
-static double g_split[8]; static int g_split_on = -1;
-static void split_print(void) { fprintf(stderr, "   [assembly split: sparse-sparse %.2fs; row-product: setup %.2fs, dgemm %.2fs (%.3g flops, %.0f calls, %.1f GF/s), gather %.2fs (%.3g entries, %.2f ns each)]\n", g_split[0], g_split[1], g_split[2], g_split[4], g_split[5], g_split[4] / (g_split[2] + 1e-30) / 1e9, g_split[3], g_split[6], 1e9 * g_split[3] / (g_split[6] + 1e-30)); }
-static int g_nofastl = 0;
 static void schur_sdp(const Block *B, BS *s, int m, double *M) {
     if (g_bpos && g_schol) {
         const long k = B - g_blk0;
@@ -1974,18 +1969,14 @@ static void schur_sdp(const Block *B, BS *s, int m, double *M) {
             for (int t = 0; t < B->ncon; t++) g_loc[B->con[t]] = t;
             const int use_buf = g_bsoff && g_bsoff[k] && g_lbuf_all;
             if (use_buf) { g_lbuf = g_lbuf_all; g_cur_blk = B; }
-            const double tf0 = g_asmdbg ? wtime() : 0;
             schur_sdp_id(B, s, m, M, 0);
-            const double tf1 = g_asmdbg ? wtime() : 0;
             if (use_buf) {
                 const size_t *of = g_bsoff[k];
                 const int *ix = g_bsidx[k], nq = g_bsn[k];
                 double *lb = g_lbuf;
                 for (int q = 0; q < nq; q++) { g_pm[of[q]] += lb[ix[q]]; lb[ix[q]] = 0; }
                 g_lbuf = NULL; g_cur_blk = NULL;
-                if (g_asmdbg) { g_asmf[0] += wtime() - tf1; g_asmf[2] += nq; }
             }
-            if (g_asmdbg) g_asmf[1] += tf1 - tf0;
             for (int t = 0; t < B->ncon; t++) g_loc[B->con[t]] = -1;
             g_pos = NULL;
             return;
@@ -2010,15 +2001,11 @@ static void schur_sdp_vals(const Block *B, BS *s, int m, double *M, long k, int 
  * the classes of constraint t), then a sparse dot of each row s >= t of G with it. Every entry
  * of M is formed by one thread in a fixed order (independent of the thread count). */
 static void lower_to_full(int n, double *A);
-static double g_clst[3]; static int g_clsdbg = -1;
 /* the K x K cores, one per thread of the team that assembles (freed at the end of a solve) */
 #define CLS_NT 256
 static double *g_mkbuf[CLS_NT]; static size_t g_mkcap[CLS_NT];
 static void cls_release(void) { for (int t = 0; t < CLS_NT; t++) { free(g_mkbuf[t]); g_mkbuf[t] = NULL; g_mkcap[t] = 0; } }
-static void cls_print(void) { fprintf(stderr, "   [class route: core %.2fs, symmetrize %.2fs, map %.2fs]\n", g_clst[0], g_clst[1], g_clst[2]); }
 static void schur_cls(const Block *B, BS *s, int m, double *M) {
-    if (g_clsdbg < 0) { g_clsdbg = getenv("BRISK_CLSDBG") != NULL; if (g_clsdbg) atexit(cls_print); }
-    const double tc0 = g_clsdbg ? wtime() : 0;
     const Block *V = B->cb;
     const int K = V->ncon, nl = B->ncon;
     const int *gp = B->cg_ptr, *gk = B->cg_k, *con = B->con;
@@ -2032,18 +2019,17 @@ static void schur_cls(const Block *B, BS *s, int m, double *M) {
     const size_t need = (size_t)K * K;
     double *MK;
     if (tid < CLS_NT) {
-        if (need > g_mkcap[tid]) { free(g_mkbuf[tid]); g_mkbuf[tid] = amalloc(sizeof(double) * need); g_mkcap[tid] = need; }
+        if (need > g_mkcap[tid]) { free(g_mkbuf[tid]); g_mkbuf[tid] = NULL; g_mkcap[tid] = 0; g_mkbuf[tid] = pamalloc(sizeof(double) * need); brisk_persist(g_mkbuf[tid]); g_mkcap[tid] = g_mkbuf[tid] ? need : 0; }
         MK = g_mkbuf[tid];
-    } else MK = amalloc(sizeof(double) * need);
+    } else MK = pamalloc(sizeof(double) * need);
+    if (!MK) return;          /* (8 December 2026, ISSUES 978) inside a region (ip, the per-block regions): recorded, raised after it */
     if (ip) memset(MK, 0, sizeof(double) * need); else pzero(need, MK);
     if (ip) g_direct_t = 1; else g_direct_g = 1;
     BS v = *s;
     schur_sdp_id(V, &v, K, MK, 0);
     if (ip) g_direct_t = 0; else g_direct_g = 0;
-    const double tc1 = g_clsdbg ? wtime() : 0;
     lower_to_full(K, MK);
-    const double tc2 = g_clsdbg ? wtime() : 0;
-    double *const lbuf = (g_lbuf && B == g_cur_blk && !g_nofastl) ? g_lbuf : NULL;
+    double *const lbuf = (g_lbuf && B == g_cur_blk) ? g_lbuf : NULL;
     const size_t lnl = (size_t)g_nl;
     /* panels of W constraints t: Tc = M_K G(panel)' (K x W, by columns: axpys along K), stored by
      * rows (Tr: W values of a class side by side), then for every row u >= t0 the W sums
@@ -2052,14 +2038,17 @@ static void schur_cls(const Block *B, BS *s, int m, double *M) {
     const int np = (nl + W - 1) / W;
     const int par = nthreads() > 1 && !ip && np > 1;
     ASM_TL_MASTER;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (par)
     {
         ASM_TL_TEAM;
-        double *Tc = amalloc(sizeof(double) * ((size_t)K * W + 1));
-        double *Tr = amalloc(sizeof(double) * ((size_t)K * W + 1));
-        double *Mp = amalloc(sizeof(double) * ((size_t)nl * W + 1));
+        double *Tc = pamalloc(sizeof(double) * ((size_t)K * W + 1));
+        double *Tr = pamalloc(sizeof(double) * ((size_t)K * W + 1));
+        double *Mp = pamalloc(sizeof(double) * ((size_t)nl * W + 1));
+        const int ok_ = Tc && Tr && Mp;     /* (8 December 2026, ISSUES 978) a buffer not allocated: the failure recorded, this thread's panels skipped */
         #pragma omp for schedule(dynamic, 1)
         for (int p = 0; p < np; p++) {
+            if (!ok_) continue;
             const int t0 = p * W, w = t0 + W <= nl ? W : nl - t0;
             for (int j = 0; j < w; j++) {
                 double *tc = Tc + (size_t)j * K;
@@ -2099,11 +2088,11 @@ static void schur_cls(const Block *B, BS *s, int m, double *M) {
         ASM_TL_DONE;
     }
     if (tid >= CLS_NT) free(MK);
-    if (g_clsdbg && !ip) { g_clst[0] += tc1 - tc0; g_clst[1] += tc2 - tc1; g_clst[2] += wtime() - tc2; }
+    brisk_par_raise(pm_);
 }
 int g_asmsp = 0;   /* 5.12: the row products of this assembly in single precision (set by the embedding) */
 #define GBMAX 8
-static int g_gbatch = -1;   /* 5.12: constraints a batch of the symmetric gather (BRISK_GBATCH, 1..8) */
+static const int g_gbatch = GBMAX;   /* 5.12: constraints a batch of the symmetric gather */
 /* 16 October 2026 (ISSUES 96a): the batched route of a block whose constraints are all monomial. For a chunk of
  * constraints a0 .. a1: S_a = A_a Zi (row i of A_a holds the entry (i, k, v): row i of S_a is v times row k of
  * Zi, which is column k, Zi being symmetric), G = X [S_a0 | ... ] in one product of n x (cn) x n, then
@@ -2121,8 +2110,6 @@ static void schur_mono(const Block *B, BS *s, int m, double *M) {
     int c = 8; if (c > ns) c = ns;
     double *S = amalloc(sizeof(double) * n2 * c), *G = amalloc(sizeof(double) * n2 * c), *GT = amalloc(sizeof(double) * n2 * c);
     const int par = nthreads() > 1 && !in_par();
-    static int mdbg = -1; if (mdbg < 0) mdbg = getenv("BRISK_MONODBG") != NULL;
-    double tm[4] = { 0, 0, 0, 0 }, t0 = mdbg ? wtime() : 0;
     for (int a0 = 0; a0 < ns; a0 += c) {
         const int a1 = a0 + c < ns ? a0 + c : ns, cc = a1 - a0, cn = cc * n;
         #pragma omp parallel for schedule(static) if (par && cc > 1)
@@ -2135,9 +2122,7 @@ static void schur_mono(const Block *B, BS *s, int m, double *M) {
                 for (int e = e0; e < e1; e++) sj[ffr[e]] = ffv[e] * zj[ffc[e]];
             }
         }
-        if (mdbg) { tm[0] += wtime() - t0; t0 = wtime(); }
         pdgemm("N", "N", &n, &cn, &n, &DONE, X, &n, S, &n, &DZERO, G, &n);
-        if (mdbg) { tm[1] += wtime() - t0; t0 = wtime(); }
         /* the chunk's products interleaved, the chunk index fastest (GT[a + p c] = G_a[p]): the gather for a
          * constraint b then reads, per entry, cc contiguous values and adds them to cc accumulators (SIMD), where
          * the layout G_a after G_a read one cache line per entry and chunk member (qst_6q_25: 1.98 s of
@@ -2147,7 +2132,6 @@ static void schur_mono(const Block *B, BS *s, int m, double *M) {
             const int p1 = p0 + 256 < (int)n2 ? p0 + 256 : (int)n2;
             for (int a = 0; a < cc; a++) { const double *Ga = G + (size_t)a * n2; double *gt = GT + a; for (int p = p0; p < p1; p++) gt[(size_t)p * cc] = Ga[p]; }
         }
-        if (mdbg) { tm[2] += wtime() - t0; t0 = wtime(); }
         if (par) blas_serial_begin();
         #pragma omp parallel for schedule(dynamic, 16) if (par && ns - a0 > 32)
         for (int b = a0; b < ns; b++) {
@@ -2162,9 +2146,7 @@ static void schur_mono(const Block *B, BS *s, int m, double *M) {
             for (int q = 0; q < cc; q++) if (b >= a0 + q) MADD(B->con[B->slist[a0 + q]], cb, acc[q]);
         }
         if (par) blas_serial_end();
-        if (mdbg) { tm[3] += wtime() - t0; t0 = wtime(); }
     }
-    if (mdbg) printf("   [mono route n %d ns %d chunk %d: rows %.3f, product %.3f, interleave %.3f, gather %.3f s]\n", n, ns, c, tm[0], tm[1], tm[2], tm[3]);
     free(S); free(G); free(GT);
 }
 /* 5.18 (ISSUES 96a): the Weyl route. Every constraint is A_b[c ^ x_b, c] = k_b (-1)^(z_b . c) (problem.c), so with
@@ -2185,18 +2167,20 @@ static void schur_weyl_pd(const Block *B, BS *s, int m, double *M) {
     int q = 0; while ((1 << q) < d) q++;
     const size_t D2 = (size_t)d * d;
     const int *ap = B->wpd_ap; const unsigned char *ti = B->wpd_t;
-    static int wdbg = -1; if (wdbg < 0) wdbg = getenv("BRISK_MONODBG") != NULL;
-    double tm[3] = { 0, 0, 0 }, t0 = wdbg ? wtime() : 0;
-    double *Xr = amalloc(sizeof(double) * D2), *Xi = amalloc(sizeof(double) * D2);
-    double *Wr = amalloc(sizeof(double) * D2), *Wi = amalloc(sizeof(double) * D2), *Ws = amalloc(sizeof(double) * D2);
+    /* (8 December 2026, ISSUES 978) inside a per-block region too: a buffer not allocated returns (recorded; raised after the region) */
+    double *Xr = pamalloc(sizeof(double) * D2), *Xi = pamalloc(sizeof(double) * D2);
+    double *Wr = pamalloc(sizeof(double) * D2), *Wi = pamalloc(sizeof(double) * D2), *Ws = pamalloc(sizeof(double) * D2);
+    if (!Xr || !Xi || !Wr || !Wi || !Ws) { free(Xr); free(Xi); free(Wr); free(Wi); free(Ws); return; }
     weylpd_split(s->X, n, k, Xr, Xi);
     weylpd_split(s->Zi, n, k, Wr, Wi);
     for (size_t i = 0; i < D2; i++) Ws[i] = Wr[i] + Wi[i];
     int c = (int)fmin(16.0, fmax(1.0, 8e6 / (6.0 * (double)D2)));   /* (six chunk arrays within 8 million entries: 64 MB) */
     if (c > ns) c = ns;
-    double *Br = amalloc(sizeof(double) * D2 * c), *Bi = amalloc(sizeof(double) * D2 * c), *Bs = amalloc(sizeof(double) * D2 * c);
-    double *P1 = amalloc(sizeof(double) * D2 * c), *P2 = amalloc(sizeof(double) * D2 * c), *P3 = amalloc(sizeof(double) * D2 * c);
+    double *Br = pamalloc(sizeof(double) * D2 * c), *Bi = pamalloc(sizeof(double) * D2 * c), *Bs = pamalloc(sizeof(double) * D2 * c);
+    double *P1 = pamalloc(sizeof(double) * D2 * c), *P2 = pamalloc(sizeof(double) * D2 * c), *P3 = pamalloc(sizeof(double) * D2 * c);
+    if (!Br || !Bi || !Bs || !P1 || !P2 || !P3) { free(Xr); free(Xi); free(Wr); free(Wi); free(Ws); free(Br); free(Bi); free(Bs); free(P1); free(P2); free(P3); return; }
     const int par = nthreads() > 1 && !in_par();
+    const int pm_ = brisk_par_mark();
     for (int a0 = 0; a0 < ns; a0 += c) {
         const int a1 = a0 + c < ns ? a0 + c : ns, cc = a1 - a0, cn = cc * d;
         /* B_a = D_a Xc: (D_a Xc)[r, col] = (-1)^(az . (r ^ ax)) Xc[r ^ ax, col] */
@@ -2211,20 +2195,20 @@ static void schur_weyl_pd(const Block *B, BS *s, int m, double *M) {
                     br[o] = sg * Xr[src]; bi[o] = sg * Xi[src]; bs[o] = br[o] + bi[o];
                 }
         }
-        if (wdbg) { tm[0] += wtime() - t0; t0 = wtime(); }
         pdgemm("N", "N", &d, &cn, &d, &DONE, Wr, &d, Br, &d, &DZERO, P1, &d);
         pdgemm("N", "N", &d, &cn, &d, &DONE, Wi, &d, Bi, &d, &DZERO, P2, &d);
         pdgemm("N", "N", &d, &cn, &d, &DONE, Ws, &d, Bs, &d, &DZERO, P3, &d);
-        if (wdbg) { tm[1] += wtime() - t0; t0 = wtime(); }
         if (par) blas_serial_begin();
         ASM_TL_MASTER;
         #pragma omp parallel if (par && cc > 1)
         {
             ASM_TL_TEAM;
-            double *Hr = malloc(sizeof(double) * D2), *Hi = malloc(sizeof(double) * D2);
-            char *done = malloc(d);
+            double *Hr = pmalloc(sizeof(double) * D2), *Hi = pmalloc(sizeof(double) * D2);
+            char *done = pmalloc(d);
+            const int ok_ = Hr && Hi && done;     /* (8 December 2026, ISSUES 978) (these three were not checked) */
             #pragma omp for schedule(dynamic, 1)
             for (int a = a0; a < a1; a++) {
+                if (!ok_) continue;
                 const size_t ob = (size_t)(a - a0) * D2;
                 const double *p1 = P1 + ob, *p2 = P2 + ob, *p3 = P3 + ob;
                 memset(done, 0, d);
@@ -2255,10 +2239,10 @@ static void schur_weyl_pd(const Block *B, BS *s, int m, double *M) {
             ASM_TL_DONE;
         }
         if (par) blas_serial_end();
-        if (wdbg) { tm[2] += wtime() - t0; t0 = wtime(); }
+        if (brisk_par_failed(pm_)) break;
     }
-    if (wdbg) printf("   [Weyl route in complex form, d %d ns %d: rows %.3f, products %.3f, transforms and pairs %.3f s]\n", d, ns, tm[0], tm[1], tm[2]);
     free(Xr); free(Xi); free(Wr); free(Wi); free(Ws); free(Br); free(Bi); free(Bs); free(P1); free(P2); free(P3);
+    brisk_par_raise(pm_);
 }
 static void schur_weyl(const Block *B, BS *s, int m, double *M) {
     if (B->wpd) { schur_weyl_pd(B, s, m, M); return; }
@@ -2268,14 +2252,15 @@ static void schur_weyl(const Block *B, BS *s, int m, double *M) {
     const int *foff = B->foff, *ffr = B->ffr, *ffc = B->ffc;
     const double *ffv = B->ffv;
     int c = 8; if (c > ns) c = ns;
-    double *S = amalloc(sizeof(double) * n2 * c), *G = amalloc(sizeof(double) * n2 * c);
+    /* (8 December 2026, ISSUES 978) inside a per-block region too: a buffer not allocated returns (recorded; raised after the region) */
+    double *S = pamalloc(sizeof(double) * n2 * c), *G = pamalloc(sizeof(double) * n2 * c);
     /* the constraints by their translation x: only the diagonals that some b >= a needs are transformed */
-    int *xcnt = calloc(n + 1, sizeof(int)), *xlast = malloc(sizeof(int) * n);
+    int *xcnt = pcalloc(n + 1, sizeof(int)), *xlast = pmalloc(sizeof(int) * n);
+    if (!S || !G || !xcnt || !xlast) { free(S); free(G); free(xcnt); free(xlast); return; }
+    const int pm_ = brisk_par_mark();
     for (int x = 0; x < n; x++) xlast[x] = -1;
     for (int b = 0; b < ns; b++) { xcnt[B->wx[b]]++; xlast[B->wx[b]] = b; }
     const int par = nthreads() > 1 && !in_par();
-    static int wdbg = -1; if (wdbg < 0) wdbg = getenv("BRISK_MONODBG") != NULL;
-    double tm[3] = { 0, 0, 0 }, t0 = wdbg ? wtime() : 0;
     for (int a0 = 0; a0 < ns; a0 += c) {
         const int a1 = a0 + c < ns ? a0 + c : ns, cc = a1 - a0, cn = cc * n;
         #pragma omp parallel for schedule(static) if (par && cc > 1)
@@ -2288,18 +2273,17 @@ static void schur_weyl(const Block *B, BS *s, int m, double *M) {
                 for (int e = e0; e < e1; e++) sj[ffr[e]] = ffv[e] * zj[ffc[e]];
             }
         }
-        if (wdbg) { tm[0] += wtime() - t0; t0 = wtime(); }
         pdgemm("N", "N", &n, &cn, &n, &DONE, X, &n, S, &n, &DZERO, G, &n);
-        if (wdbg) { tm[1] += wtime() - t0; t0 = wtime(); }
         if (par) blas_serial_begin();
         ASM_TL_MASTER;
         #pragma omp parallel if (par && cc > 1)
         {
             ASM_TL_TEAM;
-            double *H = malloc(sizeof(double) * n2);      /* H[x n + z] */
-            char *done = malloc(n);
+            double *H = pmalloc(sizeof(double) * n2);      /* H[x n + z] */
+            char *done = pmalloc(n);
             #pragma omp for schedule(dynamic, 1)
             for (int a = a0; a < a1; a++) {
+                if (!H || !done) continue;              /* (8 December 2026, ISSUES 978) (not checked before) */
                 const double *Ga = G + (size_t)(a - a0) * n2;
                 memset(done, 0, n);
                 const int ca = B->con[B->slist[a]];
@@ -2318,18 +2302,17 @@ static void schur_weyl(const Block *B, BS *s, int m, double *M) {
             ASM_TL_DONE;
         }
         if (par) blas_serial_end();
-        if (wdbg) { tm[2] += wtime() - t0; t0 = wtime(); }
+        if (brisk_par_failed(pm_)) break;
     }
-    if (wdbg) printf("   [Weyl route n %d ns %d: rows %.3f, product %.3f, transforms and pairs %.3f s]\n", n, ns, tm[0], tm[1], tm[2]);
     free(S); free(G); free(xcnt); free(xlast);
+    brisk_par_raise(pm_);
 }
 /* 14 November 2026: the upper triangle of C = A B' (A, B n x k, column-major, leading dimension n), by dgemm on panels
  * of 64 columns, each panel's rows up to its last column: about n^2 k flops instead of the 2 n^2 k of dsyr2k or of the
  * full product. The NT direction's symmetric product W A W = Xs Ts' needs only this triangle (ISSUES 885). Portable:
  * no ?gemmt, which Accelerate and the reference BLAS lack. */
-static int g_ntup_w = 0;   /* (test) BRISK_NTUPW: the panel width */
+static const int g_ntup_w = 128;   /* the panel width of gemm_upper_nt */
 static void gemm_upper_nt(int n, int k, const double *A, const double *Bm, double *C) {
-    if (!g_ntup_w) { const char *e = getenv("BRISK_NTUPW"); g_ntup_w = e ? atoi(e) : 128; }
     const int PW = g_ntup_w;
     for (int c0 = 0; c0 < n; c0 += PW) {
         const int w = n - c0 < PW ? n - c0 : PW, mr = c0 + w;
@@ -2356,13 +2339,15 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
 
     /* phase 1: sparse-sparse pairs. Parallel over rows unless each row is a big
      * BLAS call (then BLAS itself should get the threads). */
-    int *scon = malloc(sizeof(int) * (ns + 1));
+    /* (8 December 2026, ISSUES 978) this function runs inside the per-block regions too (schur_sdp_vals, schur_lr_run): its allocations
+     * there record a failure and return (pamalloc, pmalloc), and the thread that started the region raises it */
+    int *scon = pmalloc(sizeof(int) * (ns + 1));
+    if (!scon) return;
     for (int b = 0; b < ns; b++) scon[b] = B->con[B->slist[b]];
-    if (g_split_on < 0) { g_split_on = getenv("BRISK_ASMSPLIT") != NULL; if (g_split_on) atexit(split_print); }
     const int par1 = nthreads() > 1 && ns > 32 && !in_par();
     /* 4.23: pairs of this block's sparse constraints go straight to its local buffer: the
      * local indices are slist[b] >= slist[a] (no g_loc lookups per pair) */
-    double *const lbuf = (g_lbuf && B == g_cur_blk && !g_nofastl) ? g_lbuf : NULL;
+    double *const lbuf = (g_lbuf && B == g_cur_blk) ? g_lbuf : NULL;
     const int *const sl = B->slist;
     const size_t lnl = (size_t)g_nl;
     /* 5.5: the live region (problem.c): X and Zi in the order of the indices' death */
@@ -2371,10 +2356,10 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
     const int sp = g_asmsp && B->live;        /* 5.12: the row products in single precision (see g_asmsp) */
     /* 5.12: NT (the view X = Zi = W): X A Zi + Zi A X = 2 W A W, the symmetric gather's product
      * with inner dimension r instead of 2r, and the symmetric gather in double precision too */
-    const int xzs = X == Zi && !ENV_ON("BRISK_NOXZS");
-    if (g_gbatch < 0) { const char *e = getenv("BRISK_GBATCH"); g_gbatch = e ? atoi(e) : GBMAX; if (g_gbatch < 1) g_gbatch = 1; if (g_gbatch > GBMAX) g_gbatch = GBMAX; }
+    const int xzs = X == Zi;
     if (B->live && sp) {
-        XPf = amalloc(sizeof(float) * n2); ZPf = amalloc(sizeof(float) * n2);
+        XPf = pamalloc(sizeof(float) * n2); ZPf = pamalloc(sizeof(float) * n2);
+        if (!XPf || !ZPf) { free(XPf); free(ZPf); free(scon); return; }
         const int *pm = B->lv_perm;
         #pragma omp parallel for schedule(static) if (nthreads() > 1 && n >= 256 && !in_par())
         for (int j = 0; j < n; j++) {
@@ -2383,7 +2368,8 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
             for (int i = 0; i < n; i++) { xo[i] = (float)xj[pm[i]]; zo[i] = (float)zj[pm[i]]; }
         }
     } else if (B->live) {
-        XP = amalloc(sizeof(double) * n2); ZP = amalloc(sizeof(double) * n2);
+        XP = pamalloc(sizeof(double) * n2); ZP = pamalloc(sizeof(double) * n2);
+        if (!XP || !ZP) { free(XP); free(ZP); free(scon); return; }
         const int *pm = B->lv_perm;
         #pragma omp parallel for schedule(static) if (nthreads() > 1 && n >= 256 && !in_par())
         for (int j = 0; j < n; j++) {
@@ -2394,13 +2380,18 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
     }
     if (par1) blas_serial_begin();
     ASM_TL_MASTER;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (par1)
     {
         ASM_TL_TEAM;
+        /* (8 December 2026, ISSUES 978) the thread's work buffers, allocated when first needed: one that cannot be allocated
+         * (pamalloc, pmalloc, pcalloc: the failure recorded) ends this thread's share (bad_), every construct still reached;
+         * the caller's thread raises it after the region */
+        int bad_ = 0;
         double *Xp = NULL, *Tm = NULL, *G = NULL, *tmp = NULL, *acc = NULL, *Xs = NULL, *Ts = NULL;
         float *Xsf = NULL, *Tsf = NULL, *Gf = NULL;
         int *rmap = NULL, *cptr = NULL;
-        /* 5.12: the batched gather (BRISK_GBATCH, 8; 1 off): consecutive symmetric-path constraints
+        /* 5.12: the batched gather (8 constraints): consecutive symmetric-path constraints
          * in groups of gbat, one pass over the entries for all of them (see below) */
         double *accB = NULL, *bXs = NULL, *bTs = NULL, *bG = NULL; float *bXsf = NULL, *bTsf = NULL, *bGf = NULL;
         size_t bXcap = 0, bTcap = 0;
@@ -2409,6 +2400,7 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
         const int nchunk = (ns + gbat - 1) / gbat;
         #pragma omp for schedule(dynamic, 1)
         for (int cb_ = 0; cb_ < nchunk; cb_++) {
+          if (bad_) continue;
           const int a_lo = cb_ * gbat, a_hi = a_lo + gbat < ns ? a_lo + gbat : ns;
           if (gbat > 1 && a_hi - a_lo > 1) {
             int okb = 1;
@@ -2419,12 +2411,11 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                  * read once for the batch (the sums of b < a0 + j formed and dropped). Each accumulator takes its
                  * terms in the order of the route without batches, so the results are its. */
                 const int nbt = a_hi - a_lo, a0 = a_lo;
-                const double ts0 = g_split_on ? wtime() : 0;
-                if (!Xs) { Xs = amalloc(sizeof(double) * 2 * n2); Ts = amalloc(sizeof(double) * 2 * n2); }
-                if (!rmap) rmap = malloc(sizeof(int) * n);
-                if (!accB) accB = calloc(((size_t)ns + 1) * GBMAX, sizeof(double));
-                if (!sG) sG = amalloc(sizeof(double) * GBMAX * n2);
-                double tpr = 0;
+                if (!Xs) { Xs = pamalloc(sizeof(double) * 2 * n2); Ts = pamalloc(sizeof(double) * 2 * n2); }
+                if (!rmap) rmap = pmalloc(sizeof(int) * n);
+                if (!accB) accB = pcalloc(((size_t)ns + 1) * GBMAX, sizeof(double));
+                if (!sG) sG = pamalloc(sizeof(double) * GBMAX * n2);
+                if (!Xs || !Ts || !rmap || !accB || !sG) { bad_ = 1; continue; }
                 for (int j = 0; j < nbt; j++) {
                     const SpSym *Aj = &B->A[B->slist[a0 + j]];
                     const int r = Aj->nr;
@@ -2436,15 +2427,10 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         double *tk = Ts + (size_t)rmap[Aj->fr[e]] * n;
                         for (int i = 0; i < n; i++) tk[i] += v * zq[i];
                     }
-                    const double tp0 = g_split_on ? wtime() : 0;
                     /* NT (X = Zi = W): Xs Ts' = W A W is symmetric and H = 2 W A W: its upper triangle alone, half the flops */
-                    if (xzs && g_ntupper) gemm_upper_nt(n, r, Xs, Ts, sG + (size_t)j * n2);
+                    if (xzs) gemm_upper_nt(n, r, Xs, Ts, sG + (size_t)j * n2);
                     else BL(dsyr2k_)("U", "N", &n, &r, &DONE, Xs, &n, Ts, &n, &DZERO, sG + (size_t)j * n2, &n);
-                    if (g_split_on) { tpr += wtime() - tp0;
-                        #pragma omp atomic
-                        g_split[4] += (xzs && g_ntupper ? 1.0 : 2.0) * n * (double)n * r; }
                 }
-                const double ts1 = g_split_on ? wtime() : 0;
                 const int *cp = B->lu_cp, *ca = B->lu_ca, *cr = B->lu_cr; const double *cv = B->lu_cv;
                 double ne = 0;
                 for (int q = 0; q < n; q++) {
@@ -2469,14 +2455,11 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                     const int aj = a0 + j;
                     const size_t cij = B->con[B->slist[aj]];
                     for (int b = aj; b < ns; b++) {
-                        const double sum = (xzs && g_ntupper ? 2.0 : 1.0) * accB[(size_t)(b - a0) * GBMAX + j];
+                        const double sum = (xzs ? 2.0 : 1.0) * accB[(size_t)(b - a0) * GBMAX + j];
                         if (lbuf) lbuf[(size_t)sl[aj] * lnl + sl[b]] += sum; else MADDL(scon[b], cij, sum);
                     }
                 }
                 memset(accB, 0, sizeof(double) * (size_t)(ns - a0) * GBMAX);
-                if (g_split_on) { const double ts2 = wtime();
-                    #pragma omp critical(split)
-                    { g_split[1] += ts1 - ts0 - tpr; g_split[2] += tpr; g_split[3] += ts2 - ts1; g_split[5] += nbt; g_split[6] += ne * nbt; } }
                 continue;
             }
             if (okb) {
@@ -2486,10 +2469,10 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                  * constraint, row and value are read once for the batch and the additions are
                  * contiguous. The sums of b < a0 + j (below the diagonal) are formed and dropped. */
                 const int nbt = a_hi - a_lo, a0 = a_lo;
-                const double tr0 = g_asmdbg ? wtime() : 0, ts0 = g_split_on ? wtime() : 0;
-                if (!rmap) rmap = malloc(sizeof(int) * n);
-                if (!cptr) cptr = malloc(sizeof(int) * (3 * (size_t)n + 3));
-                if (!accB) accB = calloc(((size_t)ns + 1) * GBMAX, sizeof(double));
+                if (!rmap) rmap = pmalloc(sizeof(int) * n);
+                if (!cptr) cptr = pmalloc(sizeof(int) * (3 * (size_t)n + 3));
+                if (!accB) accB = pcalloc(((size_t)ns + 1) * GBMAX, sizeof(double));
+                if (!rmap || !cptr || !accB) { bad_ = 1; continue; }
                 int *const cq = cptr + n + 1, *const hq = cptr + 2 * (n + 1);
                 const int u = B->lv_u[a0];
                 const int *rank = B->lv_rank, *cp = B->lu_cp, *ca = B->lu_ca, *cr = B->lu_cr, *chh = B->lu_ch;
@@ -2502,13 +2485,15 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                 if (needX > bXcap) { free(bXs); free(bXsf); bXs = NULL; bXsf = NULL; bXcap = needX + needX / 4; }
                 if (needT > bTcap) { free(bTs); free(bTsf); bTs = NULL; bTsf = NULL; bTcap = needT + needT / 4; }
                 if (sp) {
-                    if (!bXsf) bXsf = amalloc(sizeof(float) * bXcap);
-                    if (!bTsf) bTsf = amalloc(sizeof(float) * bTcap);
-                    if (!bGf) bGf = amalloc(sizeof(float) * (size_t)GBMAX * n * 64);
+                    if (!bXsf) bXsf = pamalloc(sizeof(float) * bXcap);
+                    if (!bTsf) bTsf = pamalloc(sizeof(float) * bTcap);
+                    if (!bGf) bGf = pamalloc(sizeof(float) * (size_t)GBMAX * n * 64);
+                    if (!bXsf || !bTsf || !bGf) { bad_ = 1; continue; }
                 } else {
-                    if (!bXs) bXs = amalloc(sizeof(double) * bXcap);
-                    if (!bTs) bTs = amalloc(sizeof(double) * bTcap);
-                    if (!bG) bG = amalloc(sizeof(double) * (size_t)GBMAX * n * 64);
+                    if (!bXs) bXs = pamalloc(sizeof(double) * bXcap);
+                    if (!bTs) bTs = pamalloc(sizeof(double) * bTcap);
+                    if (!bG) bG = pamalloc(sizeof(double) * (size_t)GBMAX * n * 64);
+                    if (!bXs || !bTs || !bG) { bad_ = 1; continue; }
                 }
                 for (int j = 0; j < nbt; j++) {
                     const SpSym *Aj = &B->A[B->slist[a0 + j]];
@@ -2547,8 +2532,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         }
                     }
                 }
-                const double ts1 = g_split_on ? wtime() : 0;
-                double tg = 0, tq = 0;
                 for (int q = 0; q < u; q++) {
                     int lo = cp[q], hi = cp[q + 1];
                     while (lo < hi) { const int mid = (lo + hi) >> 1; if (ca[mid] < a0) lo = mid + 1; else hi = mid; }
@@ -2564,14 +2547,12 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                     }
                     const int ww = q1 - q0;
                     const size_t pst = (size_t)h * ww;
-                    const double tp0 = g_split_on ? wtime() : 0;
                     for (int j = 0; j < nbt; j++) {
                         if (sp) {
                             const float one_ = 1.0f, zero_ = 0.0f;
                             BL(sgemm_)("N", "T", &h, &ww, &wj[j], &one_, bXsf + oX[j], &n, bTsf + oT[j] + q0, &u, &zero_, bGf + j * pst, &h);
                         } else pdgemm("N", "T", &h, &ww, &wj[j], &DONE, bXs + oX[j], &n, bTs + oT[j] + q0, &u, &DZERO, bG + j * pst, &h);
                     }
-                    const double tp1 = g_split_on ? wtime() : 0;
                     for (int q = q0; q < q1; q++) {
                         const size_t co = (size_t)(q - q0) * h;
                         if (sp) {
@@ -2590,11 +2571,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             }
                         }
                     }
-                    if (g_split_on) { tg += tp1 - tp0; tq += wtime() - tp1;
-                        double ne = 0; for (int q = q0; q < q1; q++) ne += cp[q + 1] - cq[q];
-                        double fl = 0; for (int j = 0; j < nbt; j++) fl += 2.0 * ww * (double)h * wj[j];
-                        #pragma omp critical(split)
-                        { g_split[4] += fl; g_split[5] += nbt; g_split[6] += ne * nbt; } }
                     q0 = q1;
                 }
                 const double hsc = xzs ? 2.0 : 1.0;
@@ -2607,14 +2583,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                     }
                 }
                 memset(accB, 0, sizeof(double) * (size_t)(ns - a0) * GBMAX);
-                if (g_split_on) {
-                    #pragma omp atomic
-                    g_split[1] += ts1 - ts0;
-                    #pragma omp atomic
-                    g_split[2] += tg;
-                    #pragma omp atomic
-                    g_split[3] += tq; }
-                if (g_asmdbg) { g_asmr[1] += wtime() - tr0; g_asmr[4] += (double)nbt * (ns - a0); }
                 continue;
             }
           }
@@ -2622,10 +2590,8 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
             const int t = B->slist[a];
             const SpSym *At = &B->A[t];
             const size_t ci = B->con[t];
-            const double tr0 = g_asmdbg ? wtime() : 0;
             if (B->route[t] == 0) {
-                const double tq0 = g_split_on ? wtime() : 0;
-                if (!tmp) tmp = amalloc(sizeof(double) * (fend + 1));
+                if (!tmp && !(tmp = pamalloc(sizeof(double) * (fend + 1)))) { bad_ = 1; break; }
                 const int k0 = foff[a];
                 double *restrict tp = tmp;
                 if (At->ef == 1) {                     /* fused single pass: diagonal unit-type */
@@ -2655,30 +2621,29 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                     for (int k = kb + 1; k < ke; k++) sum += tp[k];
                     if (lbuf) lbuf[(size_t)sl[a] * lnl + sl[b]] += sum; else MADDL(scon[b], ci, sum);
                 }
-                if (g_split_on) {
-                    #pragma omp atomic
-                    g_split[0] += wtime() - tq0; }
             } else {
                 if (!Xp) {
-                    Xp = amalloc(sizeof(double) * n2);
-                    Tm = amalloc(sizeof(double) * n2);
-                    G  = amalloc(sizeof(double) * n2);
-                    if (!rmap) rmap = malloc(sizeof(int) * n);   /* (the batched route may have it: leaked before 19 October 2026) */
+                    Xp = pamalloc(sizeof(double) * n2);
+                    Tm = pamalloc(sizeof(double) * n2);
+                    G  = pamalloc(sizeof(double) * n2);
+                    if (!rmap) rmap = pmalloc(sizeof(int) * n);   /* (the batched route may have it: leaked before 19 October 2026) */
                 }
-                const double ts0 = g_split_on ? wtime() : 0;
+                if (!Xp || !Tm || !G || !rmap) { bad_ = 1; break; }
                 int r = At->nr;
                 if (B->live && B->route[t] == 1 && B->lu_cp && (B->symg || sp || xzs)) {
                     /* 5.12, the symmetric gather: H = X A_a Zi + Zi A_a X = [X Zi] [A_a Zi; A_a X] by one
                      * product of inner dimension 2r, read at the upper triangle of the permuted order
                      * only (<A_b, X A_a Zi> = <A_b, H>/2; the diagonal values are halved): half the
                      * entries of the gather for the same flops (the panels stop at the diagonal) */
-                    if (!acc) { acc = calloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = malloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!acc) { acc = pcalloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = pmalloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!acc || !cptr) { bad_ = 1; break; }
                     int *const cq = cptr + n + 1, *const hq = cptr + 2 * (n + 1);
                     const int u = B->lv_u[a];
                     const int *rank = B->lv_rank, *cp = B->lu_cp, *ca = B->lu_ca, *cr = B->lu_cr, *chh = B->lu_ch;
                     const double *cv = B->lu_cv;
                     if (sp) {
-                        if (!Xsf) { Xsf = amalloc(sizeof(float) * 2 * n2); Tsf = amalloc(sizeof(float) * 2 * n2); Gf = amalloc(sizeof(float) * n2); }
+                        if (!Xsf) { Xsf = pamalloc(sizeof(float) * 2 * n2); Tsf = pamalloc(sizeof(float) * 2 * n2); Gf = pamalloc(sizeof(float) * n2); }
+                        if (!Xsf || !Tsf || !Gf) { bad_ = 1; break; }
                         for (int k = 0; k < r; k++) {
                             rmap[At->rows[k]] = k;
                             memcpy(Xsf + (size_t)k * n, XPf + (size_t)rank[At->rows[k]] * n, sizeof(float) * (size_t)u);
@@ -2694,7 +2659,8 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             for (int i = 0; i < u; i++) { tk[i] += v * zq[i]; tx[i] += v * xq[i]; }
                         }
                     } else {
-                    if (!Xs) { Xs = amalloc(sizeof(double) * 2 * n2); Ts = amalloc(sizeof(double) * 2 * n2); }
+                    if (!Xs) { Xs = pamalloc(sizeof(double) * 2 * n2); Ts = pamalloc(sizeof(double) * 2 * n2); }
+                    if (!Xs || !Ts) { bad_ = 1; break; }
                     for (int k = 0; k < r; k++) {
                         rmap[At->rows[k]] = k;
                         memcpy(Xs + (size_t)k * n, XP + (size_t)rank[At->rows[k]] * n, sizeof(double) * (size_t)u);
@@ -2710,8 +2676,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         for (int i = 0; i < u; i++) { tk[i] += v * zq[i]; tx[i] += v * xq[i]; }
                     }
                     }
-                    const double ts1 = g_split_on ? wtime() : 0;
-                    double tg = 0, tq = 0;
                     for (int q = 0; q < u; q++) {
                         int lo = cp[q], hi = cp[q + 1];
                         while (lo < hi) { const int mid = (lo + hi) >> 1; if (ca[mid] < a) lo = mid + 1; else hi = mid; }
@@ -2728,13 +2692,11 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             h = hn; area += hq[q1]; q1++;
                         }
                         const int ww = q1 - q0;
-                        const double tp0 = g_split_on ? wtime() : 0;
                         if (sp) {
                             const float one_ = 1.0f, zero_ = 0.0f;
                             BL(sgemm_)("N", "T", &h, &ww, &r2, &one_, Xsf, &n, Tsf + q0, &u, &zero_, Gf, &h);
                         } else
                         pdgemm("N", "T", &h, &ww, &r2, &DONE, Xs, &n, Ts + q0, &u, &DZERO, G, &h);
-                        const double tp1 = g_split_on ? wtime() : 0;
                         if (sp)
                             for (int q = q0; q < q1; q++) {
                                 const float *gq = Gf + (size_t)(q - q0) * h;
@@ -2745,10 +2707,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             const double *gq = G + (size_t)(q - q0) * h;
                             for (int e = cq[q]; e < cp[q + 1]; e++) acc[ca[e] - a] += cv[e] * gq[cr[e]];
                         }
-                        if (g_split_on) { tg += tp1 - tp0; tq += wtime() - tp1;
-                            double ne = 0; for (int q = q0; q < q1; q++) ne += cp[q + 1] - cq[q];
-                            #pragma omp critical(split)
-                            { g_split[4] += 2.0 * ww * (double)h * r2; g_split[5] += 1; g_split[6] += ne; } }
                         q0 = q1;
                     }
                     const double hsc = xzs ? 2.0 : 1.0;          /* (W A W is half of H) */
@@ -2756,21 +2714,14 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         const double sum = hsc * acc[b - a]; acc[b - a] = 0;
                         if (lbuf) lbuf[(size_t)sl[a] * lnl + sl[b]] += sum; else MADDL(scon[b], ci, sum);
                     }
-                    if (g_split_on) {
-                        #pragma omp atomic
-                        g_split[1] += ts1 - ts0;
-                        #pragma omp atomic
-                        g_split[2] += tg;
-                        #pragma omp atomic
-                        g_split[3] += tq; }
-                    if (g_asmdbg) { g_asmr[1] += wtime() - tr0; g_asmr[4] += ns - a; }
                     continue;
                 }
                 if (B->live && B->route[t] == 1) {
                     /* the product on the staircase of the entries that the constraints b >= a read:
                      * live indices 0..u-1 (permuted), column panels, the rows above the panel's
                      * highest entry only; the panel is read while it is in the cache */
-                    if (!acc) { acc = calloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = malloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!acc) { acc = pcalloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = pmalloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!acc || !cptr) { bad_ = 1; break; }
                     int *const cq = cptr + n + 1, *const hq = cptr + 2 * (n + 1);
                     const int u = B->lv_u[a];
                     const int *rank = B->lv_rank, *cp = B->lv_cp, *ca = B->lv_ca, *cr = B->lv_cr, *chh = B->lv_ch;
@@ -2779,7 +2730,8 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                     /* 5.7: Xp (u x r, leading dimension n): column k is the column rank[rows[k]] of XP
                      * (X is symmetric), copied whole instead of gathered entry by entry */
                     if (sp) {
-                        if (!Xsf) { Xsf = amalloc(sizeof(float) * 2 * n2); Tsf = amalloc(sizeof(float) * 2 * n2); Gf = amalloc(sizeof(float) * n2); }
+                        if (!Xsf) { Xsf = pamalloc(sizeof(float) * 2 * n2); Tsf = pamalloc(sizeof(float) * 2 * n2); Gf = pamalloc(sizeof(float) * n2); }
+                        if (!Xsf || !Tsf || !Gf) { bad_ = 1; break; }
                         for (int k = 0; k < r; k++) { rmap[At->rows[k]] = k; memcpy(Xsf + (size_t)k * n, XPf + (size_t)rank[At->rows[k]] * n, sizeof(float) * (size_t)u); }
                         memset(Tsf, 0, sizeof(float) * (size_t)r * u);
                         for (int e = 0; e < At->ef; e++) {
@@ -2798,8 +2750,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         for (int i = 0; i < u; i++) tk[i] += v * zq[i];
                     }
                     }
-                    double tg = 0, tq = 0;
-                    const double ts1 = g_split_on ? wtime() : 0;
                     /* the entries still read in each column (from cq on) and the staircase: hq[q] rows are
                      * needed in column q or in a later one. Panels end where the staircase has fallen to
                      * 3/4 of its height at the panel's start (at least 24 columns): few products, each on
@@ -2810,14 +2760,13 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         cq[q] = lo; hq[q] = lo < cp[q + 1] ? chh[lo] : 0;
                     }
                     for (int q = u - 2; q >= 0; q--) if (hq[q + 1] > hq[q]) hq[q] = hq[q + 1];
-                    static double pfrac = -1; if (pfrac < 0) pfrac = getenv("BRISK_LIVEFRAC") ? atof(getenv("BRISK_LIVEFRAC")) : 0.75;
+                    static const double pfrac = 0.75;   /* a panel grows while its rows reach this share of its first one's height */
                     for (int q0 = 0; q0 < u; ) {
                         const int h = hq[q0];
                         if (h == 0) break;                             /* (nothing is read from here on) */
                         int q1 = q0 + 1;
                         while (q1 < u && (q1 - q0 < 24 || hq[q1] >= pfrac * h)) q1++;
                         const int ww = q1 - q0;
-                        const double tp0 = g_split_on ? wtime() : 0;
                         /* G[p, q - q0] = sum_k Xp[p, k] Tm[q, k]: the entry (p, q) of X A Zi */
                         /* 5.7: the panel as h x ww (column q contiguous): the gather reads one column of
                          * h doubles at a time (in the first-level cache) instead of striding across the panel */
@@ -2826,7 +2775,6 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             BL(sgemm_)("N", "T", &h, &ww, &r, &one_, Xsf, &n, Tsf + q0, &u, &zero_, Gf, &h);
                         } else
                         pdgemm("N", "T", &h, &ww, &r, &DONE, Xp, &n, Tm + q0, &u, &DZERO, G, &h);
-                        const double tp1 = g_split_on ? wtime() : 0;
                         if (sp)
                             for (int q = q0; q < q1; q++) {
                                 const float *gq = Gf + (size_t)(q - q0) * h;
@@ -2837,39 +2785,12 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                             const double *gq = G + (size_t)(q - q0) * h;
                             for (int e = cq[q]; e < cp[q + 1]; e++) acc[ca[e] - a] += cv[e] * gq[cr[e]];
                         }
-                        if (g_split_on) { tg += tp1 - tp0; tq += wtime() - tp1;
-                            double ne = 0; for (int q = q0; q < q1; q++) ne += cp[q + 1] - cq[q];
-                            #pragma omp critical(split)
-                            { g_split[4] += 2.0 * ww * (double)h * r; g_split[5] += 1; g_split[6] += ne; } }
                         q0 = q1;
-                    }
-                    if (getenv("BRISK_LIVECHECK")) {       /* (test: the full product as before, and the largest difference) */
-                        double *Xq = malloc(sizeof(double) * n2), *Tq = calloc(n2, sizeof(double)), *Gq = malloc(sizeof(double) * n2);
-                        for (int k = 0; k < r; k++) memcpy(Xq + (size_t)k * n, X + (size_t)At->rows[k] * n, sizeof(double) * n);
-                        for (int e = 0; e < At->ef; e++) { const int k = rmap[At->fr[e]]; const double v = At->fv[e]; const double *zq = Zi + (size_t)At->fc[e] * n; for (int j = 0; j < n; j++) Tq[k + (size_t)j * r] += v * zq[j]; }
-                        BL(dgemm_)("N", "N", &n, &n, &r, &DONE, Xq, &n, Tq, &r, &DZERO, Gq, &n);
-                        double dmax = 0, smax = 0; int bw = -1;
-                        for (int b = a; b < ns; b++) {
-                            double sum = 0;
-                            for (int k = foff[b]; k < foff[b + 1]; k++) sum += ffv[k] * Gq[ffr[k] + (size_t)ffc[k] * n];
-                            if (fabs(sum - acc[b - a]) > dmax) { dmax = fabs(sum - acc[b - a]); bw = b; }
-                            if (fabs(sum) > smax) smax = fabs(sum);
-                        }
-                        if (dmax > 1e-9 * (smax + 1e-300)) fprintf(stderr, "LIVECHECK a %d (u %d, r %d): max difference %.3e at b %d (largest value %.3e)\n", a, u, r, dmax, bw, smax);
-                        free(Xq); free(Tq); free(Gq);
                     }
                     for (int b = a; b < ns; b++) {
                         const double sum = acc[b - a]; acc[b - a] = 0;
                         if (lbuf) lbuf[(size_t)sl[a] * lnl + sl[b]] += sum; else MADDL(scon[b], ci, sum);
                     }
-                    if (g_split_on) {
-                        #pragma omp atomic
-                        g_split[1] += ts1 - ts0;
-                        #pragma omp atomic
-                        g_split[2] += tg;
-                        #pragma omp atomic
-                        g_split[3] += tq; }
-                    if (g_asmdbg) { g_asmr[1] += wtime() - tr0; g_asmr[4] += ns - a; }
                     continue;
                 }
                 if (!B->live && B->s2k && B->route[t] == 1) {
@@ -2877,8 +2798,10 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                      * and Ts = Zi(:, cols) A's values gathered by row (n x r each): its upper triangle by one dsyr2k,
                      * then <A_b, X A_a Zi> = <A_b, H> / 2 at the upper entries of b >= a (diagonal halved), column by
                      * column (the column of H in the first-level cache, the entries in memory order) */
-                    if (!Xs) { Xs = amalloc(sizeof(double) * 2 * n2); Ts = amalloc(sizeof(double) * 2 * n2); }
-                    if (!acc) { acc = calloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = malloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!Xs) { Xs = pamalloc(sizeof(double) * 2 * n2); Ts = pamalloc(sizeof(double) * 2 * n2); }
+                    if (!Xs || !Ts) { bad_ = 1; break; }
+                    if (!acc) { acc = pcalloc((size_t)ns + 1, sizeof(double)); if (!cptr) cptr = pmalloc(sizeof(int) * (3 * (size_t)n + 3)); }
+                    if (!acc || !cptr) { bad_ = 1; break; }
                     for (int k = 0; k < r; k++) { rmap[At->rows[k]] = k; memcpy(Xs + (size_t)k * n, X + (size_t)At->rows[k] * n, sizeof(double) * n); }
                     memset(Ts, 0, sizeof(double) * (size_t)r * n);
                     for (int e = 0; e < At->ef; e++) {
@@ -2887,10 +2810,8 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         double *tk = Ts + (size_t)rmap[At->fr[e]] * n;
                         for (int i = 0; i < n; i++) tk[i] += v * zq[i];
                     }
-                    const double ts1 = g_split_on ? wtime() : 0;
-                    if (xzs && g_ntupper) gemm_upper_nt(n, r, Xs, Ts, G);      /* NT: W A W's upper triangle (see above) */
+                    if (xzs) gemm_upper_nt(n, r, Xs, Ts, G);      /* NT: W A W's upper triangle (see above) */
                     else BL(dsyr2k_)("U", "N", &n, &r, &DONE, Xs, &n, Ts, &n, &DZERO, G, &n);
-                    const double ts2 = g_split_on ? wtime() : 0;
                     const int *cp = B->lu_cp, *ca = B->lu_ca, *cr = B->lu_cr; const double *cv = B->lu_cv;
                     double ne = 0;
                     for (int q = 0; q < n; q++) {
@@ -2900,15 +2821,11 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                         for (int e = lo; e < cp[q + 1]; e++) acc[ca[e] - a] += cv[e] * gq[cr[e]];
                         ne += cp[q + 1] - lo;
                     }
-                    const double hs2 = xzs && g_ntupper ? 2.0 : 1.0;
+                    const double hs2 = xzs ? 2.0 : 1.0;
                     for (int b = a; b < ns; b++) {
                         const double sum = hs2 * acc[b - a]; acc[b - a] = 0;
                         if (lbuf) lbuf[(size_t)sl[a] * lnl + sl[b]] += sum; else MADDL(scon[b], ci, sum);
                     }
-                    if (g_split_on) { const double ts3 = wtime();
-                        #pragma omp critical(split)
-                        { g_split[1] += ts1 - ts0; g_split[2] += ts2 - ts1; g_split[3] += ts3 - ts2; g_split[4] += (2.0 / hs2) * n * (double)n * r; g_split[5] += 1; g_split[6] += ne; } }
-                    if (g_asmdbg) { g_asmr[1] += wtime() - tr0; g_asmr[4] += ns - a; }
                     continue;
                 }
                 for (int k = 0; k < r; k++) rmap[At->rows[k]] = k;
@@ -2933,26 +2850,15 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
                 } else {
                     for (int k = 0; k < r; k++)
                         memcpy(Xp + (size_t)k * n, X + (size_t)At->rows[k] * n, sizeof(double) * n);
-                    const double ts1 = g_split_on ? wtime() : 0;
                     pdgemm("N", "N", &n, &n, &r, &DONE, Xp, &n, Tm, &r, &DZERO, G, &n);
-                    if (g_split_on) { const double ts2 = wtime();
-                        #pragma omp atomic
-                        g_split[1] += ts1 - ts0;
-                        #pragma omp atomic
-                        g_split[2] += ts2 - ts1; }
                 }
-                const double ts3 = g_split_on ? wtime() : 0;
                 for (int b = a; b < ns; b++) {
                     double sum = 0;
                     if (ffp) for (int k = foff[b]; k < foff[b + 1]; k++) sum += ffv[k] * G[ffp[k]];
                     else for (int k = foff[b]; k < foff[b + 1]; k++) sum += ffv[k] * G[ffr[k] + (size_t)ffc[k] * n];
                     if (lbuf) lbuf[(size_t)sl[a] * lnl + sl[b]] += sum; else MADDL(scon[b], ci, sum);
                 }
-                if (g_split_on) {
-                    #pragma omp atomic
-                    g_split[3] += wtime() - ts3; }
             }
-            if (g_asmdbg) { const int rt = B->route[t] == 0 ? 0 : B->route[t] == 3 ? 2 : 1; g_asmr[rt] += wtime() - tr0; g_asmr[3 + rt] += ns - a; }
           }
         }
         free(Xp); free(Tm); free(G); free(tmp); free(Xs); free(Ts); free(Xsf); free(Tsf); free(Gf);
@@ -2962,6 +2868,7 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
     }
     if (par1) blas_serial_end();
     free(XP); free(ZP); free(XPf); free(ZPf);
+    brisk_par_raise(pm_);            /* (8 December 2026, ISSUES 978: a failure in the region, raised on this thread) */
     free(scon);
     if (nd == 0) return;
 
@@ -2972,12 +2879,14 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
         const int par2 = nthreads() > 1 && c1 - c0 > 1 && !in_par();
         if (par2) blas_serial_begin();
         ASM_TL_MASTER;
+        const int pm2_ = brisk_par_mark();
         #pragma omp parallel if (par2)
         {
             ASM_TL_TEAM;
-            double *W = amalloc(sizeof(double) * n2);
+            double *W = pamalloc(sizeof(double) * n2);     /* (8 December 2026, ISSUES 978: NULL, the failure recorded: the thread's share skipped) */
             #pragma omp for schedule(dynamic, 1)
             for (int a = c0; a < c1; a++) {
+                if (!W) continue;
                 const double *D = B->Ad + (size_t)a * n2;
                 double *G = s->Gd + (size_t)(a - c0) * n2;
                 if (B->drk && B->drk[a] > 0) {
@@ -3005,6 +2914,7 @@ static void schur_sdp_id(const Block *B, BS *s, int m, double *M, int identity) 
             ASM_TL_DONE;
         }
         if (par2) blas_serial_end();
+        brisk_par_raise(pm2_);
         int rows = nd - c0, cols = c1 - c0, nn = (int)n2;
         pdgemm("T", "N", &rows, &cols, &nn, &DONE, B->Ad + (size_t)c0 * n2, &nn,
                    s->Gd, &nn, &DZERO, s->Mdd, &rows);
@@ -3058,9 +2968,8 @@ static void lpd_build(const Problem *P) {
     if (g_lpd.P == P && g_lpd.blk0 == P->blk && g_lpd.nb == P->nblk && g_lpd.m == P->m && g_lpd.solve == g_solve_cur) return;
     lpd_clear();
     g_lpd.P = P; g_lpd.blk0 = P->blk; g_lpd.nb = P->nblk; g_lpd.m = P->m; g_lpd.solve = g_solve_cur;
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_LPDENSE_LR"); on = !(e && atoi(e) == 0); }
     const int m = P->m;
-    if (!on || m < 200) return;
+    if (m < 200) return;
     const double thr = fmax(64.0, 10.0 * sqrt((double)m));
     int nc = 0;
     for (int k = 0; k < P->nblk; k++) {
@@ -3149,10 +3058,14 @@ static LPCache *lp_cache(const Block *B, const SChol *S) {
                     for (int b = a; b < B->lp_ptr[p + 1]; b++) off[k++] = schol_offset(S, B->lp_con[b], B->lp_con[a]);
             }
             static int rr = 0;
+            /* (8 December 2026, ISSUES 978) every block allocated before the slot is touched, and kept across solves, out of
+             * the registry of the solve's allocations (alloc.h): an allocation that ends the solve leaves the slot whole */
+            double *gd = malloc(sizeof(double) * (ng + 1));
+            brisk_persist(gof); brisk_persist(grep); brisk_persist(optr); brisk_persist(off); brisk_persist(gd);
             if (g_nlpc < 8) c = &g_lpc[g_nlpc++];
             else { c = &g_lpc[rr]; rr = (rr + 1) % 8; free(c->gof); free(c->grep); free(c->optr); free(c->off); free(c->gd); }
             c->B = B; c->uid = schol_uid(S); c->ng = ng; c->gof = gof; c->grep = grep; c->optr = optr; c->off = off;
-            c->gd = malloc(sizeof(double) * (ng + 1));
+            c->gd = gd;
         }
     }
     return c;
@@ -3189,14 +3102,12 @@ static int schur_lp_dense(const Block *B, const BS *s, int m, double *M) {
     const int n = B->n, nc = B->ncon;
     if (n == 0 || nc == 0 || in_par()) return 0;
     if (!((g_direct_g | g_direct_t) || (!g_pos && !g_schol && !g_env))) return 0;
-    static int env = -2; if (env == -2) { const char *e = getenv("BRISK_LPDENSE"); env = e ? atoi(e) : -1; }
-    if (env == 0) return 0;
     double s2 = 0;
     for (int p = 0; p < n; p++) { const double d = B->lp_ptr[p + 1] - B->lp_ptr[p]; s2 += d * d; }
-    if (env != 1 && !(s2 > 0.1 * (double)nc * nc * n && (double)nc * nc * n >= 1e6)) return 0;
+    if (!(s2 > 0.1 * (double)nc * nc * n && (double)nc * nc * n >= 1e6)) return 0;
     if (16.0 * (double)nc * n + 8.0 * (double)nc * nc >= brisk_mem_limit() / 16) return 0;
-    double *Ad = calloc((size_t)n * nc + 1, sizeof(double)), *Bd = malloc(sizeof(double) * ((size_t)n * nc + 1));
-    double *L = malloc(sizeof(double) * ((size_t)nc * nc + 1));
+    double *Ad = brisk_try_calloc((size_t)n * nc + 1, sizeof(double)), *Bd = brisk_try_malloc(sizeof(double) * ((size_t)n * nc + 1));
+    double *L = brisk_try_malloc(sizeof(double) * ((size_t)nc * nc + 1));
     if (!Ad || !Bd || !L) { free(Ad); free(Bd); free(L); return 0; }
     for (int t = 0; t < nc; t++) { const SpSym *A = &B->A[t]; for (int q = 0; q < A->nnz; q++) Ad[(size_t)A->row[q] + (size_t)t * n] += A->val[q]; }
     for (int t = 0; t < nc; t++) {
@@ -3331,7 +3242,7 @@ static void schur_soc_lr(const Block *B, const BS *s, int m, double *M, LrCorr *
     const int n = B->n, nc = B->ncon, *con = B->con;
     const double b2 = s->sbeta * s->sbeta, *v = s->sv;
     static _Thread_local double *wv = NULL, *one = NULL; static _Thread_local int wcap = 0;
-    if (n > wcap) { free(wv); free(one); wv = malloc(sizeof(double) * (n + 1)); one = malloc(sizeof(double) * (n + 1)); wcap = n; }
+    if (n > wcap) { free(wv); free(one); wv = one = NULL; wcap = 0; wv = malloc(sizeof(double) * (n + 1)); brisk_persist(wv); one = malloc(sizeof(double) * (n + 1)); brisk_persist(one); wcap = n; }
     wv[0] = 0.0; one[0] = 1.0;
     for (int p = 1; p < n; p++) { wv[p] = b2; one[p] = 1.0; }
     BS view = *s; view.X = wv; view.Zi = one;
@@ -3382,21 +3293,23 @@ static void schur_soc_add(const Block *B, int m, double *M, const double *v) {
  * values, by column) and added to M in block order on this thread, so that every entry of M receives the cone terms in
  * the order of the serial loop: the same bits. r2_tiny_soc_N400k (SDP with SOCP: 400,000 cones of 3-10 coordinates on
  * 300 constraints): the cones' terms on one thread were 15 % of the solve */
-static int g_soc_dense_env = -2;      /* (BRISK_SOCDENSE, read once on this thread before any parallel use) */
-static int soc_dense_env(void) { if (g_soc_dense_env == -2) { const char *e = getenv("BRISK_SOCDENSE"); g_soc_dense_env = e ? atoi(e) : -1; } return g_soc_dense_env; }
 static int soc_run_ok(const Block *B) { return B->type == BLK_SOC && !B->soc_lr && B->ncon > 0 && B->ncon <= 64; }
 static void schur_soc_run(const Problem *P, BS *S, int k0, int k1, int m, double *M) {
     static double *vb = NULL; static size_t vcap = 0; static size_t *voff = NULL; static int ocap = 0;
-    soc_dense_env();
     const int nk = k1 - k0;
-    if (nk + 1 > ocap) { free(voff); voff = malloc(sizeof(size_t) * (nk + 1)); ocap = nk + 1; }
+    /* (8 December 2026, ISSUES 978) the two buffers checked (they were not); a failure in the region below (schur_soc_v's buffer of the
+     * thread) is raised after it, on this thread */
+    if (nk + 1 > ocap) { free(voff); voff = NULL; ocap = 0; voff = pmalloc(sizeof(size_t) * (nk + 1)); brisk_persist(voff); ocap = voff ? nk + 1 : 0; if (!voff) return; }
     size_t tot = 0;
     for (int j = 0; j < nk; j++) { const int nc = P->blk[k0 + j].ncon; voff[j] = tot; tot += (size_t)nc * (nc + 1) / 2; }
-    if (tot > vcap) { free(vb); vb = malloc(sizeof(double) * (tot + 1)); vcap = tot; }
+    if (tot > vcap) { free(vb); vb = NULL; vcap = 0; vb = pmalloc(sizeof(double) * (tot + 1)); brisk_persist(vb); vcap = vb ? tot : 0; if (!vb) return; }
+    const int pm_ = brisk_par_mark();
     blas_serial_begin();
     #pragma omp parallel for schedule(dynamic, 256)
     for (int j = 0; j < nk; j++) schur_soc_v(&P->blk[k0 + j], &S[k0 + j], m, M, vb + voff[j]);
     blas_serial_end();
+    brisk_par_raise(pm_);
+    if (brisk_par_failed(pm_)) return;
     for (int j = 0; j < nk; j++) schur_soc_add(&P->blk[k0 + j], m, M, vb + voff[j]);
 }
 /* vbuf: the values stored by column (mode 4) instead of added to M; the cone must be small (soc_run_ok) */
@@ -3423,7 +3336,8 @@ static void schur_soc_v(const Block *B, const BS *s, int m, double *M, double *v
     /* (a cone of a few constraints, the usual case when there are many cones: its buffers on the stack) */
     enum { SOC_SMALL = 64 };
     double pq_s[2 * SOC_SMALL + 2], col_s[SOC_SMALL + 1];
-    double *pq = nc <= SOC_SMALL ? pq_s : malloc(sizeof(double) * 2 * ((size_t)nc + 1));
+    double *pq = nc <= SOC_SMALL ? pq_s : pmalloc(sizeof(double) * 2 * ((size_t)nc + 1));
+    if (!pq) return;          /* (8 December 2026, ISSUES 978) (not checked before; inside a region: recorded, raised after it) */
     PFOR_IF_STATIC(par, (int t = 0; t < nc; t++), {
         const SpSym *A = &B->A[t];
         double pt = 0, qt = 0;
@@ -3439,11 +3353,10 @@ static void schur_soc_v(const Block *B, const BS *s, int m, double *M, double *v
     double s2 = 0;
     for (int p = 0; p < n; p++) { const double d = B->lp_ptr[p + 1] - B->lp_ptr[p]; s2 += d * d; }
     double *L = NULL;
-    const int dense_env = soc_dense_env();
-    if (dense_env != 0 && (dense_env == 1 || s2 > 0.1 * (double)nc * nc * n + 2000.0)
+    if (s2 > 0.1 * (double)nc * nc * n + 2000.0
         && 8.0 * ((double)nc * nc + (double)nc * n) < brisk_mem_limit() / 16) {
-        double *Ad = calloc((size_t)n * nc + 1, sizeof(double));
-        L = malloc(sizeof(double) * ((size_t)nc * nc + 1));
+        double *Ad = brisk_try_calloc((size_t)n * nc + 1, sizeof(double));
+        L = brisk_try_malloc(sizeof(double) * ((size_t)nc * nc + 1));
         if (Ad && L) {
             for (int t = 0; t < nc; t++) { const SpSym *A = &B->A[t]; for (int q = 0; q < A->nnz; q++) Ad[(size_t)A->row[q] + (size_t)t * n] += A->val[q]; }
             pdgemm("T", "N", &nc, &nc, &n, &DONE, Ad, &n, Ad, &n, &DZERO, L, &nc);
@@ -3455,20 +3368,24 @@ static void schur_soc_v(const Block *B, const BS *s, int m, double *M, double *v
     static _Thread_local int *loc_tl = NULL; static _Thread_local int loc_cap = 0;
     int *loc = NULL;
     if (!L) {
-        if (m + 1 > loc_cap) { free(loc_tl); loc_tl = malloc(sizeof(int) * ((size_t)m + 1)); loc_cap = loc_tl ? m + 1 : 0; }
+        if (m + 1 > loc_cap) { free(loc_tl); loc_tl = NULL; loc_cap = 0; loc_tl = pmalloc(sizeof(int) * ((size_t)m + 1)); brisk_persist(loc_tl); loc_cap = loc_tl ? m + 1 : 0; }
         loc = loc_tl;
+        if (!loc) { free(L); if (pq != pq_s) free(pq); return; }     /* (8 December 2026, ISSUES 978) (not checked before) */
         for (int t = 0; t < nc; t++) loc[con[t]] = t;
     }
     if (par) {
+        const int pm_ = brisk_par_mark();
         #pragma omp parallel
         {
-            double *col = L ? NULL : calloc((size_t)nc + 1, sizeof(double));
+            double *col = L ? NULL : pcalloc((size_t)nc + 1, sizeof(double));
             #pragma omp for schedule(dynamic, 16)
-            for (int u = 0; u < nc; u++) schur_soc_col(B, u, L, col, loc, pq, b2, c4, c2, mode, M, m, pm, pos, env, NULL);
+            for (int u = 0; u < nc; u++) if (L || col) schur_soc_col(B, u, L, col, loc, pq, b2, c4, c2, mode, M, m, pm, pos, env, NULL);   /* (8 December 2026, ISSUES 978) */
             free(col);
         }
+        brisk_par_raise(pm_);
     } else {
-        double *col = L ? NULL : nc <= SOC_SMALL ? col_s : calloc((size_t)nc + 1, sizeof(double));
+        double *col = L ? NULL : nc <= SOC_SMALL ? col_s : pcalloc((size_t)nc + 1, sizeof(double));
+        if (!L && !col) { free(L); if (pq != pq_s) free(pq); return; }    /* (8 December 2026, ISSUES 978) (not checked before) */
         if (col == col_s) memset(col_s, 0, sizeof(double) * ((size_t)nc + 1));
         for (int u = 0; u < nc; u++)
             schur_soc_col(B, u, L, col, loc, pq, b2, c4, c2, mode, M, m, pm, pos, env, vbuf ? vbuf + ((size_t)u * nc - (size_t)u * (u - 1) / 2) : NULL);
@@ -3580,7 +3497,7 @@ int schur_dense_needed(const Problem *P, const Params *par) {
      * its pattern factors with 3.2e6 nonzeros */
     if (brisk_problem_as_socp(par, P)) return 0;
     {
-        int *hub = malloc(sizeof(int) * ((size_t)P->nblk + 1)), nconv = 0;
+        int *hub = brisk_try_malloc(sizeof(int) * ((size_t)P->nblk + 1)), nconv = 0;
         for (int k = 0; hub && k < P->nblk; k++) { hub[k] = brisk_block_as_cone(par, &P->blk[k]) ? arrow_hub(&P->blk[k]) : -1; if (hub[k] >= 0) nconv++; }
         if (hub && nconv) {
             Problem Q;
@@ -3602,216 +3519,6 @@ int schur_dense_needed(const Problem *P, const Params *par) {
     if (E) { envelope_free(E); return 0; }
     return 1;
 }
-/* experiment (4 November 2026, Charlie's grids): an order of the Schur rows from the row-to-block incidence. Hyperedges:
- * each non-LP block and each LP variable. Recursive bisection of the hyperedges by the Fiedler vector of their graph (edge
- * weight: the constraints touching both), split at the weighted median (weight: constraints per hyperedge); the
- * constraints inside one part are ordered first (recursively), those touching both parts (the separator) after them. The
- * Schur pattern (a union of one clique per hyperedge) is never formed. */
-typedef struct { int m, nh; const int *rp, *rh, *hp, *hr; int *order, no; int *mark, *loc, *side; double *x, *y, *w; const char *isblk; } IOState;
-static void io_bisect(IOState *S, int *rows, int nr, int *hes, int nh, int depth) {
-    if (nr <= 200 || nh <= 2 || depth > 60) { for (int i = 0; i < nr; i++) S->order[S->no++] = rows[i]; return; }
-    for (int j = 0; j < nh; j++) S->loc[hes[j]] = j;
-    for (int i = 0; i < nr; i++) S->mark[rows[i]] = 1;
-    /* weights: rows of the current set per hyperedge; graph matvec through the rows: (H'H - diag) x */
-    double *w = S->w;
-    for (int j = 0; j < nh; j++) w[j] = 0;
-    for (int i = 0; i < nr; i++) for (int q = S->rp[rows[i]]; q < S->rp[rows[i] + 1]; q++) if (S->loc[S->rh[q]] >= 0) w[S->loc[S->rh[q]]] += 1;
-    /* degree of each hyperedge in the weighted graph: sum over its rows of (row's hyperedges in the set - 1) */
-    double *deg = malloc(sizeof(double) * (size_t)nh), dmax = 0;
-    int *rc = malloc(sizeof(int) * (size_t)nr);
-    for (int i = 0; i < nr; i++) { int c = 0; for (int q = S->rp[rows[i]]; q < S->rp[rows[i] + 1]; q++) c += S->loc[S->rh[q]] >= 0; rc[i] = c; }
-    for (int j = 0; j < nh; j++) deg[j] = 0;
-    for (int i = 0; i < nr; i++) for (int q = S->rp[rows[i]]; q < S->rp[rows[i] + 1]; q++) if (S->loc[S->rh[q]] >= 0) deg[S->loc[S->rh[q]]] += rc[i] - 1;
-    for (int j = 0; j < nh; j++) dmax = fmax(dmax, deg[j]);
-    double *x = S->x, *y = S->y, *r = malloc(sizeof(double) * (size_t)nr);
-    int blk_done = 0;
-    {   /* 4 November 2026: when the set holds at least two non-LP blocks, the split comes from the blocks alone: their graph
-         * (weight: the constraints touching both, directly or through one LP variable) is small, its Fiedler vector exact
-         * (dense eigensolver); each LP variable then follows the side of most of its constraints' blocks */
-        static int cb = -1; if (cb < 0) { const char *e = getenv("BRISK_IOBLK"); cb = e ? atoi(e) : 1; }
-        int nb = 0; for (int j = 0; j < nh; j++) nb += S->isblk[hes[j]] != 0;
-        if (cb && nb >= 2 && nb <= 400) {
-            int *bi = malloc(sizeof(int) * (size_t)nh);   /* local hyperedge -> block index or -1 */
-            int c = 0; for (int j = 0; j < nh; j++) bi[j] = S->isblk[hes[j]] ? c++ : -1;
-            double *W = calloc((size_t)nb * nb, sizeof(double));
-            /* rows: pairs of their blocks; LP variables: the blocks of their rows */
-            int *lst = malloc(sizeof(int) * 4096);
-            double *lpbl = NULL; (void)lpbl;
-            for (int i = 0; i < nr; i++) {
-                int n_ = 0;
-                for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1] && n_ < 4096; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0 && bi[l] >= 0) lst[n_++] = bi[l]; }
-                for (int u = 0; u < n_; u++) for (int v = 0; v < n_; v++) if (lst[u] != lst[v]) W[lst[u] + (size_t)lst[v] * nb] += 1;
-            }
-            /* through LP variables: for each LP hyperedge, the blocks of the rows touching it (via a per-hyperedge pass over rows) */
-            {
-                int *hcnt = calloc((size_t)nh + 1, sizeof(int));
-                for (int i = 0; i < nr; i++) for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0 && bi[l] < 0) hcnt[l + 1]++; }
-                for (int j = 0; j < nh; j++) hcnt[j + 1] += hcnt[j];
-                int *hrow = malloc(sizeof(int) * ((size_t)hcnt[nh] + 1)), *hf = malloc(sizeof(int) * ((size_t)nh + 1));
-                memcpy(hf, hcnt, sizeof(int) * (size_t)nh);
-                for (int i = 0; i < nr; i++) for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0 && bi[l] < 0) hrow[hf[l]++] = i; }
-                for (int j = 0; j < nh; j++) {
-                    if (bi[j] >= 0) continue;
-                    int n_ = 0;
-                    for (int q = hcnt[j]; q < hcnt[j + 1]; q++) { const int i = rows[hrow[q]];
-                        for (int p = S->rp[i]; p < S->rp[i + 1] && n_ < 4096; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0 && bi[l] >= 0) lst[n_++] = bi[l]; } }
-                    for (int u = 0; u < n_; u++) for (int v = 0; v < n_; v++) if (lst[u] != lst[v]) W[lst[u] + (size_t)lst[v] * nb] += 0.5;
-                }
-                /* Fiedler vector of the block graph */
-                double *Lb = malloc(sizeof(double) * (size_t)nb * nb), *ev = malloc(sizeof(double) * (size_t)nb);
-                for (int u = 0; u < nb; u++) { double d = 0; for (int v = 0; v < nb; v++) { Lb[u + (size_t)v * nb] = -W[u + (size_t)v * nb]; d += W[u + (size_t)v * nb]; } Lb[u + (size_t)u * nb] = d; }
-                int info = 0, lw = -1; double wq;
-                BL(dsyev_)("V", "L", &nb, Lb, &nb, ev, &wq, &lw, &info);
-                lw = (int)wq + 1; double *wk = malloc(sizeof(double) * (size_t)lw);
-                BL(dsyev_)("V", "L", &nb, Lb, &nb, ev, wk, &lw, &info);
-                free(wk);
-                if (info == 0) {
-                    blk_done = 1;
-                    const double *f = Lb + (size_t)1 * nb;   /* the second smallest */
-                    for (int j = 0; j < nh; j++) if (bi[j] >= 0) x[j] = f[bi[j]];
-                    /* LP variables: the mean of their rows' blocks' values (0 when none) */
-                    for (int j = 0; j < nh; j++) {
-                        if (bi[j] >= 0) continue;
-                        double sm = 0; int n_ = 0;
-                        for (int q = hcnt[j]; q < hcnt[j + 1]; q++) { const int i = rows[hrow[q]];
-                            for (int p = S->rp[i]; p < S->rp[i + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0 && bi[l] >= 0) { sm += f[bi[l]]; n_++; } } }
-                        x[j] = n_ ? sm / n_ : 0;
-                    }
-                }
-                free(Lb); free(ev); free(hcnt); free(hrow); free(hf);
-            }
-            free(lst); free(W); free(bi);
-        }
-    }
-    if (!blk_done) {
-    /* the Fiedler vector by Lanczos on L restricted to the complement of the constant vector (full reorthogonalization) */
-    (void)dmax;
-    static int ioit = -1; if (ioit < 0) { const char *e = getenv("BRISK_IOIT"); ioit = e ? atoi(e) : 80; }
-    const int kmax = nh - 1 < ioit ? nh - 1 : ioit;
-    double *Q = malloc(sizeof(double) * (size_t)nh * (kmax + 1)), *al = malloc(sizeof(double) * (kmax + 1)), *be = malloc(sizeof(double) * (kmax + 1));
-    unsigned long long sd = 88172645463325252ULL + (unsigned long long)nr;
-    for (int j = 0; j < nh; j++) { sd ^= sd << 13; sd ^= sd >> 7; sd ^= sd << 17; x[j] = (double)(sd % 100000) / 50000.0 - 1.0; }
-    int k = 0;
-    {
-        double mu = 0; for (int j = 0; j < nh; j++) mu += x[j]; mu /= nh;
-        double nrm = 0; for (int j = 0; j < nh; j++) { x[j] -= mu; nrm += x[j] * x[j]; }
-        nrm = sqrt(nrm); for (int j = 0; j < nh; j++) Q[j] = x[j] / nrm;
-    }
-    for (k = 0; k < kmax; k++) {
-        const double *q = Q + (size_t)k * nh;
-        /* y = L q = deg q - (H'H - diag) q */
-        for (int i = 0; i < nr; i++) { double t = 0; for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0) t += q[l]; } r[i] = t; }
-        for (int j = 0; j < nh; j++) y[j] = deg[j] * q[j];
-        for (int i = 0; i < nr; i++) for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0) y[l] -= r[i] - q[l]; }
-        double a_ = 0; for (int j = 0; j < nh; j++) a_ += y[j] * q[j];
-        al[k] = a_;
-        double mu = 0; for (int j = 0; j < nh; j++) mu += y[j]; mu /= nh;
-        for (int j = 0; j < nh; j++) y[j] -= mu;
-        for (int pass = 0; pass < 2; pass++) for (int u = 0; u <= k; u++) {
-            const double *qu = Q + (size_t)u * nh; double d = 0;
-            for (int j = 0; j < nh; j++) d += y[j] * qu[j];
-            for (int j = 0; j < nh; j++) y[j] -= d * qu[j];
-        }
-        double nrm = 0; for (int j = 0; j < nh; j++) nrm += y[j] * y[j];
-        nrm = sqrt(nrm); be[k] = nrm;
-        if (!(nrm > 1e-12)) { k++; break; }
-        double *qn = Q + (size_t)(k + 1) * nh;
-        for (int j = 0; j < nh; j++) qn[j] = y[j] / nrm;
-    }
-    {   /* smallest Ritz pair of the k x k tridiagonal */
-        int kk = k, info = 0;
-        double *d = malloc(sizeof(double) * (kk + 1)), *e = malloc(sizeof(double) * (kk + 1)), *Z = malloc(sizeof(double) * ((size_t)kk * kk + 1)), *wk = malloc(sizeof(double) * (2 * kk + 2));
-        for (int u = 0; u < kk; u++) { d[u] = al[u]; e[u] = be[u]; }
-        BL(dstev_)("V", &kk, d, e, Z, &kk, wk, &info);
-        for (int j = 0; j < nh; j++) x[j] = 0;
-        if (info == 0) for (int u = 0; u < kk; u++) { const double c = Z[u]; const double *qu = Q + (size_t)u * nh; for (int j = 0; j < nh; j++) x[j] += c * qu[j]; }
-        free(d); free(e); free(Z); free(wk);
-    }
-    free(Q); free(al); free(be);
-    {   /* refine by inverse iteration with the graph's Laplacian factored (the shift-invert of a sparse eigensolver): the
-         * Lanczos vector above is only a start, its convergence to the Fiedler vector is slow on grid-like graphs */
-        static int inv = -1; if (inv < 0) { const char *e = getenv("BRISK_IOINV"); inv = e ? atoi(e) : 0; }
-        size_t np_ = 0;
-        for (int i = 0; i < nr; i++) if (rc[i] >= 2 && rc[i] <= 64) np_ += (size_t)rc[i] * (rc[i] - 1);
-        if (inv > 0 && np_ > 0) {
-            long long *key = malloc(sizeof(long long) * (np_ + 1));
-            size_t e = 0;
-            int *loc_ = malloc(sizeof(int) * 64);
-            for (int i = 0; i < nr; i++) {
-                if (rc[i] < 2 || rc[i] > 64) continue;
-                int c = 0;
-                for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0) loc_[c++] = l; }
-                for (int u = 0; u < c; u++) for (int v = 0; v < c; v++) if (loc_[u] != loc_[v]) key[e++] = (long long)loc_[u] * nh + loc_[v];
-            }
-            free(loc_);
-            extern int io_cmpll(const void *, const void *);
-            qsort(key, e, sizeof(long long), io_cmpll);
-            int *dg = calloc((size_t)nh + 1, sizeof(int));
-            size_t ue = 0;
-            for (size_t q = 0; q < e; q++) if (q == 0 || key[q] != key[q - 1]) { key[ue++] = key[q]; dg[key[q] / nh]++; }
-            int **nb = malloc(sizeof(int *) * (size_t)nh), *nbm = malloc(sizeof(int) * (ue + 1)), *fil = calloc((size_t)nh + 1, sizeof(int));
-            { size_t o = 0; for (int j = 0; j < nh; j++) { nb[j] = nbm + o; o += (size_t)dg[j]; } }
-            for (size_t q = 0; q < ue; q++) { const int j = (int)(key[q] / nh); nb[j][fil[j]++] = (int)(key[q] % nh); }
-            SChol *F = schol_analyze_adj(nh, dg, nb, (size_t)4e8);
-            if (F) {
-                schol_zero(F);
-                /* the weights again, entry by entry (each row adds 1 to every pair of its hyperedges) */
-                int *loc2 = malloc(sizeof(int) * 64);
-                double *dd = calloc((size_t)nh + 1, sizeof(double));
-                for (int i = 0; i < nr; i++) {
-                    if (rc[i] < 2 || rc[i] > 64) continue;
-                    int c = 0;
-                    for (int p = S->rp[rows[i]]; p < S->rp[rows[i] + 1]; p++) { const int l = S->loc[S->rh[p]]; if (l >= 0) loc2[c++] = l; }
-                    for (int u = 0; u < c; u++) for (int v = 0; v < u; v++) if (loc2[u] != loc2[v]) {
-                        const int hi = loc2[u] > loc2[v] ? loc2[u] : loc2[v], lo = loc2[u] + loc2[v] - hi;
-                        schol_add(F, (size_t)hi, (size_t)lo, -1.0); dd[loc2[u]] += 1; dd[loc2[v]] += 1;
-                    }
-                }
-                free(loc2);
-                for (int j = 0; j < nh; j++) schol_add(F, (size_t)j, (size_t)j, dd[j] + 1e-6 * (1.0 + dmax));
-                free(dd);
-                if (schol_factor(F, 0.0) == 0) {
-                    double *wk = malloc(sizeof(double) * ((size_t)nh + 1));
-                    for (int it = 0; it < inv; it++) {
-                        schol_solve(F, x, wk);
-                        double mu = 0; for (int j = 0; j < nh; j++) mu += x[j]; mu /= nh;
-                        double nrm = 0; for (int j = 0; j < nh; j++) { x[j] -= mu; nrm += x[j] * x[j]; }
-                        nrm = sqrt(nrm); if (!(nrm > 0)) break;
-                        for (int j = 0; j < nh; j++) x[j] /= nrm;
-                    }
-                    free(wk);
-                }
-                schol_free(F);
-            }
-            free(key); free(dg); free(nb); free(nbm); free(fil);
-        }
-    }
-    }
-    /* weighted median split */
-    int *idx = malloc(sizeof(int) * (size_t)nh);
-    for (int j = 0; j < nh; j++) idx[j] = j;
-    { extern double *g_io_x; g_io_x = x; int io_cmpx(const void *, const void *); qsort(idx, (size_t)nh, sizeof(int), io_cmpx); }
-    double tot = 0, acc = 0; for (int j = 0; j < nh; j++) tot += w[j];
-    for (int j = 0; j < nh; j++) S->side[idx[j]] = 0;
-    for (int j = 0; j < nh; j++) { acc += w[idx[j]]; if (acc > tot / 2) S->side[idx[j]] = 1; }
-    int *L = malloc(sizeof(int) * (size_t)nr), *R = malloc(sizeof(int) * (size_t)nr), *Sp = malloc(sizeof(int) * (size_t)nr), nl = 0, nrr = 0, ns = 0;
-    for (int i = 0; i < nr; i++) {
-        int a0 = 0, a1 = 0;
-        for (int q = S->rp[rows[i]]; q < S->rp[rows[i] + 1]; q++) { const int l = S->loc[S->rh[q]]; if (l >= 0) { if (S->side[l]) a1 = 1; else a0 = 1; } }
-        if (a0 && !a1) L[nl++] = rows[i]; else if (a1 && !a0) R[nrr++] = rows[i]; else Sp[ns++] = rows[i];
-    }
-    int *HL = malloc(sizeof(int) * (size_t)nh), *HR = malloc(sizeof(int) * (size_t)nh), nhl = 0, nhr = 0;
-    for (int j = 0; j < nh; j++) { if (S->side[j]) HR[nhr++] = hes[j]; else HL[nhl++] = hes[j]; }
-    for (int j = 0; j < nh; j++) S->loc[hes[j]] = -1;
-    for (int i = 0; i < nr; i++) S->mark[rows[i]] = 0;
-    free(deg); free(rc); free(r); free(idx);
-    if (nl == 0 || nrr == 0) { for (int i = 0; i < nr; i++) S->order[S->no++] = rows[i]; }
-    else { io_bisect(S, L, nl, HL, nhl, depth + 1); io_bisect(S, R, nrr, HR, nhr, depth + 1); for (int i = 0; i < ns; i++) S->order[S->no++] = Sp[i]; }
-    free(L); free(R); free(Sp); free(HL); free(HR);
-}
-double *g_io_x;
-int io_cmpll(const void *a, const void *b) { const long long u = *(const long long *)a, v = *(const long long *)b; return u < v ? -1 : u > v; }
-int io_cmpx(const void *a, const void *b) { const double u = g_io_x[*(const int *)a], v = g_io_x[*(const int *)b]; return u < v ? -1 : u > v ? 1 : *(const int *)a - *(const int *)b; }
 /* 7 November 2026: the order of the Schur pattern by nested dissection on its compressed graph. The pattern is a union of
  * cliques (one per semidefinite block, of the constraints touching it; one per LP variable), and constraints that touch
  * the same blocks and variables have the same closed neighbourhood: they are indistinguishable for the elimination (any
@@ -3835,7 +3542,7 @@ int io_cmpx(const void *a, const void *b) { const double u = g_io_x[*(const int 
 static inline int cnd_exact_ok(int m, int nc) { return nc >= 2 && (nc <= CND_EXACT_MAX || (nc <= CND_EXACT_BIG && (double)m >= CND_EXACT_RPC * (double)nc)); }
 static int cnd_cmp_u64(const void *a, const void *b) { const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 static int cnd_classes(int m, const int *deg, int *const *nbr) {
-    uint64_t *h = malloc(sizeof(uint64_t) * ((size_t)m + 1));
+    uint64_t *h = brisk_try_malloc(sizeof(uint64_t) * ((size_t)m + 1));
     if (!h) return m;
 #define CND_MIX2(x) ({ uint64_t z_ = (uint64_t)(x) + 0x9e3779b97f4a7c15ull; z_ = (z_ ^ (z_ >> 30)) * 0xbf58476d1ce4e5b9ull; z_ = (z_ ^ (z_ >> 27)) * 0x94d049bb133111ebull; z_ ^ (z_ >> 31); })
     #pragma omp parallel for schedule(static)
@@ -3852,8 +3559,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     const double t0 = omp_get_wtime();
     extern int nd_order_w(int n, const int *xadj, const int *adjncy, const int *vwgt, const int *ewgt, int *perm);
     extern void nd_set_hubs(int on);
-    uint64_t *h = malloc(sizeof(uint64_t) * ((size_t)m + 1));
-    int *cls = malloc(sizeof(int) * ((size_t)m + 1)), *ord = malloc(sizeof(int) * ((size_t)m + 1));
+    uint64_t *h = brisk_try_malloc(sizeof(uint64_t) * ((size_t)m + 1));
+    int *cls = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *ord = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
     if (!h || !cls || !ord) { free(h); free(cls); free(ord); return 1; }
     /* the hash of each closed neighbourhood: a sum of mixed indices (no sort), with the degree */
 #define CND_MIX(x) ({ uint64_t z_ = (uint64_t)(x) + 0x9e3779b97f4a7c15ull; z_ = (z_ ^ (z_ >> 30)) * 0xbf58476d1ce4e5b9ull; z_ = (z_ ^ (z_ >> 27)) * 0x94d049bb133111ebull; z_ ^ (z_ >> 31); })
@@ -3867,7 +3574,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     for (int i = 0; i < m; i++) ord[i] = i;
     /* rows sorted by hash (a fixed order: ties by index), classes numbered in that order */
     {
-        int *tmp = malloc(sizeof(int) * ((size_t)m + 1));
+        int *tmp = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+        if (!tmp) { free(h); free(cls); free(ord); return 1; }    /* (8 December 2026, ISSUES 978: these four were not checked; on a thread of sparse_build's sections) */
         for (int w = 1; w < m; w *= 2)           /* (merge sort: deterministic) */
             for (int lo = 0; lo < m; lo += 2 * w) {
                 int a = lo, mid = lo + w < m ? lo + w : m, b = mid, hi = lo + 2 * w < m ? lo + 2 * w : m, k = lo;
@@ -3879,7 +3587,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
         free(tmp);
     }
     int nc = 0;
-    int *csz = malloc(sizeof(int) * ((size_t)m + 1)), *crep = malloc(sizeof(int) * ((size_t)m + 1));
+    int *csz = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *crep = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+    if (!csz || !crep) { free(csz); free(crep); free(h); free(cls); free(ord); return 1; }
     for (int k = 0; k < m; k++) {
         if (k == 0 || h[ord[k]] != h[ord[k - 1]]) { crep[nc] = ord[k]; csz[nc] = 0; nc++; }
         cls[ord[k]] = nc - 1; csz[nc - 1]++;
@@ -3888,8 +3597,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     /* the compressed graph from each class's representative */
     long ne = 0;
     for (int c = 0; c < nc; c++) ne += deg[crep[c]];
-    int *xadj = malloc(sizeof(int) * ((size_t)nc + 1)), *adj = malloc(sizeof(int) * ((size_t)ne + 1)), *ew = malloc(sizeof(int) * ((size_t)ne + 1));
-    int *mark = malloc(sizeof(int) * ((size_t)nc + 1));
+    int *xadj = brisk_try_malloc(sizeof(int) * ((size_t)nc + 1)), *adj = brisk_try_malloc(sizeof(int) * ((size_t)ne + 1)), *ew = brisk_try_malloc(sizeof(int) * ((size_t)ne + 1));
+    int *mark = brisk_try_malloc(sizeof(int) * ((size_t)nc + 1));
     if (!xadj || !adj || !ew || !mark || ne >= INT32_MAX) { free(xadj); free(adj); free(ew); free(mark); free(cls); free(ord); free(csz); free(crep); return 1; }
     for (int c = 0; c < nc; c++) mark[c] = -1;
     long w = 0;
@@ -3907,7 +3616,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     }
     xadj[nc] = (int)w;
     free(mark);
-    int *cp = malloc(sizeof(int) * ((size_t)nc + 1));
+    int *cp = brisk_try_malloc(sizeof(int) * ((size_t)nc + 1));
+    if (!cp) { free(xadj); free(adj); free(ew); free(cls); free(ord); free(csz); free(crep); return 1; }
     nd_set_hubs(0);
     const int rc = nc > 1 ? nd_order_w(nc, xadj, adj, csz, ew, cp) : (cp[0] = 0, 0);
     nd_set_hubs(1);
@@ -3920,8 +3630,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
      * minimum degree on the full pattern 2.7e10) */
     if (!rc && cnd_exact_ok(m, nc)) {
         const int nw = (nc + 63) / 64;
-        uint64_t *G0 = calloc((size_t)nc * nw, sizeof(uint64_t)), *G = malloc(sizeof(uint64_t) * (size_t)nc * nw);
-        int *best = malloc(sizeof(int) * (size_t)nc), *cur = malloc(sizeof(int) * (size_t)nc); char *done = malloc((size_t)nc);
+        uint64_t *G0 = brisk_try_calloc((size_t)nc * nw, sizeof(uint64_t)), *G = brisk_try_malloc(sizeof(uint64_t) * (size_t)nc * nw);
+        int *best = brisk_try_malloc(sizeof(int) * (size_t)nc), *cur = brisk_try_malloc(sizeof(int) * (size_t)nc); char *done = brisk_try_malloc((size_t)nc);
         if (G0 && G && best && cur && done) {
             for (int c = 0; c < nc; c++) for (int q = xadj[c]; q < xadj[c + 1]; q++) { const int d = adj[q]; G0[(size_t)c * nw + d / 64] |= 1ull << (d % 64); }
             double fbest = INFINITY;
@@ -3961,7 +3671,8 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     free(xadj); free(adj); free(ew);
     if (!rc) {
         /* the rows of each class, in index order, at the class's place */
-        int *start = malloc(sizeof(int) * ((size_t)nc + 1)), *fill = malloc(sizeof(int) * ((size_t)nc + 1));
+        int *start = brisk_try_malloc(sizeof(int) * ((size_t)nc + 1)), *fill = brisk_try_malloc(sizeof(int) * ((size_t)nc + 1));
+        if (!start || !fill) { free(start); free(fill); free(cp); free(cls); free(ord); free(csz); free(crep); return 1; }
         int pos = 0;
         for (int k = 0; k < nc; k++) { start[cp[k]] = pos; pos += csz[cp[k]]; }
         for (int c = 0; c < nc; c++) fill[c] = start[c];
@@ -3972,43 +3683,6 @@ static int compressed_nd_order(int m, const int *deg, int *const *nbr, int *perm
     if (ncls_out) *ncls_out = nc;
     if (t_out) *t_out = omp_get_wtime() - t0;
     return rc;
-}
-
-static int incidence_order(const Problem *P, int m, int *perm) {
-    int nh = 0;
-    int *base = malloc(sizeof(int) * ((size_t)P->nblk + 1));
-    for (int k = 0; k < P->nblk; k++) { base[k] = nh; nh += P->blk[k].type == BLK_LP ? P->blk[k].n : 1; }
-    int *rp = calloc((size_t)m + 1, sizeof(int));
-    for (int k = 0; k < P->nblk; k++) { const Block *B = &P->blk[k]; for (int t = 0; t < B->ncon; t++) rp[B->con[t] + 1] += B->type == BLK_LP ? B->A[t].nnz : 1; }
-    for (int i = 0; i < m; i++) rp[i + 1] += rp[i];
-    int *rh = malloc(sizeof(int) * ((size_t)rp[m] + 1)), *fl = malloc(sizeof(int) * ((size_t)m + 1));
-    memcpy(fl, rp, sizeof(int) * (size_t)m);
-    for (int k = 0; k < P->nblk; k++) {
-        const Block *B = &P->blk[k];
-        for (int t = 0; t < B->ncon; t++) {
-            const int i = B->con[t];
-            if (B->type == BLK_LP) for (int q = 0; q < B->A[t].nnz; q++) rh[fl[i]++] = base[k] + B->A[t].row[q];
-            else rh[fl[i]++] = base[k];
-        }
-    }
-    char *isblk = calloc((size_t)nh + 1, 1);
-    for (int k = 0; k < P->nblk; k++) if (P->blk[k].type != BLK_LP) isblk[base[k]] = 1;
-    {   /* only where the blocks' own graph decides the split: 2 to 400 blocks (the AC power flows' thousands of small
-         * blocks: no gain and seconds of ordering, conv_case13659 14 s) */
-        int nb0 = 0; for (int k = 0; k < P->nblk; k++) nb0 += P->blk[k].type != BLK_LP;
-        if (nb0 < 2 || nb0 > 400) { free(isblk); free(base); free(rp); free(rh); free(fl); return 1; }
-    }
-    IOState S = { m, nh, rp, rh, NULL, NULL, perm, 0, calloc((size_t)m + 1, sizeof(int)), malloc(sizeof(int) * ((size_t)nh + 1)),
-                  malloc(sizeof(int) * ((size_t)nh + 1)), malloc(sizeof(double) * ((size_t)nh + 1)), malloc(sizeof(double) * ((size_t)nh + 1)),
-                  malloc(sizeof(double) * ((size_t)nh + 1)), isblk };
-    for (int j = 0; j < nh; j++) S.loc[j] = -1;
-    int *rows = malloc(sizeof(int) * (size_t)m), *hes = malloc(sizeof(int) * ((size_t)nh + 1));
-    for (int i = 0; i < m; i++) rows[i] = i;
-    for (int j = 0; j < nh; j++) hes[j] = j;
-    io_bisect(&S, rows, m, hes, nh, 0);
-    const int ok = S.no == m;
-    free(isblk); free(base); free(rp); free(rh); free(fl); free(S.mark); free(S.loc); free(S.side); free(S.x); free(S.y); free(S.w); free(rows); free(hes);
-    return ok ? 0 : 1;
 }
 
 static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
@@ -4022,8 +3696,7 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
     /* fill cap: a factor with more than ~half of the lower triangle cannot win; below
      * m = 8000 the analysis may look that far (moment-SOS image forms: 30% dense patterns
      * made of a few overlapping cliques factor in a tenth of the dense flops) */
-    static double fillfrac = -1;
-    if (fillfrac < 0) { const char *e = getenv("BRISK_FILLFRAC"); fillfrac = e ? atof(e) : 0.30; }   /* the fraction above m = 8000 (0.25 until 18 October 2026) */
+    static const double fillfrac = 0.30;   /* the fraction above m = 8000 (0.25 until 18 October 2026) */
     size_t cap = (size_t)((m <= 8000 ? 0.45 : fillfrac) * (double)m * m) + 1000;
     /* memory: L costs ~35-40 bytes per entry since 18 October 2026 (the factor and the assembled M with the panels'
      * diagonal blocks, the offset tables; 62 before), so 1e8 per 8 GB keeps it at about half the memory (6e7 before;
@@ -4031,7 +3704,7 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
      * beyond the cap is rejected before the analysis (whose per-row lists would stay in
      * the heap: roa_vdp_inner_d12, m = 15327 with a 45% dense pattern, then exceeded the
      * address-space limit when the dense Schur matrix was allocated) */
-    { extern double g_fillmax; if (!getenv("BRISK_FILLMAX")) g_fillmax = 1e8 * brisk_mem_scale(); if (cap > (size_t)g_fillmax) cap = (size_t)g_fillmax; }
+    { extern double g_fillmax; g_fillmax = 1e8 * brisk_mem_scale(); if (cap > (size_t)g_fillmax) cap = (size_t)g_fillmax; }
     {   /* 5.12: the constraints of one block form a clique of the pattern: when the largest clique
          * alone passes the cap, the pattern is not built (a moment block touches every constraint:
          * 0.55 s at m = 11627) */
@@ -4039,25 +3712,23 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
                           * variable (pglib case1888_rte: its LP block touches nearly every constraint,
                           * and counting it as a clique sent a 1.5e6-entry factor to the dense path) */
         for (int k = 0; k < P->nblk; k++) { if (P->blk[k].type == BLK_LP || P->blk[k].soc_lr) continue; const double c = P->blk[k].ncon; if (0.5 * c * (c + 1) > cl) cl = 0.5 * c * (c + 1); }
-        if (cl > (double)cap && !getenv("BRISK_DUMP_SCHUR")) {
-            if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: a block's constraints alone give %.3g entries in the lower triangle, above the cap of %.3g for a sparse factorization: not analysed\n", cl, (double)cap);
+        if (cl > (double)cap) {
+            if (verbose > 1) printf("Schur pattern: a block's constraints alone give %.3g entries in the lower triangle, above the cap of %.3g for a sparse factorization: not analysed\n", cl, (double)cap);
             return NULL;
         }
         /* 8 November 2026: and the flops. In any order the clique's j-th eliminated member has the c - j later members
          * among its neighbours, so the factor costs at least sum_{k=1..c} k^2 flops (the analysis' count): above the flop
          * cap of the automatic choice (below), every ordering stops at it. A user's sum-of-squares relaxation (sosly_n7_d4,
          * SDP: m = 2,031, a block touching 1,7xx constraints) spent 0.43 s on orderings that all stopped there.
-         * BRISK_CLQFLOP=0: as before */
-        static int clqf = -1; if (clqf < 0) { const char *e = getenv("BRISK_CLQFLOP"); clqf = !(e && atoi(e) == 0); }
-        if (clqf && par->sparse_schur < 0 && !getenv("BRISK_DUMP_SCHUR")) {
+         */
+        if (par->sparse_schur < 0) {
             double cmax = 0;
             for (int k = 0; k < P->nblk; k++) { if (P->blk[k].type == BLK_LP || P->blk[k].soc_lr) continue; if (P->blk[k].ncon > cmax) cmax = P->blk[k].ncon; }
             const double flc = cmax * (cmax + 1) * (2 * cmax + 1) / 6.0;
-            const char *ew = getenv("BRISK_SPWIDE"), *ef = getenv("BRISK_SPFRAC");
-            const double wd = ew ? atof(ew) : 1.3, sf = ef ? atof(ef) : 0.75;
+            const double wd = 1.3, sf = 0.75;   /* (wide, spfrac below) */
             const double fcap = (double)m * m * m / 3.0 * sf / wd;
             if (flc > fcap) {
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: a block's %.0f constraints alone cost %.3g flops in any order, above the cap of %.3g for a sparse factorization: not analysed\n", cmax, flc, fcap);
+                if (verbose > 1) printf("Schur pattern: a block's %.0f constraints alone cost %.3g flops in any order, above the cap of %.3g for a sparse factorization: not analysed\n", cmax, flc, fcap);
                 return NULL;
             }
         }
@@ -4065,11 +3736,6 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
     long *aptr = NULL;
     int *adj = NULL;
     if (schur_pattern(P, &aptr, &adj)) return NULL;
-    if (getenv("BRISK_DUMP_SCHUR")) {
-        FILE *fd = fopen(getenv("BRISK_DUMP_SCHUR"), "wb");
-        if (fd) { fwrite(&m, sizeof(int), 1, fd); fwrite(aptr, sizeof(long), m + 1, fd); fwrite(adj, sizeof(int), aptr[m], fd); fclose(fd); }
-        if (getenv("BRISK_DUMP_EXIT")) exit(0);
-    }
     {   /* the chordal conversion may have analysed this very pattern already */
         SChol *SC0 = chordal_take_analysis(m, (size_t)aptr[m] / 2);
         if (SC0) {
@@ -4084,15 +3750,15 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
     int **nbr = malloc(sizeof(int *) * m);
     for (int i = 0; i < m; i++) { deg[i] = (int)(aptr[i + 1] - aptr[i]); nbr[i] = adj + aptr[i]; }
     if ((double)aptr[m] * 0.5 > (double)cap) {
-        if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %.3g entries in the lower triangle (%.0f %% of it), above the cap of %.3g for a sparse factorization: not analysed\n", 0.5 * (double)aptr[m], 100.0 * (double)aptr[m] / ((double)m * m), (double)cap);
+        if (verbose > 1) printf("Schur pattern: %.3g entries in the lower triangle (%.0f %% of it), above the cap of %.3g for a sparse factorization: not analysed\n", 0.5 * (double)aptr[m], 100.0 * (double)aptr[m] / ((double)m * m), (double)cap);
         free(deg); free(nbr); free(aptr); free(adj);
         return NULL;
     }
     /* the factor cannot win once its flops exceed dense / (2 x the best per-flop rate) */
     /* 4.20: the wide supernodes (dense cliques) now factor at about the dense rate, also in
      * tiny-pivot mode (blocked), so they are charged wide x the dense rate instead of 3x */
-    static double wide = -1, spfrac = -1;
-    if (wide < 0) { const char *e = getenv("BRISK_SPWIDE"); wide = e ? atof(e) : 1.3; e = getenv("BRISK_SPFRAC"); spfrac = e ? atof(e) : 0.75; }
+    static const double wide = 1.3;     /* the wide supernodes' cost per flop against the dense rate */
+    static const double spfrac = 0.75;  /* a sparse factor is used when it costs at most this share of the dense one */
     if (par->sparse_schur < 0) schol_set_flopcap((double)m * m * m / 3.0 * spfrac / wide);
     const double pat_lower = 0.5 * (double)aptr[m];
     /* 8 November 2026: a bound from the pattern's size alone. In any order column j of the factor (j = 0, ..., m - 1 in
@@ -4101,9 +3767,8 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
      * reached at c_j = min(m - 1 - j, L) (water-filling; the level L taken from below, a lower bound). Above the flop
      * cap of the automatic choice, no ordering can stay under it. A control LMI (poly_slack_n32, SDP: m = 4,160, the
      * pattern 81 % of the triangle) spent 0.73 s in AMD and its cache before the dense factorization.
-     * BRISK_PATFLOP=0: as before */
-    {   static int patf = -1; if (patf < 0) { const char *e = getenv("BRISK_PATFLOP"); patf = !(e && atoi(e) == 0); }
-        if (patf && par->sparse_schur < 0 && !getenv("BRISK_DUMP_SCHUR")) {
+     */
+    {   if (par->sparse_schur < 0) {
             const double E = fmax(0.0, pat_lower - m), md = m;       /* (the diagonal left out, if counted: a smaller bound) */
             /* S(L) = sum_k min(k, L) over k = 0..m-1 = L (L + 1) / 2 + (m - 1 - L) L: the largest integer L with S(L) <= E */
             double lo = 0, hi = md - 1;
@@ -4111,61 +3776,34 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
             const double L = lo;
             /* sum_{k=0}^{L} (k + 1)^2 + (m - 1 - L) (L + 1)^2 */
             const double fl = (L + 1) * (L + 2) * (2 * L + 3) / 6.0 + (md - 1 - L) * (L + 1) * (L + 1);
-            const char *ew = getenv("BRISK_SPWIDE"), *ef = getenv("BRISK_SPFRAC");
-            const double wd = ew ? atof(ew) : 1.3, sf = ef ? atof(ef) : 0.75;
+            const double wd = 1.3, sf = 0.75;   /* (wide, spfrac below) */
             const double fcap = md * md * md / 3.0 * sf / wd;
             if (fl > fcap) {
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %.3g entries below the diagonal cost at least %.3g flops in any order, above the cap of %.3g for a sparse factorization: not analysed\n", E, fl, fcap);
+                if (verbose > 1) printf("Schur pattern: %.3g entries below the diagonal cost at least %.3g flops in any order, above the cap of %.3g for a sparse factorization: not analysed\n", E, fl, fcap);
                 free(aptr); free(adj);
                 return NULL;
             }
         }
     }
     /* 17 October 2026: the presolve's estimate may have analysed this very pattern (the symmetry search's budget,
-     * the chordal decision); its analysis is taken when it is the one these caps give (BRISK_ICTAKE=0 off) */
-    static int ictake = -1; if (ictake < 0) { const char *e = getenv("BRISK_ICTAKE"); ictake = !(e && atoi(e) == 0); }
-    /* 18 October 2026: a chordal Schur pattern can take the perfect elimination ordering (schol_set_peo; BRISK_PEO=1; off by default since 19 October) */
-    static int peo_on = -1; if (peo_on < 0) { const char *e = getenv("BRISK_PEO"); peo_on = e && atoi(e) != 0; }   /* 19 October 2026: off by default (BRISK_PEO=1 on): two statuses lost on ill-conditioned chordal files for 3 % on broyden25 */
-    const int peo_prev = schol_set_peo(peo_on);
+     * the chordal decision); its analysis is taken when it is the one these caps give */
+    /* 18 October 2026: a chordal Schur pattern could take the perfect elimination ordering; off since 19 October (two statuses
+     * lost on ill-conditioned chordal files for 3 % on broyden25), removed in the code audit of 18 November 2026 */
     int cnd_kept = 0;   /* (7 November 2026: the factor is in the compressed dissection's order) */
-    SChol *SC = ictake ? chordal_take_estimate(m, deg, nbr, cap, par->sparse_schur < 0 ? (double)m * m * m / 3.0 * spfrac / wide : 0) : NULL;
-    if (SC && (verbose > 1 || getenv("BRISK_ROUTEDBG"))) printf("Schur pattern: the analysis of the presolve's estimate taken\n");
-    if (!SC) {   /* experiment (4 November 2026, Charlie's grids): the nested dissection of the LP solver tried on the Schur pattern (BRISK_SDPND=1) */
-        static int sdpnd = -1; if (sdpnd < 0) { const char *e = getenv("BRISK_SDPND"); sdpnd = e ? atoi(e) : 0; }
-        int amd_prev = 0;
-        if (sdpnd) { schol_set_nd(1); amd_prev = schol_set_amd(sdpnd); }
-        int *fperm = NULL;   /* experiment: an order read from a file (BRISK_SCHURPERM: m, then m indices) */
+    SChol *SC = chordal_take_estimate(m, deg, nbr, cap, par->sparse_schur < 0 ? (double)m * m * m / 3.0 * spfrac / wide : 0);
+    if (SC && (verbose > 1)) printf("Schur pattern: the analysis of the presolve's estimate taken\n");
+    if (!SC) {
         int cnd_try = 0;     /* (7 November 2026: the compressed dissection as the candidate) */
         {
-            const char *pf = getenv("BRISK_SCHURPERM");
-            FILE *fp = pf ? fopen(pf, "r") : NULL;
-            int mm = -1;
-            if (fp && fscanf(fp, "%d", &mm) == 1 && mm == m) {
-                fperm = malloc(sizeof(int) * (size_t)m);
-                for (int q = 0; q < m; q++) if (fscanf(fp, "%d", &fperm[q]) != 1) { free(fperm); fperm = NULL; break; }
-            }
-            if (pf) printf("Schur pattern: order from %s %s (m %d, file %d)\n", pf, fperm ? "used" : "NOT used", m, mm);
-            if (fp) fclose(fp);
-            static int sinc = -1; if (sinc < 0) { const char *e = getenv("BRISK_SCHURINC"); sinc = !(e && atoi(e) == 0); }   /* default on since 4 November 2026; BRISK_SCHURINC=0: off */
-            static int sincmin = -1; if (sincmin < 0) { const char *e = getenv("BRISK_SCHURINCMIN"); sincmin = e ? atoi(e) : 20000; }   /* (experiment, 7 November 2026: the gate) */
             /* 7 November 2026: the default candidate beside AMD is the compressed dissection (compressed_nd_order): on a user's
              * Navier-Stokes moment relaxations (SDP) it gave 2.2e10 flops a factorization where AMD's order gave 1.3e11
              * (2x2x2 grid as read), 6.2e10 against 1.5e11 (5x2x2), 3.6e10 against the incidence order's 4.3e10 and AMD's
-             * 5.2e11 (steady 3x3 grid), and it orders in 0.01-2.2 s. The order from the row-to-block incidence (4 November,
-             * from 20,000 rows) is kept as an experiment (BRISK_SCHURINC=1), which the compressed dissection beat on every
-             * file it was measured on. BRISK_SCHURCND=0: no candidate (AMD and the own ordering alone) */
-            static int scnd = -1; if (scnd < 0) { const char *e = getenv("BRISK_SCHURCND"); scnd = e ? atoi(e) : 1; }
-            static int cndmin = -1; if (cndmin < 0) { const char *e = getenv("BRISK_SCHURCNDMIN"); cndmin = e ? atoi(e) : 1000; }
-            if (!fperm && getenv("BRISK_SCHURINC") && atoi(getenv("BRISK_SCHURINC")) == 1 && m >= sincmin) {   /* (experiment) */
-                fperm = malloc(sizeof(int) * (size_t)m);
-                const double t0i = omp_get_wtime();
-                if (incidence_order(P, m, fperm)) { free(fperm); fperm = NULL; }
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: order from the row-to-block incidence %s (%.2f s)\n", fperm ? "used" : "not used", omp_get_wtime() - t0i);
-            }
+             * 5.2e11 (steady 3x3 grid), and it orders in 0.01-2.2 s (the order from the row-to-block incidence of 4 November,
+             * which the compressed dissection beat on every file it was measured on, was removed in the code audit) */
+            static const int cndmin = 1000;   /* the fewest rows for the compressed dissection */
             /* (not when the pattern already fills half of the lower triangle: no separator is worth ordering last there, the
              * rule of the dissection itself, sparsechol.c; sosly_n8_d4, SDP: 77 %, the sparse factorization refused anyway) */
-            cnd_try = !fperm && !pf && scnd && m >= cndmin && pat_lower <= 0.25 * (double)m * (m + 1.0);
-            if (fperm) schol_set_perm(fperm);
+            cnd_try = m >= cndmin && pat_lower <= 0.25 * (double)m * (m + 1.0);
         }
         /* the candidate (the compressed dissection, or the experiments' orders) is analysed on one thread while AMD's order is
          * costed from AMD's own counts (no symbolic factorization) on a second, and AMD's order (with the own ordering below
@@ -4173,9 +3811,8 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
         extern int schol_amd_estimate_cap(int m, const int *deg, int *const *nbr, const volatile double *cap, double *flops_out, double *nnz_out);
         double fa = INFINITY, na = 0, te = 0, tcn = 0; int er = 1, ncl = 0;
         const double te0 = omp_get_wtime();
-        const int forced = fperm && getenv("BRISK_SCHURPERM");
-        if ((fperm && !forced) || cnd_try) {
-            int *fp_ = fperm;
+        if (cnd_try) {
+            int *fp_ = NULL;
             /* (7 November 2026) AMD's count stops once it passes the candidate's flops, which the first section publishes when
              * its analysis is done (the count only grows: whether it stops decides nothing that its full count would not) */
             volatile double vcap = 0;
@@ -4190,11 +3827,11 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
 #pragma omp section
                 {
                     /* the compressed dissection is ordered and costed here (its simulated flops, or the exact counts of the factor
-                     * in its order); its symbolic analysis follows only if it wins. An experiment's order (fperm) is analysed here */
+                     * in its order); its symbolic analysis follows only if it wins */
                     if (cnd_try) {
-                        fp_ = malloc(sizeof(int) * (size_t)m);
+                        fp_ = brisk_try_malloc(sizeof(int) * (size_t)m);
                         double fs = -1;
-                        if (compressed_nd_order(m, deg, nbr, fp_, &ncl, &tcn, &fs)) { free(fp_); fp_ = NULL; }
+                        if (!fp_ || compressed_nd_order(m, deg, nbr, fp_, &ncl, &tcn, &fs)) { free(fp_); fp_ = NULL; }   /* (8 December 2026: fp_ checked; no order) */
                         else if (fs >= 0) fcnd = fs;
                         else {
                             extern int schol_exact_counts(int m, const int *deg, int *const *nbr, const int *P, double *flops_out, double *nnz_out);
@@ -4205,14 +3842,14 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
                         const double fcap0 = par->sparse_schur < 0 ? (double)m * m * m / 3.0 * spfrac / wide : 0;
                         if (fcap0 > 0 && fcnd > fcap0) fcnd = INFINITY;
                         if (fcnd < INFINITY) vcap = fcnd;
-                    } else if (fp_) { schol_set_perm(fp_); SC = schol_analyze_adj(m, deg, nbr, cap); schol_set_perm(NULL); }
+                    }
                 }
 #pragma omp section
                 { if (!amd_skip) er = schol_amd_estimate_cap(m, deg, nbr, &vcap, &fa, &na); else { er = 2; fa = INFINITY; } te = omp_get_wtime() - te0; }
             }
             if (er == 2) fa = INFINITY;     /* (AMD's count passed the candidate's flops) */
             if (cnd_try) {
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: the compressed dissection (%d classes of %d rows, %.2f s): %.3g flops\n", ncl, m, tcn, fcnd);
+                if (verbose > 1) printf("Schur pattern: the compressed dissection (%d classes of %d rows, %.2f s): %.3g flops\n", ncl, m, tcn, fcnd);
                 if (fp_ && fcnd < INFINITY && ((er != 0 && er != 2) ? 0 : fcnd <= fa)) {
                     schol_set_perm(fp_); schol_set_perm_only(1); SC = schol_analyze_adj(m, deg, nbr, cap); schol_set_perm_only(0); schol_set_perm(NULL);
                 }
@@ -4227,23 +3864,19 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
                 if (cnd_try && fcnd < INFINITY) schol_set_flopcap(fcap0 > 0 ? fmin(fcap0, fcnd) : fcnd);
                 SC = schol_analyze_adj(m, deg, nbr, cap);
                 schol_set_flopcap(fcap0);
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %s %.3g flops, AMD %.3g (estimate %.3g, %.2f s): AMD kept\n", nm, cnd_try ? fcnd : f1, SC ? schol_flops(SC) : INFINITY, fa, te);
+                if (verbose > 1) printf("Schur pattern: %s %.3g flops, AMD %.3g (estimate %.3g, %.2f s): AMD kept\n", nm, cnd_try ? fcnd : f1, SC ? schol_flops(SC) : INFINITY, fa, te);
                 if (!SC && cnd_try && fcnd < INFINITY && fa >= fcnd) { /* (AMD over the candidate's cap after all: the candidate) */ }
             } else {
-                if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %s %.3g flops, AMD's estimate %.3g (%.2f s, beside the analysis; %.2f s for both): %s kept\n", nm, f1, fa, te, omp_get_wtime() - te0, nm);
+                if (verbose > 1) printf("Schur pattern: %s %.3g flops, AMD's estimate %.3g (%.2f s, beside the analysis; %.2f s for both): %s kept\n", nm, f1, fa, te, omp_get_wtime() - te0, nm);
                 cnd_kept = cnd_try;
             }
         } else
             SC = schol_analyze_adj(m, deg, nbr, cap);
-        if (fperm) { schol_set_perm(NULL); free(fperm); }
-        if (sdpnd) { schol_set_nd(0); schol_set_amd(amd_prev); }
     }
-    schol_set_peo(peo_prev);
-    if (SC && schol_peo_used() && (verbose > 1 || getenv("BRISK_ROUTEDBG"))) printf("Schur pattern: chordal, perfect elimination ordering (no fill)\n");
     schol_set_flopcap(0);
     free(deg); free(nbr); free(aptr); free(adj);
     if (!SC) {
-        if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %.3g entries in the lower triangle (%.0f %%): the analysis of a sparse factorization stopped at its fill or flop cap\n", pat_lower, 200.0 * pat_lower / ((double)m * m));
+        if (verbose > 1) printf("Schur pattern: %.3g entries in the lower triangle (%.0f %%): the analysis of a sparse factorization stopped at its fill or flop cap\n", pat_lower, 200.0 * pat_lower / ((double)m * m));
         return NULL;
     }
     /* 31 October 2026: a large factor with narrow exact supernodes runs its updates as thin products (the large-problem
@@ -4251,8 +3884,8 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
      * 80 Gflop/s, 12 s a factorization against the dense path's 6.5 s); the relaxed amalgamation of the LP method (30 %
      * explicit zeros at most) gives 501 supernodes and half the time. Only above 1e11 flops: below, on the 112 sparse
      * Schur factors of the benchmark (all under 2.4e10 flops), it was neutral in time and its explicit zeros changed four
-     * statuses of ill-conditioned problems. BRISK_SCHURAMALG=0: exact supernodes always. */
-    {   static double amalg_min = -1; if (amalg_min < 0) { const char *e = getenv("BRISK_SCHURAMALG"); amalg_min = e ? atof(e) : 1e11; }
+     * statuses of ill-conditioned problems. */
+    {   static const double amalg_min = 1e11;   /* the flops above which the supernodes are relaxed */
         /* (7 November 2026) and always in the compressed dissection's order: its separators are chains of classes whose
          * column structures differ by a few rows, each its own small supernode, and the factorization spent its time
          * scattering their updates (a user's unsteady Navier-Stokes relaxation, SDP: 1,257 supernodes, 2.1 s of scatter
@@ -4262,7 +3895,7 @@ static SChol *sparse_build(const Problem *P, const Params *par, int verbose) {
             extern SChol *schol_reanalyze_amalg(SChol *S, double f);
             const int ns0 = schol_nsuper(SC);
             SC = schol_reanalyze_amalg(SC, 0.3);
-            if (verbose > 1 || getenv("BRISK_ROUTEDBG")) printf("Schur pattern: %.1e flops: relaxed supernodes, %d -> %d\n", schol_flops(SC), ns0, schol_nsuper(SC));
+            if (verbose > 1) printf("Schur pattern: %.1e flops: relaxed supernodes, %d -> %d\n", schol_flops(SC), ns0, schol_nsuper(SC));
         }
     }
     double dense = par->c_blas * (double)m * m * m / 3.0;
@@ -4557,8 +4190,6 @@ typedef struct {
     double *e3m;              /* the two products of schur_mv_multi's paired pass (sparse path) */
     int mv_ok;                /* 5.12: products with M from the operator snapshot mvf (dense path), not from the stored M */
     void *mvf;
-    int qr_fact;              /* 5.16 (experiment): the dense factor is R' from a QR of the Gram vectors (hsd_qr_factor): solves return without the residual check */
-    double *qrG; size_t qrN;  /* ... and the Gram vectors (N x m, equilibrated) kept for the refinement with double-double residuals (BRISK_HSDQRREF passes) */
     /* 26 October 2026 (ISSUES 292): the long cones' terms kept out of the factor (Block.soc_lr): M = M_s + U diag(sg) U'
      * with U m x lr_r (columns filled by schur_soc at each assembly), sg = +-1. After each factorization of M_s:
      * lr_Y = M_s^-1 U and the capacitance matrix lr_K = diag(sg) + U' lr_Y, LU-factored (lr_piv). Products with M add
@@ -4572,16 +4203,6 @@ static void lr_mv(const Schur *S, double alpha, const double *x, double *y) {
     double *t = L->t;
     for (int j = 0; j < r; j++) { const double *u = L->U + (size_t)j * m; double s = 0; for (int i = 0; i < m; i++) s += u[i] * x[i]; t[j] = alpha * L->sg[j] * s; }
     for (int j = 0; j < r; j++) { const double *u = L->U + (size_t)j * m; const double tj = t[j]; if (tj != 0) for (int i = 0; i < m; i++) y[i] += tj * u[i]; }
-}
-/* ya += |U| |U'x| (the low-rank part's share of |M||x| in the residual checks) */
-static void lr_absmv(const Schur *S, const double *x, double *ya) {
-    const LrCorr *L = S->lr; const int m = L->m, r = L->r;
-    for (int j = 0; j < r; j++) {
-        const double *u = L->U + (size_t)j * m; double s = 0;
-        for (int i = 0; i < m; i++) s += u[i] * x[i];
-        s = fabs(s);
-        if (s != 0) for (int i = 0; i < m; i++) ya[i] += fabs(u[i]) * s;
-    }
 }
 /* LU with partial pivoting of the r x r capacitance matrix (r <= 2 LR_MAXCONES; in place, column-major); 1 when
  * a pivot is zero */
@@ -4619,7 +4240,6 @@ static void lr_prec(const Schur *S, double *z) {
 long g_sc_cnt[8]; long g_pcgh[12];   /* debug (BRISK_SOLDBG): single trusted/ok/pcg, multi trusted/ok/pcg, bord, mv */
 static void bord_mv(Schur *S, const double *x, double *y);
 static double bord_solve(Schur *S, const double *rhs, double *x, double tol_rel);
-static int g_mv2off = -1;   /* BRISK_MV2=0: schur_mv_multi without the paired pass */
 static int g_looseskip = 0; static long g_multiskip = 0;   /* 4.23: loose solves on a factor already verified far below their tolerance skip the residual check */
 /* wr += R xc and wc += R' xr in one pass over R (nr x nc, column-major, leading dimension ld):
  * the two products of an off-diagonal rectangle of a symmetric matrix, R read once. Eight
@@ -4681,12 +4301,11 @@ static void rect_mv2(int nr, int nc, const double *R, int ld, const double *rest
  * vector until then; Accelerate rounds a dsymv differently by where its vectors lie, modulo up
  * to 256 bytes, so on macOS one thread and several gave other bits). Measured against one dsymv (m = 1,024 ... 12,000,
  * bench/threads_5.11/symv_bench.c): 0.91-1.03 times its time on one thread; 2.0-2.3 times faster
- * than the 5.7 version at four threads. Below m = 1,024 one dsymv. BRISK_SYMVSER=1: one dsymv
- * always (the result of 5.6 and earlier). */
+ * than the 5.7 version at four threads. Below m = 1,024 one dsymv. */
 #define SYMV_PMAX 64
 static double *g_symv_w = NULL; static size_t g_symv_wn = 0;
 static void par_symv(char uplo, int m, double alpha, const double *M, const double *x, double beta, double *y) {
-    if (m < 1024 || ENV_ON("BRISK_SYMVSER")) { BL(dsymv_)(uplo == 'L' ? "L" : "U", &m, &alpha, M, &m, x, &IONE, &beta, y, &IONE); return; }
+    if (m < 1024) { BL(dsymv_)(uplo == 'L' ? "L" : "U", &m, &alpha, M, &m, x, &IONE, &beta, y, &IONE); return; }
     const int low = uplo == 'L';
     int P = m / 128; if (P < 4) P = 4; if (P > SYMV_PMAX) P = SYMV_PMAX;
     int cut[SYMV_PMAX + 1];             /* panel b: columns [cut[b], cut[b + 1]); equal areas of the stored triangle */
@@ -4696,7 +4315,7 @@ static void par_symv(char uplo, int m, double alpha, const double *M, const doub
     const size_t need = sizeof(double) * (size_t)m * (P + 1);
     double *buf;                                    /* (inside a parallel region: a buffer of its own) */
     if (inp) buf = amalloc(need);
-    else { if (need > g_symv_wn) { free(g_symv_w); g_symv_w = amalloc(need); g_symv_wn = need; } buf = g_symv_w; }
+    else { if (need > g_symv_wn) { free(g_symv_w); g_symv_w = NULL; g_symv_wn = 0; g_symv_w = amalloc(need); brisk_persist(g_symv_w); g_symv_wn = need; } buf = g_symv_w; }
     double *acc = buf, *W = buf + m;                /* acc: the sum over the panels; W: the panels' vectors */
     const double one = 1.0;
     /* panel b touches [lo, hi): lower [c0, m), upper [0, c1) */
@@ -4880,18 +4499,22 @@ static void schur_lr_run(const Problem *P, BS *S, double **Zv, int ntc, int k0, 
     static double *vb = NULL; static size_t vcap = 0; static size_t *voff = NULL; static int ocap = 0;
     static const char pos_sentinel = 0;           /* (sc_add reads g_pos only without a local buffer) */
     const int nk = k1 - k0;
-    if (nk + 1 > ocap) { free(voff); voff = malloc(sizeof(size_t) * (nk + 1)); ocap = nk + 1; }
+    /* (8 December 2026, ISSUES 978) the buffers checked (they were not): a failure in the region (a thread's own buffer, or one of
+     * schur_sdp_id's) skips that thread's blocks and is raised after the region, on this thread */
+    if (nk + 1 > ocap) { free(voff); voff = NULL; ocap = 0; voff = pmalloc(sizeof(size_t) * (nk + 1)); brisk_persist(voff); ocap = voff ? nk + 1 : 0; if (!voff) return; }
     size_t tot = 0;
     for (int j = 0; j < nk; j++) { const size_t nc = (size_t)P->blk[k0 + j].ncon; voff[j] = tot; tot += nc * nc; }
-    if (tot > vcap) { free(vb); vb = malloc(sizeof(double) * (tot + 1)); vcap = tot; }
+    if (tot > vcap) { free(vb); vb = NULL; vcap = 0; vb = pmalloc(sizeof(double) * (tot + 1)); brisk_persist(vb); vcap = vb ? tot : 0; if (!vb) return; }
     memset(vb, 0, sizeof(double) * tot);
+    const int pm_ = brisk_par_mark();
     blas_serial_begin();
     #pragma omp parallel
     {
         static __thread int *loc = NULL; static __thread int lcap = 0;
-        if (m > lcap) { free(loc); loc = malloc(sizeof(int) * (size_t)m); for (int i = 0; i < m; i++) loc[i] = -1; lcap = m; }
+        if (m > lcap) { free(loc); loc = NULL; lcap = 0; loc = pmalloc(sizeof(int) * (size_t)m); brisk_persist(loc); if (loc) for (int i = 0; i < m; i++) loc[i] = -1; lcap = loc ? m : 0; }
         #pragma omp for schedule(dynamic, 64)
         for (int j = 0; j < nk; j++) {
+            if (!loc) continue;
             const Block *B = &P->blk[k0 + j];
             BS vtmp;
             BS *sv = nt_view(&S[k0 + j], &vtmp, Zv ? Zv[k0 + j] != NULL : ntc);   /* (Zv NULL: the infeasible-start loop's flag) */
@@ -4903,6 +4526,8 @@ static void schur_lr_run(const Problem *P, BS *S, double **Zv, int ntc, int k0, 
         }
     }
     blas_serial_end();
+    brisk_par_raise(pm_);
+    if (brisk_par_failed(pm_)) return;
     for (int j = 0; j < nk; j++) {                /* in block order; each entry of M gets one value per block */
         const Block *B = &P->blk[k0 + j];
         const int nl = B->ncon, *con = B->con;
@@ -4921,24 +4546,19 @@ static void schur_lr_run(const Problem *P, BS *S, double **Zv, int ntc, int k0, 
  * offset ranges, each entry receiving its contributions in block order. Other blocks
  * (LP, unbuffered) run serially at their place in the order. */
 static BS *nt_view(BS *s, BS *tmp, int nt);
-static double g_asm_budget = -1; static double g_asmp[4];
+static const double g_asm_budget = 4e6;   /* the Schur entries of a run of blocks assembled in parallel */
 /* 7 November 2026: a block whose Schur entries exceed one thread's share of a run, and with enough sparse constraints for
  * schur_sdp_id's own parallel loop (ns > 32) */
 static int asm_big(const Block *B, int k, int nt) {
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_ASMBIG"); env = !(e && atoi(e) == 0); }
-    return env && nt > 1 && B->ns > 32 && (double)g_bsn[k] * nt > g_asm_budget;
+    return nt > 1 && B->ns > 32 && (double)g_bsn[k] * nt > g_asm_budget;
 }
 static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, int m, double *Ma) {
     const int nb = P->nblk;
     int nt = nthreads();
     const int bufok = g_schol && g_bpos && g_bsoff && g_lbuf_all && !in_par();
-    if (g_asm_budget < 0) { const char *e = getenv("BRISK_ASMBUDGET"); g_asm_budget = e ? atof(e) : 4e6; }
-    if (nt <= 1 || !bufok || getenv("BRISK_ASMSERIAL")) {
-        static int blkt = -1; static double *tb = NULL; static int ntb = 0;
-        if (blkt < 0) blkt = getenv("BRISK_BLKT") != NULL;
+    if (nt <= 1 || !bufok) {
         for (int k = 0; k < nb; k++) {
             BS vtmp;
-            const double tk0 = blkt ? wtime() : 0;
             if (lr_dense_mode(Ma) && lr_run_ok(&P->blk[k], &S[k])) {   /* (a run of small low-rank blocks: on the threads) */
                 int k1 = k + 1; while (k1 < nb && lr_run_ok(&P->blk[k1], &S[k1])) k1++;
                 if (k1 - k >= 256) { schur_lr_run(P, S, Zv, 0, k, k1, m, Ma); k = k1 - 1; continue; }
@@ -4950,12 +4570,7 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
             if (P->blk[k].type == BLK_LP) schur_lp(&P->blk[k], &S[k], m, Ma);
             else if (P->blk[k].type == BLK_SOC) schur_soc(&P->blk[k], &S[k], m, Ma);
             else schur_sdp(&P->blk[k], nt_view(&S[k], &vtmp, Zv[k] != NULL), m, Ma);
-            if (blkt && k < 8) {
-                if (!tb) { tb = calloc(8, sizeof(double)); ntb = nb < 8 ? nb : 8; }
-                tb[k] += wtime() - tk0;
-            }
         }
-        if (blkt && tb) { fprintf(stderr, "   [assembly by block (first %d), so far:", ntb); for (int k = 0; k < ntb; k++) fprintf(stderr, " n%d %.3fs", P->blk[k].n, tb[k]); fprintf(stderr, "]\n"); }
         return;
     }
     if (Sc->nthr_asm < nt) {
@@ -4971,7 +4586,6 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
     size_t *voff = malloc(sizeof(size_t) * (nb + 1));
     int *ord = malloc(sizeof(int) * (nb + 1)); double *wrk = malloc(sizeof(double) * (nb + 1));
     double *pm = g_pm;
-    const int dbg = g_asmdbg; g_asmdbg = 0;
     int k = 0;
     while (k < nb) {
         const Block *B = &P->blk[k];
@@ -4981,18 +4595,16 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
          * as the serial loop does it; in a run its thread held the others up. A user's unsteady Navier-Stokes relaxations
          * (SDP), 8 blocks of order 129 among 140, each above the share: the runs held one or two of them, the assembly ran at
          * 1.3 threads' speed (12.2 s on one thread, 9.6 s on four); 2x2x2 grid as read 17.7 -> 11.7 s. Each entry still gets
-         * its blocks' values in block order (the same bits). BRISK_ASMBIG=0: in the runs, as before */
+         * its blocks' values in block order (the same bits) */
         if (!buf || asm_big(B, k, nt)) {
             BS vtmp;
-            const double tq2 = wtime();
             if (soc_run_ok(B)) {      /* (a run of small cones: their values on the threads) */
                 int k1 = k + 1; while (k1 < nb && soc_run_ok(&P->blk[k1])) k1++;
-                if (k1 - k >= 256) { schur_soc_run(P, S, k, k1, m, Ma); g_asmp[2] += wtime() - tq2; k = k1; continue; }
+                if (k1 - k >= 256) { schur_soc_run(P, S, k, k1, m, Ma); k = k1; continue; }
             }
             if (B->type == BLK_LP) schur_lp(B, &S[k], m, Ma);
             else if (B->type == BLK_SOC) schur_soc(B, &S[k], m, Ma);
             else schur_sdp(B, nt_view(&S[k], &vtmp, Zv[k] != NULL), m, Ma);
-            g_asmp[2] += wtime() - tq2;
             k++; continue;
         }
         int k1 = k; size_t tot = 0;
@@ -5002,15 +4614,13 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
         if (tot > Sc->asm_cap) { free(Sc->asm_vals); Sc->asm_cap = tot + tot / 4; Sc->asm_vals = malloc(sizeof(double) * Sc->asm_cap); }
         double *vals = Sc->asm_vals;
         const int ka = k, kb = k1;
-        double tq0 = wtime();
         /* 7 November 2026: the run's blocks handed out one at a time, the costliest first (each block's product work,
          * ncon n^2, and its Schur entries): with chunks of 4 in block order a run of a user's Navier-Stokes relaxation (SDP)
          * left threads idle behind its blocks of order 63. Each block writes its own values (vals + voff): the order of the
-         * work does not change the bits. BRISK_ASMLPT=0: block order in chunks of 4, as before */
-        static int lpt_env = -1; if (lpt_env < 0) { const char *e = getenv("BRISK_ASMLPT"); lpt_env = !(e && atoi(e) == 0); }
+         * work does not change the bits */
         const int nrun = kb - ka;
         for (int j = 0; j < nrun; j++) ord[j] = ka + j;
-        if (lpt_env && nrun > 1) {
+        if (nrun > 1) {
             for (int j = 0; j < nrun; j++) { const Block *Bj = &P->blk[ka + j]; wrk[j] = (double)Bj->ncon * Bj->n * Bj->n + (double)g_bsn[ka + j]; }
             for (int j = 1; j < nrun; j++) {          /* insertion sort by decreasing work (ties: block order) */
                 const int o = ord[j]; const double w = wrk[o - ka]; int i = j - 1;
@@ -5018,7 +4628,8 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
                 ord[i + 1] = o;
             }
         }
-        const int chunk = lpt_env ? 1 : 4;
+        const int chunk = 1;
+        const int pm_ = brisk_par_mark();
         #pragma omp parallel for schedule(dynamic, chunk)
         for (int jj = 0; jj < nrun; jj++) {
             const int kk = ord[jj];
@@ -5030,7 +4641,7 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
 #endif
             schur_sdp_vals(&P->blk[kk], nt_view(&S[kk], &vtmp, Zv[kk] != NULL), m, Ma, kk, Sc->loc_t[tid], Sc->lbuf_t[tid], vals + voff[kk]);
         }
-        double tq1 = wtime(); g_asmp[0] += tq1 - tq0; g_asmp[3] += 1;
+        brisk_par_raise(pm_);     /* (8 December 2026, ISSUES 978) an allocation of schur_sdp_id failed on a thread: raised here, on this thread */
         /* flush by offset ranges */
         const size_t lo0 = g_bsoff[ka][0];
         size_t hi0 = 0;
@@ -5050,18 +4661,15 @@ static void schur_assemble_all(const Problem *P, BS *S, Schur *Sc, double **Zv, 
                 for (int q = a; q < nq && of[q] < hi; q++) pm[of[q]] += v[q];
             }
         }
-        g_asmp[1] += wtime() - tq1;
         k = k1;
     }
-    g_asmdbg = dbg;
     free(voff); free(ord); free(wrk);
 }
 /* the dense assembly buffer pays when the factor holds a good share of the entries
  * (with the direct scatter maps only when it is nearly dense) */
-static double g_masm_frac = -1;
+static const double g_masm_frac = 0.5;   /* the factor's share of the m^2 / 2 entries from which the dense buffer is used */
 static void schur_asm_setup(Schur *S) {
     S->Masm = NULL;
-    if (g_masm_frac < 0) { const char *e = getenv("BRISK_MASM"); g_masm_frac = e ? atof(e) : 0.5; }
     if (S->SC && S->m <= 16000 && (double)schol_nnz(S->SC) > g_masm_frac * 0.5 * (double)S->m * S->m)
         S->Masm = amalloc(sizeof(double) * (size_t)S->m * S->m);
 }
@@ -5079,7 +4687,7 @@ static void schur_pos_setup(Schur *S, const Problem *P) {
 #ifdef __GLIBC__
     /* 18 October 2026: the analysis's many small pattern lists are freed by now, but glibc keeps their pages in the
      * heap: returned to the system before the factor's storage is used (broyden25: peak 1049 -> 789 MB). */
-    if (!getenv("BRISK_NOTRIM")) malloc_trim(0);
+    malloc_trim(0);
 #endif
     S->bpos = NULL; S->loc = NULL; S->blk0 = P->blk; S->nbk = P->nblk;
     S->bsoff = NULL; S->bsidx = NULL; S->bsn = NULL; S->lbuf = NULL;
@@ -5105,7 +4713,7 @@ static void schur_pos_setup(Schur *S, const Problem *P) {
     /* sorted flush lists (columns and rows in factor order: offsets come out increasing) */
     S->bsoff = calloc(P->nblk + 1, sizeof(size_t *)); S->bsidx = calloc(P->nblk + 1, sizeof(int *)); S->bsn = calloc(P->nblk + 1, sizeof(int));
     int nlmax = 0;
-    static int lbmax = -1; if (lbmax < 0) { const char *e = getenv("BRISK_LBUFMAX"); lbmax = e ? atoi(e) : 1500; }
+    static const int lbmax = 1500;   /* the local buffer for blocks of at most this many constraints */
     for (int k = 0; k < P->nblk; k++) {
         if (!S->bpos[k] || P->blk[k].type != BLK_SDP) continue;
         const int nl = P->blk[k].ncon;
@@ -5118,9 +4726,13 @@ static void schur_pos_setup(Schur *S, const Problem *P) {
         const int nl = P->blk[k].ncon;
         if (nl > lbmax) continue;
         const int nq = nl * (nl + 1) / 2;
-        S->bsoff[k] = malloc(sizeof(size_t) * (nq + 1)); S->bsidx[k] = malloc(sizeof(int) * (nq + 1)); S->bsn[k] = nq;
-        size_t *tmp = malloc(sizeof(size_t) * (size_t)nl * nl);
-        schol_clique_offsets(S->SC, nl, P->blk[k].con, tmp, S->bsoff[k], S->bsidx[k]);
+        S->bsoff[k] = brisk_try_malloc(sizeof(size_t) * (nq + 1)); S->bsidx[k] = brisk_try_malloc(sizeof(int) * (nq + 1)); S->bsn[k] = nq;
+        size_t *tmp = brisk_try_malloc(sizeof(size_t) * (size_t)nl * nl);
+        /* (8 December 2026, ISSUES 978) checked (they were not; on the threads): a block whose offsets cannot be made is
+         * assembled without the local buffer, as a block above lbmax */
+        if (!S->bsoff[k] || !S->bsidx[k] || !tmp || schol_clique_offsets(S->SC, nl, P->blk[k].con, tmp, S->bsoff[k], S->bsidx[k]) < 0) {
+            free(S->bsoff[k]); free(S->bsidx[k]); S->bsoff[k] = NULL; S->bsidx[k] = NULL; S->bsn[k] = 0;
+        }
         free(tmp);
     }
     S->lbuf = calloc((size_t)nlmax * nlmax + 1, sizeof(double));
@@ -5141,7 +4753,6 @@ static void schur_pos_free(Schur *S) {
 static int schur_factor_(Schur *S);
 static int g_blas_T = 0;          /* BLAS threads while block-parallel loops run serial BLAS */
 static int schur_factor(Schur *S) {
-    S->qr_fact = 0;
     double t = wtime();
     S->trust = 0;
     S->ok_rel = INFINITY;
@@ -5175,16 +4786,14 @@ static int schur_factor(Schur *S) {
  * variance-unfolding SDPs) and what spoils the primal rows where they are not (qap9): the level follows the steps as a
  * trust region does, raised by 100 after a short step from a regularized factorization (hsd_run), lowered by 100 at
  * each later factorization otherwise (the rule of 27 October). Until then: a fixed floor of 1e-10 and a first attempt at
- * 1e-13; -regill r > 0 sets a fixed floor, BRISK_REGTR=0 restores the old rule (comparisons). On the 123 benchmark files
+ * 1e-13; -regill r > 0 sets a fixed floor. On the 123 benchmark files
  * whose factorization is regularized in four or more iterations: 7 better statuses, none worse, 230.3 -> 209.5 s. */
-static int g_regtr = -1;
-static inline int regtr_on(void) { if (g_regtr < 0) { const char *e = getenv("BRISK_REGTR"); g_regtr = e ? atoi(e) : 1; } return g_regtr; }
 static double schur_reg_floor(const Schur *S) {
     if (S->reg_ill > 0) return S->reg_ill;
-    return regtr_on() ? fmax(1e-15, (double)S->m * 2.220446049250313e-16) : 1e-10;
+    return fmax(1e-15, (double)S->m * 2.220446049250313e-16);
 }
 static double schur_reg_first(const Schur *S) {
-    if (S->reg_ill > 0 || !regtr_on()) return 1e-13;
+    if (S->reg_ill > 0) return 1e-13;
     return fmax(1e-15, (double)S->m * 2.220446049250313e-16);
 }
 static int schur_factor_env(Schur *S) {
@@ -5266,8 +4875,7 @@ static inline double schur_dense_get(const Schur *S, int i, int j) {
 static int schur_factor_(Schur *S) {
     if (S->SC) {
         double reg = 0;
-        static double tp = -1;
-        if (tp < 0) { const char *e = getenv("BRISK_TINYPIV"); tp = e ? atof(e) : 1e-14; }
+        static const double tp = 1e-14;      /* pivots below this are dropped by the sparse factorization instead of a shift */
         for (int attempt = 0; attempt < 10; attempt++) {
             /* after a factorization that needed tiny pivots, the next one goes to that mode
              * directly (the failed attempt costs a whole factorization) */
@@ -5279,7 +4887,6 @@ static int schur_factor_(Schur *S) {
                 if (!bad) {
                     S->tp_sticky = nt > 0 ? 3 : S->tp_sticky - 1;
                     S->reg = nt > 0 ? 1e-300 : 0.0; if (nt > 0) S->nreg++; S->is_float = 0;
-                    if (getenv("BRISK_TPDBG")) printf("     [tiny pivots (sticky): %d]\n", nt);
                     return 0;
                 }
             }
@@ -5288,9 +4895,8 @@ static int schur_factor_(Schur *S) {
                 /* degenerate pivots: drop them instead of shifting the whole matrix */
                 schol_set_tinypiv(S->SC, tp);
                 int bad = schol_factor(S->SC, 0.0);
-                const int nt = schol_ntiny(S->SC);
                 schol_set_tinypiv(S->SC, 0.0);
-                if (!bad) { S->reg = 1e-300; S->nreg++; S->is_float = 0; S->tp_sticky = 3; if (getenv("BRISK_TPDBG")) printf("     [tiny pivots: %d]\n", nt); return 0; }
+                if (!bad) { S->reg = 1e-300; S->nreg++; S->is_float = 0; S->tp_sticky = 3; return 0; }
             }
             reg = (reg == 0) ? 1e-13 : reg * 100;
         }
@@ -5298,12 +4904,10 @@ static int schur_factor_(Schur *S) {
     }
     if (S->E) return schur_factor_env(S);
     int m = S->m, info = 0;
-    const double tk0 = wtime();
     /* 5.12: the single-precision factor has its own array and leaves M in the lower triangle: the
      * upper copy (0.19 s at m = 14949) only when a double-precision factorization will overwrite it */
     if (S->allow_float && !S->want_double && !S->mT_ok) { for (int i = 0; i < m; i++) S->Md[i] = S->M[i + (size_t)i * m]; }
     else schur_dense_keep(S);
-    const double tk1 = wtime();
     double maxd = 0;
     for (int i = 0; i < m; i++) {
         double d = S->Md[i];
@@ -5334,56 +4938,21 @@ static int schur_factor_(Schur *S) {
                 for (int j = 0; j < m; j++) for (int i = j; i < m; i++) {
                     unsigned h = ((unsigned)i * 2654435761u) ^ ((unsigned)j * 40503u) ^ ((unsigned)fln * 2246822519u) ^ (fcall * 3266489917u);
                     h ^= h >> 15; h *= 2246822519u; h ^= h >> 13;
-                    if ((h & 3) == 0) { static float mag = -1; if (mag < 0) { const char *e2 = getenv("BRISK_FLNOISE_MAG"); mag = e2 ? (float)atof(e2) : 1.0f; }
-                        if (mag == 1.0f) F[i + (size_t)j * m] = nextafterf(F[i + (size_t)j * m], (h & 4) ? 1e30f : -1e30f);
-                        else F[i + (size_t)j * m] *= 1.0f + ((h & 4) ? 1.0f : -1.0f) * mag * 6e-8f; }
+                    if ((h & 3) == 0) F[i + (size_t)j * m] = nextafterf(F[i + (size_t)j * m], (h & 4) ? 1e30f : -1e30f);
                 }
             }
         }
-        const double tk2 = wtime();
         info = brisk_spotrf(m, F, m);
-        const double tk3 = wtime();
         if (info == 0) {
             double pmin = 1.0;
             for (int i = 0; i < m; i++) { double p = F[i + (size_t)i * m]; if (p * p < pmin) pmin = p * p; }
-            static double fl_pmin = -1; if (fl_pmin < 0) { const char *e = getenv("BRISK_FLPMIN"); fl_pmin = e ? atof(e) : 1e-6; }   /* (test) */
-            if (getenv("BRISK_FACTDBG")) printf("       [spotrf m %d pmin %.2e: keep %.3fs, single copy %.3fs, factor %.3fs]\n", m, pmin, tk1 - tk0, tk2 - tk1, tk3 - tk2);
+            static const double fl_pmin = 1e-6;   /* the smallest squared pivot for which the single-precision factor is kept */
             if (pmin >= fl_pmin) { S->is_float = 1; S->reg = 0; S->nfloat++; return 0; }
         }
         S->want_double = 1;
     }
     S->is_float = 0;
     schur_dense_keep(S);
-    /* 4.20 (BRISK_DTINY): tiny-pivot replacement on the dense path as on the sparse one,
-     * instead of shifting the whole matrix (then PCG restores the dropped directions) */
-    static int dtiny = -1;
-    if (dtiny < 0) { const char *e = getenv("BRISK_DTINY"); dtiny = e ? atoi(e) : 0; }
-    for (int pass = 0; pass < 2; pass++) {
-    if (dtiny && (S->tp_sticky > 0 || pass == 1)) {
-        schur_dense_load(S, 0.0);
-        const double one = 1.0;
-        const int nt = chol_tiny_blocked(m, m, S->Mc, m, &one, 0, 1e-14);
-        S->tp_sticky = nt > 0 ? 3 : S->tp_sticky - 1;
-        S->reg = nt > 0 ? 1e-300 : 0.0; if (nt > 0) S->nreg++;
-        S->min_pivot = 1e-300;
-        if (getenv("BRISK_TPDBG")) printf("     [dense tiny pivots: %d]\n", nt);
-        if (nt == 0) S->reg_hint = 0;
-        return 0;
-    }
-    if (pass == 1) break;
-    if (dtiny) {
-        /* plain attempt; on a tiny or failed pivot, the tiny-pivot mode (pass 1) */
-        schur_dense_load(S, 0.0);
-        info = brisk_dpotrf(m, S->Mc, m);
-        if (info == 0) {
-            double pmin = 1.0;
-            for (int i = 0; i < m; i++) { double p = S->Mc[i + (size_t)i * m]; if (p * p < pmin) pmin = p * p; }
-            if (pmin >= S->pivtol) { S->reg = 0; S->min_pivot = pmin; return 0; }
-        }
-        continue;
-    }
-    break;
-    }
     /* once a factorization has needed the regularization, the next ones (same phase of the
      * run, M only gets worse) start with it instead of paying for a failed attempt first.
      * 27 October 2026: at the level that worked, not at reg_ill: the hint was a yes/no, so each later factorization
@@ -5396,9 +4965,7 @@ static int schur_factor_(Schur *S) {
     double reg = S->reg_hint ? fmax(schur_reg_floor(S), 0.01 * S->reg_ok) : 0;
     for (int attempt = 0; attempt < 10; attempt++) {
         schur_dense_load(S, reg);
-        double tpf = wtime();
         info = brisk_dpotrf(m, S->Mc, m);
-        if (getenv("BRISK_FACTDBG")) printf("       [dpotrf m %d reg %.0e info %d %.3fs]\n", m, reg, info, wtime() - tpf);
         if (info == 0) {
             /* Equilibrated M has unit diagonal, so squared pivots lie in (0,1]. A tiny
              * pivot means the factor is numerically meaningless even though Cholesky
@@ -5422,7 +4989,7 @@ static int schur_factor_(Schur *S) {
 static inline void schur_prec_(Schur *S, const double *r, double *z);
 static inline void schur_prec(Schur *S, const double *r, double *z) { const double t0 = wtime(); schur_prec_(S, r, z); g_solprof_p[0] += wtime() - t0; g_solprof_p[1] += 1; }
 static inline void schur_prec_(Schur *S, const double *r, double *z) {
-    int m = S->m, info; (void)info;
+    int m = S->m;
     if (S->SC) {
         memcpy(z, r, sizeof(double) * m);
         schol_solve(S->SC, z, S->e1);
@@ -5442,14 +5009,12 @@ static inline void schur_prec_(Schur *S, const double *r, double *z) {
          * level-3 solve, which for a single column is 6 times slower in single precision and 1.5 times
          * in double (OpenBLAS, m = 1,000 ... 8,000). 5.11: from m = 1,024 the threaded panel solve
          * of sparsechol.c (brisk_spotrs1 / brisk_dpotrs1), the same bits for any thread count */
-        if (ENV_ON("BRISK_POTRS")) BL(spotrs_)("L", &m, &IONE, S->Mf, &m, S->fw, &m, &info); else {
-        brisk_spotrs1(m, S->Mf, m, S->fw); }
+        brisk_spotrs1(m, S->Mf, m, S->fw);
         for (int i = 0; i < m; i++) z[i] = S->fw[i] * S->D[i];
         return;
     }
     for (int i = 0; i < m; i++) z[i] = r[i] * S->D[i];
-    if (ENV_ON("BRISK_POTRS")) BL(dpotrs_)("L", &m, &IONE, S->Mc, &m, z, &m, &info); else {
-    brisk_dpotrs1(m, S->Mc, m, z); }
+    brisk_dpotrs1(m, S->Mc, m, z);
     for (int i = 0; i < m; i++) z[i] *= S->D[i];
 }
 
@@ -5457,19 +5022,6 @@ static inline void schur_prec_(Schur *S, const double *r, double *z) {
  * Cholesky factor. In the well-conditioned case the first residual check
  * already passes; near a degenerate optimum CG recovers the accuracy that
  * plain iterative refinement loses. Returns the relative residual.            */
-static double g_berr = -1;
-static inline double berr_c(void) { if (g_berr < 0) { const char *e = getenv("BRISK_BERR"); g_berr = e ? atof(e) : 0.0; } return g_berr; }
-static int g_pcgstag = -1;
-static inline int pcg_stag_on(void) { if (g_pcgstag < 0) { const char *e = getenv("BRISK_PCGSTAG"); g_pcgstag = e ? atoi(e) : 0; } return g_pcgstag; }
-/* debug (BRISK_RESDBG): largest diagonal entry of M (a lower bound on ||M||_2) */
-static double schur_dmax(Schur *S) {
-    const int m = S->m; double d = 0;
-    if (S->SC) { for (int i = 0; i < m; i++) { double v = schol_get(S->SC, i, i); if (v > d) d = v; } return d; }
-    if (S->E) return 0;
-    for (int i = 0; i < m; i++) { double v = schur_dense_get(S, i, i); if (v > d) d = v; }
-    return d;
-}
-static int g_resdbg = -1;
 static double schur_solve_(Schur *S, const double *rhs, double *x, double tol_rel);
 /* tol_rel = 0: full accuracy (1e-13; 1e-10 with a single-precision factor) */
 static void solprof_print(void) { fprintf(stderr, "   [solve profile: prec %.3f s in %.0f calls, mv %.3f s in %.0f calls]\n", g_solprof_p[0], g_solprof_p[1], g_solprof_p[2], g_solprof_p[3]); }
@@ -5487,96 +5039,33 @@ static double schur_solve_(Schur *S, const double *rhs, double *x, double tol_re
     double nb = BL(dnrm2_)(&m, rhs, &IONE);
     if (nb == 0) { memset(x, 0, sizeof(double) * m); S->x0 = 0; return 0; }
     if (S->x0) S->x0 = 0; else schur_prec(S, rhs, x);
-    if (S->qr_fact) {   /* 5.16: the square-root factor is trusted as it is (a check against the double M would undo its accuracy) */
-        /* refinement with the residual computed through the Gram vectors in double-double:
-         * r = D rhs - G'(G z), z the equilibrated solution; the correction solved with R */
-        static int nref = -1; if (nref < 0) { const char *e = getenv("BRISK_HSDQRREF"); nref = e ? atoi(e) : 0; }
-        if (nref > 0 && S->qrG) {
-            const size_t N = S->qrN;
-            double *z = malloc(sizeof(double) * m), *th = malloc(sizeof(double) * N), *tl = malloc(sizeof(double) * N), *c = malloc(sizeof(double) * m);
-            for (int pass = 0; pass < nref; pass++) {
-                for (int i = 0; i < m; i++) z[i] = x[i] / S->D[i];
-                for (size_t p = 0; p < N; p++) { th[p] = 0; tl[p] = 0; }
-                for (int j = 0; j < m; j++) {               /* t = G z in dd */
-                    const double *g = S->qrG + (size_t)j * N, zj = z[j];
-                    for (size_t p = 0; p < N; p++) {
-                        const double pr = g[p] * zj, pe = fma(g[p], zj, -pr);
-                        double s = th[p] + pr; const double bb = s - th[p]; tl[p] += (th[p] - (s - bb)) + (pr - bb) + pe; th[p] = s;
-                    }
-                }
-                double rn = 0, bn = 0;
-                for (int i = 0; i < m; i++) {               /* r_i = D_i rhs_i - g_i' t */
-                    const double *g = S->qrG + (size_t)i * N;
-                    double sh = 0, sl = 0;
-                    for (size_t p = 0; p < N; p++) {
-                        const double pr = g[p] * th[p], pe = fma(g[p], th[p], -pr) + g[p] * tl[p];
-                        double s = sh + pr; const double bb = s - sh; sl += (sh - (s - bb)) + (pr - bb) + pe; sh = s;
-                    }
-                    c[i] = (rhs[i] * S->D[i] - sh) - sl;
-                    rn += c[i] * c[i]; bn += rhs[i] * S->D[i] * rhs[i] * S->D[i];
-                }
-                if (ENV_ON("BRISK_HSDQRDBG")) printf("     [HSDQR refine pass %d: |r| / |D rhs| = %.2e]\n", pass, sqrt(rn / bn));
-                brisk_dpotrs1(m, S->Mc, m, c);
-                for (int i = 0; i < m; i++) x[i] = (z[i] + c[i]) * S->D[i];
-            }
-            free(th); free(tl); free(z); free(c);
-        }
-        S->nsolve++; g_sc_cnt[0]++; return 0;
-    }
-    static int notrust = -1;
-    if (notrust < 0) notrust = getenv("BRISK_NOTRUST") != NULL;
-    if (S->trust && !notrust && tol_rel <= 0) { S->nsolve++; g_sc_cnt[0]++; return 0; }
+    if (S->trust && tol_rel <= 0) { S->nsolve++; g_sc_cnt[0]++; return 0; }
     /* a loose solve (correctors: 1e-7) on a factor that already gave 1e-3 of that accuracy
      * at a first check: the residual product (as costly as the solve) is skipped */
     if (g_looseskip && tol_rel >= 1e-8 && S->SC && S->ok_rel <= 1e-3 * tol_rel) { S->nsolve++; g_sc_cnt[0]++; return 0; }
     /* r = rhs - M x */
     memcpy(S->r, rhs, sizeof(double) * m);
-    double nabs = -1;                                 /* || |M||x| ||, when computed */
-    if (S->SC && berr_c() > 0) {
-        /* 4.27: with |M||x| from the same pass (see below) */
-        if (!S->ya) S->ya = malloc(sizeof(double) * (m + 1));
-        g_sc_cnt[7]++;
-        schol_mv_abs(S->SC, x, S->e2, S->ya);
-        if (S->lr) { lr_mv(S, 1.0, x, S->e2); lr_absmv(S, x, S->ya); }
-        for (int i = 0; i < m; i++) S->r[i] = mone * S->e2[i] + S->r[i];
-        nabs = BL(dnrm2_)(&m, S->ya, &IONE);
-    } else schur_mv(S, mone, x, DONE, S->r);
+    schur_mv(S, mone, x, DONE, S->r);
     double nr = BL(dnrm2_)(&m, S->r, &IONE);
     /* single precision is only used far from the optimum, where an inexact
      * Newton step is enough; A(dX) = rp is enforced separately afterwards */
     const double tol = fmax(tol_rel, S->is_float ? 1e-10 : 1e-13) * nb;
-    /* 4.27: the rounding floor of the residual itself, c u (|M||x| + |b|) (LAPACK's backward
-     * error test, normwise). An exact double factor whose residual is there is as accurate
-     * as the residual can tell; PCG cannot lower it (the moment image forms: |x| = |dy| the
-     * moments >> |b| / |M|, so the 1e-13 |b| test failed on every solve and PCG took 1-10
-     * steps at a median gain of 1.0-1.6: roa_vdp_d10_I ~340 steps, 23% of the run). */
-    const int exact_f = S->reg == 0 && !S->is_float;
-    const double floor_r = (nabs >= 0 && exact_f) ? berr_c() * 1.1102230246251565e-16 * (nabs + nb) : 0.0;
     S->nsolve++;
     if (nb > 0 && nr / nb < S->ok_rel) S->ok_rel = nr / nb;
-    if (nr <= tol || nr <= floor_r) {
+    if (nr <= tol) {
         g_sc_cnt[1]++;
         if (S->SC && S->reg == 0 && !S->is_float && tol_rel <= 0) S->trust = 1;
         return nr / nb;
     }
     g_sc_cnt[2]++;
     double best = nr;
-    const double nr0_dbg = nr;
-    double hist_dbg[50];
     memcpy(S->xb, x, sizeof(double) * m);
     schur_prec(S, S->r, S->t);                        /* z */
     memcpy(S->p, S->t, sizeof(double) * m);
     double rz = BL(ddot_)(&m, S->r, &IONE, S->t, &IONE);
     int maxit = (S->reg > 0 || S->is_float) ? 50 : 10, stall = 0, used = 0;
-    /* 4.27: an exact double factor is backward stable, so a first residual above the target
-     * is (almost always) the rounding floor u |M||x|, which PCG cannot lower: the moment
-     * image forms (|x| = |dy| the moments, >> |b| / |M|) failed the 1e-13 |b| check on
-     * every solve and PCG took 1-10 steps at a median gain of 1.0-1.6 (roa_vdp_d10_I: ~340
-     * steps, 23% of the run). There PCG stops at the first step that does not halve the
-     * residual (was: four steps below a 10% gain). BRISK_PCGSTAG=0 restores the old rule. */
-    const int stag = pcg_stag_on() && S->reg == 0 && !S->is_float;
-    const double sgain = stag ? 0.5 : 0.9;
-    const int smax = stag ? 1 : 4;
+    const double sgain = 0.9;                         /* a step that gains less than 10% counts toward the stall */
+    const int smax = 4;                               /* PCG stops after four such steps */
     for (int k = 0; k < maxit; k++) {
         schur_mv(S, DONE, S->p, DZERO, S->q);
         double pq = BL(ddot_)(&m, S->p, &IONE, S->q, &IONE);
@@ -5587,13 +5076,12 @@ static double schur_solve_(Schur *S, const double *rhs, double *x, double tol_re
         S->pcg_iters++;
         used++;
         nr = BL(dnrm2_)(&m, S->r, &IONE);
-        if (used <= 50) hist_dbg[used - 1] = nr / nr0_dbg;
         if (nr < best) {
             stall = (nr > sgain * best) ? stall + 1 : 0;
             best = nr;
             memcpy(S->xb, x, sizeof(double) * m);
         } else stall++;
-        if (nr <= tol || nr <= floor_r || stall >= smax) break;
+        if (nr <= tol || stall >= smax) break;
         schur_prec(S, S->r, S->t);
         double rz2 = BL(ddot_)(&m, S->r, &IONE, S->t, &IONE);
         double beta = rz2 / rz;
@@ -5606,15 +5094,6 @@ static double schur_solve_(Schur *S, const double *rhs, double *x, double tol_re
     memcpy(S->r, rhs, sizeof(double) * m);
     schur_mv(S, mone, x, DONE, S->r);
     double rel = BL(dnrm2_)(&m, S->r, &IONE) / nb;
-    if (g_resdbg < 0) g_resdbg = getenv("BRISK_RESDBG") != NULL;
-    if (g_resdbg) {
-        const double nx = BL(dnrm2_)(&m, x, &IONE), dm = schur_dmax(S);
-        printf("     RES1 tol %.0e reg %.0e fl %d nb %.2e nx %.2e dmax %.2e | r0/nb %.2e r0/(u dmax nx) %.2e | used %d final/nb %.2e final/(u dmax nx) %.2e\n",
-               tol_rel, S->reg, S->is_float, nb, nx, dm, nr0_dbg / nb, nr0_dbg / (1.1e-16 * dm * nx), used, rel, rel * nb / (1.1e-16 * dm * nx));
-        printf("     HIST1 tolmet %d floor %.2e r0/floor1 %.2e fin/floor1 %.2e :", best <= tol, floor_r, nabs >= 0 ? nr0_dbg / (1.1e-16 * (nabs + nb)) : -1.0, nabs >= 0 ? rel * nb / (1.1e-16 * (nabs + nb)) : -1.0);
-        for (int q = 0; q < used && q < 50; q++) printf(" %.2e", hist_dbg[q]);
-        printf("\n");
-    }
     if (rel > S->worst_rel) S->worst_rel = rel;
     /* single precision is losing: go back to double from the next factorization */
     if (S->is_float && (used > g_fl_maxpcg || best > tol || rel > fmax(1e-9, 10 * tol_rel))) S->want_double = 1;
@@ -5627,19 +5106,6 @@ static double schur_solve_(Schur *S, const double *rhs, double *x, double tol_re
  * lockstep; each column stops on its own criterion.                                      */
 static void schur_prec_multi(Schur *S, int k, const double *R, double *Zo) {
     const int m = S->m;
-    int info;
-    if (S->SC && k >= 2 && k <= 8 && ENV_ON("BRISK_SOLVE2")) {
-        /* pairs of columns in one pass over L (4.22, opt-in: 2.5% of the solve time on
-         * TSSOS case2869, and the changed rounding moved attr_henon_d8_I from 32 to 41 its) */
-        double *wk = malloc(sizeof(double) * 2 * (size_t)m);
-        memcpy(Zo, R, sizeof(double) * (size_t)m * k);
-        int c = 0;
-        for (; c + 1 < k; c += 2) schol_solve2(S->SC, Zo + (size_t)c * m, Zo + (size_t)(c + 1) * m, wk);
-        if (c < k) schol_solve(S->SC, Zo + (size_t)c * m, S->e1);
-        free(wk);
-        if (S->lr) for (int cc = 0; cc < k; cc++) lr_prec(S, Zo + (size_t)cc * m);
-        return;
-    }
     if (S->SC && k > 8) {       /* one pass over L for many columns (for 2 it was slower: case162 2.05 -> 2.24 s) */
         memcpy(Zo, R, sizeof(double) * (size_t)m * k);
         double *wk = malloc(sizeof(double) * (size_t)m * k);
@@ -5650,30 +5116,19 @@ static void schur_prec_multi(Schur *S, int k, const double *R, double *Zo) {
     }
     if (S->SC || S->E) { for (int c = 0; c < k; c++) schur_prec(S, R + (size_t)c * m, Zo + (size_t)c * m); return; }
     /* 5.12: the k columns by one panel solve on the threads (brisk_*potrsk: L read once; the
-     * level-2 solves per column ran on one thread, dpotrs too). BRISK_POTRSK=0: as before. */
-    static int potrsk_on = -1; if (potrsk_on < 0) { const char *e = getenv("BRISK_POTRSK"); potrsk_on = e ? atoi(e) : 1; }
+     * level-2 solves per column ran on one thread, dpotrs too) */
     const double tq0 = wtime();
     if (S->is_float) {
         float *fw = malloc(sizeof(float) * (size_t)m * k);
         for (int c = 0; c < k; c++) for (int i = 0; i < m; i++) fw[i + (size_t)c * m] = (float)(R[i + (size_t)c * m] * S->D[i]);
-        if (ENV_ON("BRISK_POTRS")) BL(spotrs_)("L", &m, &k, S->Mf, &m, fw, &m, &info);
-        else if (potrsk_on) brisk_spotrsk(m, k, S->Mf, m, fw, m);
-        else
-        for (int c = 0; c < k; c++) {                 /* (per column: see schur_prec) */
-            BL(strsv_)("L", "N", "N", &m, S->Mf, &m, fw + (size_t)c * m, &IONE);
-            BL(strsv_)("L", "T", "N", &m, S->Mf, &m, fw + (size_t)c * m, &IONE);
-        }
+        brisk_spotrsk(m, k, S->Mf, m, fw, m);
         for (int c = 0; c < k; c++) for (int i = 0; i < m; i++) Zo[i + (size_t)c * m] = fw[i + (size_t)c * m] * S->D[i];
         free(fw);
         g_solprof_p[0] += wtime() - tq0; g_solprof_p[1] += k;
         return;
     }
     for (int c = 0; c < k; c++) for (int i = 0; i < m; i++) Zo[i + (size_t)c * m] = R[i + (size_t)c * m] * S->D[i];
-    if (potrsk_on && !ENV_ON("BRISK_POTRS")) brisk_dpotrsk(m, k, S->Mc, m, Zo, m);
-    else if (k <= 2 && !ENV_ON("BRISK_POTRS")) for (int c = 0; c < k; c++) {
-        BL(dtrsv_)("L", "N", "N", &m, S->Mc, &m, Zo + (size_t)c * m, &IONE);
-        BL(dtrsv_)("L", "T", "N", &m, S->Mc, &m, Zo + (size_t)c * m, &IONE);
-    } else BL(dpotrs_)("L", &m, &k, S->Mc, &m, Zo, &m, &info);
+    brisk_dpotrsk(m, k, S->Mc, m, Zo, m);
     for (int c = 0; c < k; c++) for (int i = 0; i < m; i++) Zo[i + (size_t)c * m] *= S->D[i];
     g_solprof_p[0] += wtime() - tq0; g_solprof_p[1] += k;
 }
@@ -5681,10 +5136,9 @@ static void schur_mv_multi(Schur *S, int k, double alpha, const double *X, doubl
     const int m = S->m;
     /* few columns: dsymm packs all of M on every call (a copy of m^2 values, 14% of the time
      * on roa_dint_d6_I); dsymv per column only reads it */
-    if (g_mv2off < 0) { const char *e = getenv("BRISK_MV2"); g_mv2off = e && atoi(e) == 0; }
-    if (S->SC && !S->bF && k >= 2 && !g_mv2off) {
+    if (S->SC && !S->bF && k >= 2) {
         /* 18 October 2026: the sparse factor's M in one pass for two columns (schol_mv2; the product is bound by the
-         * memory traffic of M). BRISK_MV2=0: a pass per column */
+         * memory traffic of M) */
         const double t0 = wtime();
         int c = 0;
         for (; c + 1 < k; c += 2) {
@@ -5707,7 +5161,7 @@ static void schur_mv_multi(Schur *S, int k, double alpha, const double *X, doubl
         for (int i = 0; i < m; i++) Y[i + (size_t)c * m] += alpha * (S->Md[i] - S->M[i + (size_t)i * m]) * X[i + (size_t)c * m];
 }
 static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double *const *x, const double *tol_rel) {
-    if (S->bF || S->qr_fact) { for (int c = 0; c < k; c++) schur_solve(S, rhs[c], x[c], tol_rel[c]); return; }
+    if (S->bF) { for (int c = 0; c < k; c++) schur_solve(S, rhs[c], x[c], tol_rel[c]); return; }
     const double t0 = wtime();
     const int m = S->m;
     const size_t mk = (size_t)m * k;
@@ -5723,11 +5177,9 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
     }
     schur_prec_multi(S, k, B, X);
     /* trusted exact factor (its first residual check passed): as in schur_solve (4.22) */
-    static int notrust_m = -1;
-    if (notrust_m < 0) notrust_m = getenv("BRISK_NOTRUST") != NULL;
     int all0 = 1;
     for (int c = 0; c < k; c++) all0 &= tol_rel[c] <= 0;
-    if (S->trust && !notrust_m && all0) {
+    if (S->trust && all0) {
         for (int c = 0; c < k; c++) { memcpy(x[c], X + (size_t)c * m, sizeof(double) * m); S->nsolve++; }
         g_sc_cnt[3]++;
         free(B);
@@ -5736,7 +5188,7 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
     }
     memcpy(Rr, B, sizeof(double) * mk);
     int first_done = 0;
-    if (g_looseskip && S->SC && k >= 2 && !getenv("BRISK_NOMULTISKIP")) {
+    if (g_looseskip && S->SC && k >= 2) {
         /* 4.23 (class default with the loose skip): the first column is checked alone; when it
          * meets 1e-3 of the looser tolerances of the others (predictor 1e-7 against the v
          * solve's 1e-10), their checks are skipped (one product with M per iteration) */
@@ -5759,36 +5211,19 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
             return;
         }
     }
-    double flr[8], fl1[8];                       /* 4.27: rounding floors (see schur_solve_) */
-    for (int c = 0; c < k; c++) { flr[c] = 0.0; fl1[c] = -1.0; }
-    const int exact_f = S->reg == 0 && !S->is_float;
-    if (S->SC && berr_c() > 0 && !first_done) {
-        if (!S->ya) S->ya = malloc(sizeof(double) * (m + 1));
-        for (int c = 0; c < k; c++) {
-            double *rc = Rr + (size_t)c * m;
-            g_sc_cnt[7]++;
-            schol_mv_abs(S->SC, X + (size_t)c * m, S->e2, S->ya);
-            if (S->lr) { lr_mv(S, 1.0, X + (size_t)c * m, S->e2); lr_absmv(S, X + (size_t)c * m, S->ya); }
-            for (int i = 0; i < m; i++) rc[i] = -1.0 * S->e2[i] + rc[i];
-            fl1[c] = 1.1102230246251565e-16 * (BL(dnrm2_)(&m, S->ya, &IONE) + nb[c]);
-            if (exact_f) flr[c] = berr_c() * fl1[c];
-        }
-    }
-    else if (first_done) { for (int c = 1; c < k; c++) schur_mv(S, -1.0, X + (size_t)c * m, 1.0, Rr + (size_t)c * m); }
+    if (first_done) { for (int c = 1; c < k; c++) schur_mv(S, -1.0, X + (size_t)c * m, 1.0, Rr + (size_t)c * m); }
     else schur_mv_multi(S, k, -1.0, X, 1.0, Rr);
     memcpy(XB, X, sizeof(double) * mk);
-    double nr0m[8], histm[8][50];
     for (int c = 0; c < k; c++) {
         nr[c] = BL(dnrm2_)(&m, Rr + (size_t)c * m, &IONE);
-        nr0m[c] = nr[c];
         if (nb[c] > 0 && nr[c] / nb[c] < S->ok_rel) S->ok_rel = nr[c] / nb[c];
         best[c] = nr[c];
-        if (nr[c] <= tol[c] || nr[c] <= flr[c]) done[c] = 1;
+        if (nr[c] <= tol[c]) done[c] = 1;
         S->nsolve++;
     }
     int alldone = 1;
     for (int c = 0; c < k; c++) alldone &= done[c];
-    if (alldone && !getenv("BRISK_MULTI_RECHECK")) {
+    if (alldone) {
         /* every column passed the first check: X is returned and its residual is known */
         int exact = S->SC && S->reg == 0 && !S->is_float && all0;
         for (int c = 0; c < k; c++) {
@@ -5809,9 +5244,8 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
         memcpy(Pp, Zz, sizeof(double) * mk);
         for (int c = 0; c < k; c++) rz[c] = BL(ddot_)(&m, Rr + (size_t)c * m, &IONE, Zz + (size_t)c * m, &IONE);
         const int maxit = (S->reg > 0 || S->is_float) ? 50 : 10;
-        const int stag = pcg_stag_on() && S->reg == 0 && !S->is_float;   /* 4.27: as in schur_solve_ */
-        const double sgain = stag ? 0.5 : 0.9;
-        const int smax = stag ? 1 : 4;
+        const double sgain = 0.9;                     /* the stall rule of schur_solve_ */
+        const int smax = 4;
         for (int it = 0; it < maxit; it++) {
             schur_mv_multi(S, k, 1.0, Pp, 0.0, Qq);
             alldone = 1;
@@ -5825,13 +5259,12 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
                 BL(daxpy_)(&m, &ma, qc, &IONE, rc, &IONE);
                 S->pcg_iters++; used[c]++;
                 nr[c] = BL(dnrm2_)(&m, rc, &IONE);
-                if (used[c] <= 50) histm[c][used[c] - 1] = nr[c] / fmax(nr0m[c], 1e-300);
                 if (nr[c] < best[c]) {
                     stall[c] = (nr[c] > sgain * best[c]) ? stall[c] + 1 : 0;
                     best[c] = nr[c];
                     memcpy(XB + (size_t)c * m, xc, sizeof(double) * m);
                 } else stall[c]++;
-                if (nr[c] <= tol[c] || nr[c] <= flr[c] || stall[c] >= smax) done[c] = 1;
+                if (nr[c] <= tol[c] || stall[c] >= smax) done[c] = 1;
                 alldone &= done[c];
             }
             if (alldone) break;
@@ -5851,15 +5284,6 @@ static void schur_solve_multi(Schur *S, int k, const double *const *rhs, double 
     schur_mv_multi(S, k, -1.0, XB, 1.0, Rr);
     for (int c = 0; c < k; c++) {
         double rel = nb[c] > 0 ? BL(dnrm2_)(&m, Rr + (size_t)c * m, &IONE) / nb[c] : 0.0;
-        if (g_resdbg < 0) g_resdbg = getenv("BRISK_RESDBG") != NULL;
-        if (g_resdbg && nb[c] > 0) {
-            const double nx = BL(dnrm2_)(&m, x[c], &IONE), dm = schur_dmax(S);
-            printf("     RESM%d/%d tol %.0e reg %.0e fl %d nb %.2e nx %.2e dmax %.2e | r0/nb %.2e r0/(u dmax nx) %.2e | used %d final/nb %.2e final/(u dmax nx) %.2e\n",
-                   c, k, tol_rel[c], S->reg, S->is_float, nb[c], nx, dm, nr0m[c] / nb[c], nr0m[c] / (1.1e-16 * dm * nx), used[c], rel, rel * nb[c] / (1.1e-16 * dm * nx));
-            printf("     HISTM tolmet %d floor %.2e r0/floor1 %.2e fin/floor1 %.2e :", best[c] <= tol[c], flr[c], fl1[c] > 0 ? nr0m[c] / fl1[c] : -1.0, fl1[c] > 0 ? rel * nb[c] / fl1[c] : -1.0);
-            for (int q = 0; q < used[c] && q < 50; q++) printf(" %.2e", histm[c][q]);
-            printf("\n");
-        }
         if (rel > S->worst_rel) S->worst_rel = rel;
         if (S->is_float && (used[c] > g_fl_maxpcg || best[c] > tol[c] || rel > fmax(1e-9, 10 * tol_rel[c]))) S->want_double = 1;
     }
@@ -5942,10 +5366,9 @@ __attribute__((unused)) static void lhat_mulT(Schur *S, const double *y, double 
 /* Exact lambda_min of L^{-1} D L^{-T} (or of D if L == NULL) for tiny blocks:
  * explicit formation, tridiagonalization and Sturm bisection, no BLAS call. */
 #define SMALL_BLOCK 32
-static double g_lam_rtol = 1e-10;
-static int g_prek = -1;
+static const double g_lam_rtol = 1e-10;   /* relative tolerance of the Sturm bisection for the smallest eigenvalue */
+static const int g_prek = 2;              /* at most this many correctors of the embedding before the count is fixed */
 static double small_lammin(int n, const double *L, const double *D) {
-    { static int init = 0; if (!init) { const char *e = getenv("BRISK_LAMTOL"); if (e) g_lam_rtol = atof(e); init = 1; } }
     double B[SMALL_BLOCK * SMALL_BLOCK], Y[SMALL_BLOCK * SMALL_BLOCK];
     if (L) {
         /* Y = L^{-1} D (column by column), then B = L^{-1} Y' */
@@ -6086,58 +5509,23 @@ static double sdp_maxstep_lam(int n, const double *L, const double *D, BS *s, in
         if (lam_out) *lam_out = lam;
         return lam >= 0 ? 1e30 : -1.0 / lam;
     }
-    /* the fixed vector enters a warm start with weight 0.3 (BRISK_LZWMIX): at 1e-2 (5.12 stage 1)
-     * a new extreme eigenvector that is nearly orthogonal to the last one did not enter the
-     * Krylov space before the convergence test passed on the old one, and the step was too long
-     * (control7_s: 8 -> 15-17 iterations, REDUCED; control10: 24 -> 28). 0.3 keeps most of the
-     * saving (maxG32 11.0 -> 9.0 steps a call, 8.8 at 1e-2; vibra4 10.2 -> 7.8, 7.4) and the
-     * control family is all OPTIMAL (22 files, 315 iterations; cold 319, 1e-2 328). Even so
-     * the warm start changed the path of ill-posed moment relaxations with small blocks
-     * (nn_n20_m100_K, n <= 211: OPTIMAL -> REDUCED; roa_dint_d8_K, roa_dint_d10_K worse): only
-     * blocks of order >= 400 start warm (BRISK_LZWN), where the steps cost memory traffic;
-     * below, a step reads at most 1.3 MB and the fixed start costs little. And on maxG51 every
-     * warm start cost iterations under every perturbation (cold 14, weight 0.01 and 0.1 15,
-     * 0.3 17): fewer Lanczos steps leave a larger residual bound, the estimate theta - res is
-     * more conservative and the steps shorter, and an interior-point iteration costs far more
-     * than the steps saved. So the warm start is off (BRISK_LZWARM=1: on, for experiments). */
-    static int warm_on = -1, par_on = -1, lzw_k = 3, lzw_n = 400; static double lzw_mix = 0.3;
-    if (warm_on < 0) {
-        warm_on = ENV_ON("BRISK_LZWARM"); par_on = !ENV_ON("BRISK_LZSER");     /* warm start off: see below */
-        const char *e;
-        if ((e = getenv("BRISK_LZWK"))) lzw_k = atoi(e);        /* experiment: first convergence test of a warm start */
-        if ((e = getenv("BRISK_LZWN"))) lzw_n = atoi(e);        /* smallest block with a warm start */
-        if ((e = getenv("BRISK_LZWMIX"))) lzw_mix = atof(e);    /* experiment: weight of the fixed vector */
-    }
     int K = n < Kmax ? n : Kmax;
     if (K > LANCZOS_K) K = LANCZOS_K;
     double alpha[LANCZOS_K], beta[LANCZOS_K];
     double *Q = s->lq, *w = s->v2;
-    /* 5.12: the start vector. The extreme eigenvector of L^{-1} D L^{-T} changes little from one
-     * call to the next on the same side of a block (the predictor's and the corrector's
-     * directions, the next iteration), so the last Ritz vector of that side starts the next
-     * call, with a fixed vector added at weight 0.3 so that no direction is missing; the
-     * convergence test then runs from the third step instead of the sixth. BRISK_LZCOLD=1: the
-     * fixed start. */
-    const int side = L && L == s->LX ? 0 : L && (L == s->LZ || L == ZSP_L) ? 1 : -1;
-    double *qw = side >= 0 ? s->lq + (size_t)n * (LANCZOS_K + 1 + side) : NULL;
-    const int warm = warm_on && side >= 0 && s->lzw_ok[side] && n >= lzw_n;
+    /* the fixed start vector (a warm start from the last Ritz vector of the same side was tried in 5.12 and dropped:
+     * it cost iterations on maxG51 and on ill-posed moment relaxations) */
     double nrm = 0;
     for (int i = 0; i < n; i++) { Q[i] = 1.0 + 0.5 * sin(1.7 * i + 0.3); nrm += Q[i] * Q[i]; }
     nrm = 1.0 / sqrt(nrm);
     for (int i = 0; i < n; i++) Q[i] *= nrm;
-    if (warm) {
-        nrm = 0;
-        for (int i = 0; i < n; i++) { Q[i] = qw[i] + lzw_mix * Q[i]; nrm += Q[i] * Q[i]; }
-        nrm = 1.0 / sqrt(nrm);
-        for (int i = 0; i < n; i++) Q[i] *= nrm;
-    }
     /* 5.12: the operator on the solver's threads from n = 1024: the triangular solves in panels
      * (brisk_dtrsv1) and the product in column panels (par_symv), fixed by n, so the same bits for
      * any thread count, inside a parallel region too. Measured slower at first (maxG32's step
      * lengths 2.75 -> 3.91 s): maxstep ran it inside an inactive parallel region (one chunk of
      * blocks), where every region of the operator was a nested team; without that region the
-     * primal step lengths of maxG32 take 0.50 s instead of 0.91 (BRISK_LZSER=1: one thread). */
-    const int par = par_on && n >= 1024;
+     * primal step lengths of maxG32 take 0.50 s instead of 0.91) */
+    const int par = n >= 1024;
     int kk = 0;
     double scale = 0, theta = 0, res = 0;
     for (int j = 0; j < K; j++) {
@@ -6149,7 +5537,7 @@ static double sdp_maxstep_lam(int n, const double *L, const double *D, BS *s, in
             par_symv('L', n, 1.0, D, s->v1, 0.0, w);
             if (L) brisk_dtrsv1(0, n, L, n, w);
         } else
-        if (g_lockfree && n <= 512) {
+        if (n <= 512) {
             /* 4.24: lock-free level-2 (dsymv takes the OpenBLAS buffer lock) */
             double *x = s->v1;
             /* (4.25: simd reductions - the scalar dependency chains made the step 2x slower
@@ -6188,7 +5576,7 @@ static double sdp_maxstep_lam(int n, const double *L, const double *D, BS *s, in
         if (fabs(a) > scale) scale = fabs(a);
         if (b <= 1e-12 * (scale + 1e-300)) { beta[j] = 0; break; }
         /* early termination once the extreme Ritz value is resolved */
-        if (kk >= (warm ? lzw_k : 6) && (kk % 3 == 0)) {
+        if (kk >= 6 && (kk % 3 == 0)) {
             res = ritz_bound(kk, alpha, beta, &theta);
             if (res <= lz_tol * fabs(theta) + 1e-14 * scale) break;
         }
@@ -6199,20 +5587,6 @@ static double sdp_maxstep_lam(int n, const double *L, const double *D, BS *s, in
         }
     }
     res = ritz_bound(kk, alpha, beta, &theta);
-    if (qw && warm_on && res < 1e299) {          /* (only with the warm start) */
-        /* the Ritz vector of the smallest Ritz value, for the next call on this side */
-        double d[LANCZOS_K], e[LANCZOS_K], zv[LANCZOS_K * LANCZOS_K], work[2 * LANCZOS_K];
-        int info;
-        memcpy(d, alpha, sizeof(double) * kk);
-        for (int i = 0; i + 1 < kk; i++) e[i] = beta[i];
-        BL(dstev_)("V", &kk, d, e, zv, &kk, work, &info);
-        if (info == 0) {
-            memset(qw, 0, sizeof(double) * n);
-            for (int i = 0; i < kk; i++) { const double c = zv[i]; BL(daxpy_)(&n, &c, Q + (size_t)i * n, &IONE, qw, &IONE); }
-            const double q2 = BL(dnrm2_)(&n, qw, &IONE);
-            if (q2 > 0 && isfinite(q2)) { const double iq = 1.0 / q2; for (int i = 0; i < n; i++) qw[i] *= iq; s->lzw_ok[side] = 1; }
-        }
-    }
     #pragma omp atomic
     lz_calls++;
     #pragma omp atomic
@@ -6303,38 +5677,7 @@ static double maxstep(const Problem *P, BS *S, int primal, int K) {
         /* serial: LP blocks first, then a small block whose V + a dV is still definite at
          * the running minimum a cannot lower it (the feasible steps form an interval), and a
          * Cholesky (n^3/6) replaces the eigenvalue computation (~2.3 n^3) */
-        static int who = -1;
-        if (who < 0) who = getenv("BRISK_STEPWHO") != NULL;
-        int kmin = -1, imin = -1;
-        if (!who) a = vec_min_step(P, S, primal);
-        else for (int k = 0; k < P->nblk; k++) {
-            const Block *B = &P->blk[k];
-            if (B->type == BLK_SDP) continue;
-            BS *s = &S[k];
-            double ak = vec_maxstep(B, s, primal);
-            if (!isfinite(ak) && !(ak > 0)) ak = 0.0;
-            if (ak < a) {
-                a = ak; kmin = k;
-                if (who && B->type == BLK_LP) { const double *x = primal ? s->X : s->Z, *dx = primal ? s->dX : s->dZ; for (int i = 0; i < B->n; i++) if (dx[i] < 0 && -x[i] / dx[i] <= ak * (1 + 1e-12)) { imin = i; break; } }
-            }
-        }
-        if (who) {
-            double a0 = a;
-            for (int k = 0; k < P->nblk; k++) {
-                const Block *B = &P->blk[k];
-                if (B->type != BLK_SDP) continue;
-                BS *s = &S[k];
-                const double *V = primal ? s->X : s->Z, *dV = primal ? s->dX : s->dZ;
-                if (a < 1e29 && B->n <= SMALL_BLOCK && small_pd_at(B->n, V, dV, a)) continue;
-                double ak = sdp_maxstep(B->n, primal ? s->LX : s->zon ? ZSP_L : s->LZ, dV, s, K);
-                if (!isfinite(ak) && !(ak > 0)) ak = 0.0;
-                if (ak < a) { a = ak; kmin = k; imin = -1; }
-            }
-            const Block *Bm = kmin >= 0 ? &P->blk[kmin] : NULL;
-            printf("       [step %s %.3g: %s blk %d n %d idx %d (LP bound %.3g)]\n", primal ? "X" : "Z", a,
-                   Bm ? (Bm->type == BLK_LP ? "LP" : "SDP") : "-", kmin, Bm ? Bm->n : 0, imin, a0);
-            return a;
-        }
+        a = vec_min_step(P, S, primal);
         if (g_detpar) goto chunked;
         for (int k = 0; k < P->nblk; k++) {
             const Block *B = &P->blk[k];
@@ -6395,6 +5738,7 @@ static int try_step(const Problem *P, BS *S, int primal, double *alpha) {
     for (int k = 0; k < P->nblk; k++) S[k].stepped[primal] = 0;
     for (int tries = 0; tries < 40; tries++) {
         int ok = 1;
+        const int pmb_ = brisk_par_mark();
         PBLK_FOR(k, P->nblk, {
             const Block *B = &P->blk[k];
             BS *s = &S[k];
@@ -6436,6 +5780,8 @@ static int try_step(const Problem *P, BS *S, int primal, double *alpha) {
                 ok = 0;
             }
         });
+        brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+          * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
         if (ok) {
             *alpha = a;
             return 1;
@@ -6680,12 +6026,11 @@ static void gram_mv_blk(const Block *B, BS *s, const double *v, double *out) {
 /* 18 October 2026: the blocks on the threads when the order-preserving map of A(.) is the problem's (the
  * embedding's polishing; aop_begin/aop_end: each block's values in its own slots, then added per constraint in
  * block order, the additions of the serial loop): mater-5's 2440 blocks, the Gram CG of the polish was a third of
- * the run on one thread. BRISK_GRAMPAR=0: serial. */
+ * the run on one thread. */
 static void gram_mv(const Problem *P, BS *S, const double *v, double *out) {
     memset(out, 0, sizeof(double) * P->m);
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_GRAMPAR"); env = e ? atoi(e) : 1; }
     const int nb = P->nblk;
-    if (env && nb >= 16 && nthreads() > 1 && !in_par() && g_am.blk0 == P->blk && g_am.nb == nb && g_am.m == P->m && g_am.boff
+    if (nb >= 16 && nthreads() > 1 && !in_par() && g_am.blk0 == P->blk && g_am.nb == nb && g_am.m == P->m && g_am.boff
         && g_am.solve == g_solve_cur) {
         g_aop_out[0] = out; g_aop_out[1] = g_aop_out[2] = g_aop_out[3] = NULL; g_aop_on = 1;
         #pragma omp parallel for schedule(dynamic, 16)
@@ -6735,13 +6080,14 @@ static double gram_cg(const Problem *P, BS *S, const double *rhs, double *x, int
  * ill-conditioned A A' that CG will not solve in the budget either) */
 static double gram_cg_polish(const Problem *P, BS *S, const double *rhs, double *x, double tol,
                              double abs_tol, double *r, double *p, double *q);
-static int gram_maxit(void) { static int v = -1; if (v < 0) { const char *e = getenv("BRISK_GRAMIT"); v = e ? atoi(e) : 2000; } return v; }
+static int gram_maxit(void) { return 2000; }   /* the step limit of the polish's conjugate gradients on A A' */
 /* 23 October 2026: the CG steps a polish probe may take inside the iterations, worth about one iteration's work (the
  * factorization and the assembly at the BLAS-3 rate against a CG step's entries at the scattered rate, as for the start,
  * set with it; 0: no cap). The probes, up to four a run, had 500 to 2000 steps whatever an iteration costs: metric_50,
  * the owner's benchmark, SDP, m = 4,000: about 14 s of probes in a 35 s run that converged without them.
  * BRISK_PROBECAP=0: no cap */
 static int g_probe_cgcap = 0, g_gram_cap = 0;
+static int g_probe_atstop = 0;   /* (a probe at a stop of the iterations: the projection after the iterations, uncapped) */
 /* 9 November 2026: the projection onto the constraints after the iterations solves A A' w = r by conjugate gradients, up
  * to 2,000 steps of one product with A A' each. On nearly dependent constraints A A' has a condition number near 1e13 and
  * the steps run to their limit: the outside tester's dependent_measurements (SDP, one block of order 160, 480 constraints
@@ -6749,32 +6095,27 @@ static int g_probe_cgcap = 0, g_gram_cap = 0;
  * routine the least-squares start uses), assembled once and factored at the cost of about one iteration; the conjugate
  * gradients are then preconditioned by that factor. Built when 100 products cost more than the last iteration's
  * assembly and factorization (both measured), only for the projection after the iterations (not the probes with a
- * capped step count), kept for the solve that built it. BRISK_GRAMPC=0: plain conjugate gradients, as before */
+ * capped step count), kept for the solve that built it */
 static double g_lit_relgap = 0, g_lit_relcomp = 0, g_lit_pinf = 1, g_lit_dinf = 1;   /* (the infeasible-start method's last iterate) */
 static int g_gpc_dense = 0;   /* the solve's Schur matrix is factored dense (a sparse or envelope factor: A A' dense would cost far more than an iteration) */
-static double g_last_asmfac = 0, g_gpc_regill = 0; static const Result *g_gpc_R = NULL;   /* (the solve's result: its assembly and factorization times) */
+static double g_gpc_regill = 0;
 static Schur g_gpc; static int g_gpc_on = 0, g_gpc_tried = 0; static unsigned long g_gpc_solve = 0; static const Block *g_gpc_blk = NULL;
 static void gram_pc_free(void) {
     if (g_gpc_on) { free(g_gpc.M); free(g_gpc.Md); free(g_gpc.Mf); free(g_gpc.ya); free(g_gpc.e3m); free(g_gpc.D); free(g_gpc.r);
                     free(g_gpc.t); free(g_gpc.p); free(g_gpc.q); free(g_gpc.xb); free(g_gpc.fw); }
     memset(&g_gpc, 0, sizeof g_gpc); g_gpc_on = 0; g_gpc_tried = 0; g_gpc_blk = NULL;
 }
-static Schur *gram_pc_get(const Problem *P, BS *S, double tmv) {
+static Schur *gram_pc_get(const Problem *P, BS *S) {
     if (g_gpc_blk != P->blk || g_gpc_solve != g_solve_cur || g_gpc.m != P->m) gram_pc_free();
     if (g_gpc_on) return &g_gpc;
     if (g_gpc_tried) return NULL;
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_GRAMPC"); env = e ? atoi(e) : 1; }
     const int m = P->m;
-    g_last_asmfac = g_gpc_R && g_gpc_R->iters > 0 ? (g_gpc_R->t_schur + g_gpc_R->t_chol) / g_gpc_R->iters : 0.0;
-    if (getenv("BRISK_GRAMDBG")) printf("   [Gram preconditioner: one product %.4f s, an iteration's assembly and factorization %.4f s on average]\n", tmv, g_last_asmfac);
     /* (9 November 2026, evening: only where the solve's own Schur matrix is dense, so that an iteration's measured cost is that of a
      * dense m x m factorization like this one: case1354_fr, SDP, m = 15,446 with a sparse Schur factor, built a dense A A' of
      * 1.2e12 flops, 3.5 -> 8.9 s) */
     /* (11 November 2026: the comparison in the cost model's units, from the problem's sizes, not from two timings, so that the
      * same input gives the same choice (the owner: no decision on the clock): an iteration's dense factorization and assembly
-     * at the BLAS-3 rate against a product with A A' at the scattered rate, as the least-squares start counts them.
-     * BRISK_GRAMPCCLOCK=1: the timed comparison as before) */
-    static int clk = -1; if (clk < 0) clk = getenv("BRISK_GRAMPCCLOCK") ? 1 : 0;
+     * at the BLAS-3 rate against a product with A A' at the scattered rate, as the least-squares start counts them) */
     double wdir = (double)m * m * m / 3.0, wcg = 0;
     for (int k = 0; k < P->nblk; k++) {
         const Block *B = &P->blk[k];
@@ -6783,9 +6124,8 @@ static Schur *gram_pc_get(const Problem *P, BS *S, double tmv) {
     }
     wcg *= 2.0;
     const double prod_per_iter = wcg > 0 ? 0.05 * wdir / (1.0 * wcg) : 1e9;   /* (c_blas, c_sparse: the defaults of Params) */
-    if (getenv("BRISK_GRAMDBG")) printf("   [Gram preconditioner: an iteration costs %.3g products by the cost model]\n", prod_per_iter);
-    if (!env || !g_gpc_dense || m < 2 || 8.0 * m * m > 2e9) return NULL;
-    if (clk ? (!(g_last_asmfac > 0) || !(100.0 * tmv > g_last_asmfac)) : !(100.0 > prod_per_iter)) return NULL;
+    if (!g_gpc_dense || m < 2 || 8.0 * m * m > 2e9) return NULL;
+    if (!(100.0 > prod_per_iter)) return NULL;
     for (int k = 0; k < P->nblk; k++) if (P->blk[k].type != BLK_LP && P->blk[k].type != BLK_SDP) return NULL;
     g_gpc_blk = P->blk; g_gpc_solve = g_solve_cur; g_gpc_tried = 1;
     Schur *G = &g_gpc; G->m = m;
@@ -6824,7 +6164,7 @@ static double gram_cg_polish(const Problem *P, BS *S, const double *rhs, double 
     if (g_gram_cap == 0 && sqrt(rr) > stop) {   /* (the projection after the iterations: preconditioned by the factored A A') */
         Schur *G = NULL;
         if (g_gpc_on && g_gpc_blk == P->blk && g_gpc_solve == g_solve_cur && g_gpc.m == m) G = &g_gpc;
-        else { const double tq = wtime(); gram_mv(P, S, p, q); G = gram_pc_get(P, S, wtime() - tq); }
+        else { gram_mv(P, S, p, q); G = gram_pc_get(P, S); }
         if (G) {
             double *z = malloc(sizeof(double) * (m + 1));
             schur_solve(G, r, z, 1e-14); memcpy(p, z, sizeof(double) * m);
@@ -6853,12 +6193,6 @@ static double gram_cg_polish(const Problem *P, BS *S, const double *rhs, double 
             if (it >= 500 && (!(h[2] < 0.5 * h[0]) || h[2] > 1e-6 * nb)) break;
         }
         gram_mv(P, S, p, q);
-        if (it < 3 && getenv("BRISK_BITDBG")) {   /* (diagnosis of ISSUES 739: bit patterns of the CG's inputs and products) */
-            unsigned long long hr = 0, hp = 0, hq = 0;
-            for (int i = 0; i < m; i++) { unsigned long long u; memcpy(&u, &rhs[i], 8); hr ^= u * (2 * (unsigned long long)i + 1);
-                memcpy(&u, &p[i], 8); hp ^= u * (2 * (unsigned long long)i + 1); memcpy(&u, &q[i], 8); hq ^= u * (2 * (unsigned long long)i + 1); }
-            printf("   [bitdbg gram_cg it %d: rhs %016llx p %016llx Ap %016llx]\n", it, hr, hp, hq);
-        }
         double pq = ddot_n(m, p, q);
         if (!(pq > 0)) break;
         double a = rr / pq;
@@ -6895,14 +6229,10 @@ static double cand_lammin(int n, const double *M, double *work, double est, doub
  * per-block arrays). Unlike the iterates, a polished candidate need not be
  * positive definite, so errors 2 and 4 are computed (cand_lammin where the
  * Cholesky fails).  Scratch: s->W, s->F.  Returns the overall score.          */
-static double g_meas_last_t = 0;   /* (10 November 2026) the time of the last measure_candidate: the polish's rounds are costed from it */
 static double measure_candidate_impl(const Problem *P, BS *S, double **Xs, double **Zs, const double *y, Result *R, double *rp);
 static double measure_candidate(const Problem *P, BS *S, double **Xs, double **Zs, const double *y,
                                 Result *R, double *rp) {
-    const double t0 = wtime();
-    const double r = measure_candidate_impl(P, S, Xs, Zs, y, R, rp);
-    g_meas_last_t = wtime() - t0;
-    return r;
+    return measure_candidate_impl(P, S, Xs, Zs, y, R, rp);
 }
 static double measure_candidate_impl(const Problem *P, BS *S, double **Xs, double **Zs, const double *y,
                                 Result *R, double *rp) {
@@ -6974,58 +6304,23 @@ static double dd_meas_cb(void *c, double **X, double **Z, const double *y, doubl
     return v;
 }
 static void rej_offer(const Problem *P, double *const *Xk, const double *y, const Result *R, double score);   /* (ISSUES 266) */
-/* 1 November 2026 (ISSUES 741, diamond_patch's peak above 9 GB in the end steps): BRISK_MEMTRACE=1 prints the resident
- * memory and its peak at the boundaries of the end steps (Linux: /proc/self/status) */
-void brisk_memtrace(const char *where) {
-    static int on = -1; if (on < 0) on = getenv("BRISK_MEMTRACE") != NULL;
-    if (!on) return;
-    FILE *f = fopen("/proc/self/status", "r"); if (!f) return;
-    char line[256]; double rss = 0, hwm = 0;
-    while (fgets(line, sizeof line, f)) {
-        if (!strncmp(line, "VmRSS:", 6)) rss = atof(line + 6) / 1048576.0;
-        else if (!strncmp(line, "VmHWM:", 6)) hwm = atof(line + 6) / 1048576.0;
-    }
-    fclose(f);
-    printf("   [memory %s: resident %.2f GB, peak %.2f GB]\n", where, rss, hwm); fflush(stdout);
-}
 static double g_polseg_tol = 1e-8;   /* (the solve's tolerance, set where the solve starts) */
 static double g_polseg_red = 1e-6;   /* (the solve's reduced-accuracy level: the polish's rounds aim at the next status level; 10 November 2026) */
 static double g_polseg_tend = 0;
-static double g_polseg_t0 = 0;
 /* 10 November 2026 (the owner: the end phase "faster and spend less futile time ... do not adopt anything that will hurt"): one
- * budget for the steps after the iterations, a share of the solve's time when they start (BRISK_ENDBUDGET, 0.10; 0: no budget),
+ * budget for the steps after the iterations, a share of the solve's time when they start (0.10; removed in the code audit of 18 November 2026: off since 11 November),
  * charged with the measured time of each step. A metric polish (square-root or X) is costed from the last one measured in the
  * same solve (the first one always runs: one measured cost is paid), the X-metric one at twice a square-root one when none of
  * its own was measured; the augmented-system end phase from the costlier of them. From the fresh logs of the 37 files with the
  * most end-phase time: the X-metric polish was kept 2 times in 12 (11.9 s for nothing), the augmented phase 5 in 11 (22.6 s
  * for nothing); turning the X-metric polish off lost pop_wood_1000's OPTIMAL (its run takes 16 ms), so a cost, not a switch */
-static double g_end_t0 = 0, g_end_budget = 0, g_end_last_half = 0, g_end_last_full = 0;
-static double g_solve_t0 = 0;   /* (the wall clock at brisk_solve_body's entry: the solve's time for the end phase's budget) */
-static double end_share(void) { static double sh = -1; if (sh < 0) { const char *e = getenv("BRISK_ENDBUDGET"); sh = e ? atof(e) : 0.0; } return sh; }   /* (10-11 November 2026: off by default: a budget on cost alone skipped the augmented phase that makes equalG51 OPTIMAL) */
-static int end_allow(double est, const char *what, int verbose) {
-    if (!(g_end_t0 > 0) || !(end_share() > 0) || !(est > 0)) return 1;
-    const double used = wtime() - g_end_t0;
-    if (used + est <= g_end_budget) return 1;
-    if (verbose > 0) printf("   %s skipped: the end phase's budget (%.2f s used of %.2f s, about %.2f s needed)\n", what, used, g_end_budget, est);
-    return 0;
-}   /* (the solve's start: the rounds' budget is a share of the time so far) */   /* (the wall-clock time at which the solve's time limit is reached, 0: none; the polish's rounds stop there; 10 November 2026) */
-static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
+static int polish_solution_in(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
                            Result *R, double score_now, Schur *Sc, double *w, int verbose) {
     const double t_step0 = wtime();   /* (10 November 2026: each end-phase step's time in its log line) */
     const int m = P->m, nb = P->nblk;
-    brisk_memtrace("polish (Euclidean) start");
-    g_gpc_R = R;   /* (the projection's choice of solver: this solve's iteration costs) */
-    if (getenv("BRISK_BITDBG")) {   /* (diagnosis of ISSUES 739) */
-        unsigned long long hx = 0, hy = 0, u;
-        for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); for (size_t i = 0; i < len; i++) { memcpy(&u, &Xb[k][i], 8); hx ^= u * (2 * (unsigned long long)i + 1 + 2 * (unsigned long long)k); } }
-        for (int i = 0; i < m; i++) { memcpy(&u, &yb[i], 8); hy ^= u * (2 * (unsigned long long)i + 1); }
-        printf("   [bitdbg polish_solution entry: X %016llx y %016llx, %d blocks]\n", hx, hy, nb);
-    }
     memcpy(Sc->t, P->b, sizeof(double) * m);
     for (int k = 0; k < nb; k++) blk_Aop(&P->blk[k], &S[k], Xb[k], Sc->t, -1.0);
-    const double tg0 = wtime();
     double rres = gram_cg_polish(P, S, Sc->t, w, 1e-15, 0.0, Sc->r, Sc->p, Sc->q);
-    if (getenv("BRISK_GRAMDBG")) printf("   [gram_cg: residual %.2e in %.3fs]\n", rres, wtime() - tg0);
     double **Xs = malloc(sizeof(double *) * nb), **Zs = malloc(sizeof(double *) * nb);
     for (int k = 0; k < nb; k++) {
         const Block *B = &P->blk[k];
@@ -7048,9 +6343,8 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
      * solved for again, kept when it falls tenfold and the point measures better, two rounds at most; only where the primal
      * residual, or what it puts into the complementarity, is the point's largest error (sat_roa_n32: the complementarity
      * 1.02e-8 against a gap of 2.6e-11; not roa_vdp_inner_d14_K, SDP, where both are 1.1e-6, the CG at 3.4e-6 refined to
-     * 1e-13 for 1.9 s and the same score before this test). BRISK_POLREF=0: as before */
-    {   static int polref = -1; if (polref < 0) { const char *e = getenv("BRISK_POLREF"); polref = e ? atoi(e) : 2; }
-        if (getenv("BRISK_GRAMDBG")) printf("   [polished point: score %.2e: pinf %.2e dinf %.2e gap %.2e compl %.2e X %.2e Z %.2e; CG %.2e]\n", sp, Rp.pinf, Rp.dinf, Rp.relgap, Rp.relcomp, Rp.err[2], Rp.err[4], rres);
+     * 1e-13 for 1.9 s and the same score before this test) */
+    {   static const int polref = 2;   /* at most two rounds of refinement of the projection */
         /* (the primal residual, or what it puts into the complementarity, <X,Z> = <C,X> - b'y - y'(A(X) - b): the measure
          * of the restoration below, pr0) */
 #define PR_LEFT(Rr) fmax((Rr).pinf, fabs((Rr).relgap - fabs((Rr).relcomp)))
@@ -7074,7 +6368,6 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                     if (s2 < sp) { memcpy(w, w2, sizeof(double) * m); cur = nr; sp = s2; Rp = R2; kept = 1; }
                     else for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); blk_ATy(&P->blk[k], &S[k], w, S[k].G); for (size_t i = 0; i < len; i++) S[k].G[i] += Xb[k][i]; }
                 }
-                if (getenv("BRISK_GRAMDBG")) printf("   [gram_cg refinement %d: residual %.2e -> %.2e, %s]\n", rf + 1, cur, nr, kept ? "kept" : "not kept");
                 if (!kept) break;
             }
             for (int k = 0; k < nb; k++) memset(S[k].F, 0, sizeof(double) * bsz(&P->blk[k]));
@@ -7089,10 +6382,9 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
      * point misses the tolerance by its violation of X >= 0 a small step back can meet it (filter48_socp, SDP with SOCP:
      * X >= 0 at 1.0e-8 against a primal residual of 1e-14, the point polished at 1.6e-7 inside the cone). t = 1/64, 1/32,
      * ..., 1/2 while the measure falls; Z = C - A'y does not move. Only where the blocks hold fewer than 6.4e7 entries
-     * (one copy of X). BRISK_POLSEG=0: off */
-    {   static int polseg = -1; if (polseg < 0) { const char *e = getenv("BRISK_POLSEG"); polseg = !(e && atoi(e) == 0); }
-        double tot = 0; for (int k = 0; k < nb; k++) tot += (double)bsz(&P->blk[k]);
-        if (polseg && sp > g_polseg_tol && Rp.err[2] >= 0.5 * sp && R->err[2] < 0.1 * Rp.err[2] && tot <= 6.4e7) {
+     * (one copy of X) */
+    {   double tot = 0; for (int k = 0; k < nb; k++) tot += (double)bsz(&P->blk[k]);
+        if (sp > g_polseg_tol && Rp.err[2] >= 0.5 * sp && R->err[2] < 0.1 * Rp.err[2] && tot <= 6.4e7) {
             double **Gp = malloc(sizeof(double *) * nb);
             for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); Gp[k] = malloc(sizeof(double) * (len + 1)); memcpy(Gp[k], S[k].G, sizeof(double) * len); }
             double tbest = 0, sbest = sp; Result Rbest = Rp;
@@ -7100,16 +6392,14 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                 for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); for (size_t i = 0; i < len; i++) S[k].G[i] = Gp[k][i] + t * (Xb[k][i] - Gp[k][i]); }
                 Result Rt = *R;
                 const double st = measure_candidate(P, S, Xs, Zs, yb, &Rt, Sc->t);
-                if (getenv("BRISK_GRAMDBG")) printf("   [polish segment t %.4f: score %.2e (X %.2e, pinf %.2e)]\n", t, st, Rt.err[2], Rt.pinf);
                 if (st < sbest) { sbest = st; tbest = t; Rbest = Rt; } else break;
             }
             /* (11 November 2026: the segment's point kept only when it reaches the next status level, what the step is for;
              * a smaller gain is within the difference between the presolved problem's measure, which ranks the points here,
              * and the problem as read's, which sets the status: diamond_patch, Mittelmann, SDP, a score 0.4 % lower on the
              * presolved problem was twice the error on the problem as read, 2.5e-6 against 1.3e-6 (1.6.5: 1.3e-6). On the 17
-             * files where the segment moved the point (bench/polseg_1111), no status changes. BRISK_POLSEGLEVEL=0: as before) */
-            static int lvl = -1; if (lvl < 0) { const char *e = getenv("BRISK_POLSEGLEVEL"); lvl = !(e && atoi(e) == 0); }
-            if (lvl && tbest > 0 && !(sbest <= (sp > g_polseg_red ? g_polseg_red : g_polseg_tol))) tbest = 0;
+             * files where the segment moved the point (bench/polseg_1111), no status changes) */
+            if (tbest > 0 && !(sbest <= (sp > g_polseg_red ? g_polseg_red : g_polseg_tol))) tbest = 0;
             for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); for (size_t i = 0; i < len; i++) S[k].G[i] = Gp[k][i] + tbest * (Xb[k][i] - Gp[k][i]); free(Gp[k]); }
             free(Gp);
             if (tbest > 0) { sp = sbest; Rp = Rbest; }
@@ -7121,13 +6411,13 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
      * the point measures better, three rounds at most (von Neumann's alternating projections between the cone and the
      * affine set). case588_sdet (AC-OPF, SDP): the polished point at X >= 0 5.0e-8 with the residual at 1e-12, the point
      * polished at 4e-6 near the boundary (the segment lowered the violation 1.6 % for a residual 46 times larger). Not
-     * with second-order cone blocks; blocks of fewer than 6.4e7 entries. BRISK_POLALT=0: off */
+     * with second-order cone blocks; blocks of fewer than 6.4e7 entries */
     /* (10 November 2026, the evening, the owner's decision: on again by default with its cost bounded (the rounds within 5 % of
      * the solve's time so far, the eigenvalue decomposition costed as 27 times the Cholesky test before it). Judged on the 19
      * candidates of the kept logs, the 42 truss and structural files (no round anywhere) and diamond_patch (616 s at 1.3e-6
      * against 1.6.5's 608 s at 1.1e-6): case793_rs and case588_sdet of the TSSOS set (AC-OPF, SDP) reduced -> OPTIMAL, no status
-     * lost. BRISK_POLALT=0: off) */
-    {   static int polalt = -1; if (polalt < 0) { const char *e = getenv("BRISK_POLALT"); polalt = e ? atoi(e) : 3; }
+     * lost) */
+    {   static const int polalt = 3;   /* at most three rounds */
         double tot = 0; int soc = 0;
         for (int k = 0; k < nb; k++) { tot += (double)bsz(&P->blk[k]); if (P->blk[k].type == BLK_SOC) soc = 1; }
         if (polalt > 0 && !soc && sp > g_polseg_tol && Rp.err[2] >= 0.5 * sp && tot <= 6.4e7) {
@@ -7138,12 +6428,10 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
              * (a timed 5 % budget let diamond_patch, Mittelmann, SDP, run one round in one solve and two in the next: 1.73e-6
              * against 1.58e-6, 30 s against 54 s). A round: the Cholesky test and the eigenvalue decomposition of each
              * semidefinite block (10 n^3); an iteration at least the Schur matrix's factorization and assembly and four
-             * products per block (4 n^3). Rounds while their operations stay within 5 % of the iterations' so far
-             * (BRISK_POLALTBUDGET: the share; BRISK_POLALTCLOCK=1: the timed budget as before) */
-            static int clockb = -1; if (clockb < 0) clockb = getenv("BRISK_POLALTCLOCK") ? 1 : 0;
+             * products per block (4 n^3). Rounds while their operations stay within 5 % of the iterations' so far */
             int rmax_ops = polalt;
-            if (!clockb) {
-                static double share = -1; if (share < 0) { const char *e = getenv("BRISK_POLALTBUDGET"); share = e ? atof(e) : 0.05; }
+            {
+                static const double share = 0.05;   /* the rounds' share of the iterations' operations */
                 double f_chol = 0, f_asm = 0, f_blk = 0, f_round = 0;
                 if (Sc->SC) f_chol = schol_flops(Sc->SC);
                 else if (Sc->E) { for (int i = 0; i < m; i++) { const double r = i - Sc->E->fst[i] + 1; f_chol += r * r; } }
@@ -7155,21 +6443,17 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                 }
                 const double f_iters = (double)(R->iters > 0 ? R->iters : 1) * (f_chol + f_asm + f_blk);
                 rmax_ops = f_round > 0 ? (int)fmin((double)polalt, floor(share * f_iters / f_round)) : polalt;
-                if (verbose > 1 || getenv("BRISK_GRAMDBG")) printf("   [polish alternating projections: %d round(s) allowed (a round %.3g operations, the %d iterations %.3g)]\n", rmax_ops, f_round, R->iters, f_iters);
+                if (verbose > 1) printf("   [polish alternating projections: %d round(s) allowed (a round %.3g operations, the %d iterations %.3g)]\n", rmax_ops, f_round, R->iters, f_iters);
             }
-            const double t_rounds0 = wtime();
             for (int rnd = 0; rnd < rmax_ops && sp > g_polseg_tol && Rp.err[2] >= 0.5 * sp; rnd++) {
                 if (brisk_stop_flag || (g_polseg_tend > 0 && wtime() > g_polseg_tend)) break;
                 /* 10 November 2026 (the owner: "bound its cost by construction, so it can't hurt anywhere, tested or not"): a round
                  * is a Cholesky test and an eigenvalue decomposition of each block that fails it, a projection by the Gram CG, and
                  * a measure; the measure alone holds an eigenvalue test of each block, so a round costs about four measures
-                 * (g_meas_last_t, the polished point's). The rounds together may take 5 % of the solve's time so far.
+                 * (the polished point's). The rounds together may take 5 % of the solve's time so far.
                  * diamond_patch (Mittelmann, SDP, order 5,477): a round about 40 s after 600 s of solve, none; case793_rs and
-                 * case588_sdet (AC-OPF, SDP): rounds of milliseconds. BRISK_POLALTBUDGET: the share (0.05) */
-                {   static double share = -1; if (share < 0) { const char *e = getenv("BRISK_POLALTBUDGET"); share = e ? atof(e) : 0.05; }
-                    const double now = wtime(), est = 4.0 * g_meas_last_t;
-                    if (clockb && g_polseg_t0 > 0 && now + est - t_rounds0 > share * (t_rounds0 - g_polseg_t0)) break;
-                }   /* (10 November 2026: diamond_patch, SDP, ran 220 s past -timelimit 900 here) */
+                 * case588_sdet (AC-OPF, SDP): rounds of milliseconds (the timed budget was replaced by the count of operations
+                 * above on 11 November 2026) */
                 int bad = 0;
                 for (int k = 0; k < nb && !bad; k++) {
                     const Block *B = &P->blk[k]; double *G = S[k].G; const int n = B->n;
@@ -7179,16 +6463,10 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                     memcpy(V, G, sizeof(double) * nn);
                     /* (a block already in its cone, by a Cholesky factorization at a ninth of the eigendecomposition's cost,
                      * is left as it is) */
-                    const double tc0 = wtime();
                     if (chol_lower(n, V) == 0) { free(V); free(lam); continue; }
                     /* (10 November 2026: the eigenvalue decomposition costs about 27 times the Cholesky test just timed (9 n^3
                      * against n^3 / 3 operations); a round whose decomposition would pass the rounds' budget stops them, the best
                      * point kept. diamond_patch, order 5,477: the measure underestimated the round, which took 45 s) */
-                    if (clockb && g_polseg_t0 > 0) {
-                        static double share = -1; if (share < 0) { const char *e = getenv("BRISK_POLALTBUDGET"); share = e ? atof(e) : 0.05; }
-                        const double now = wtime(), est = 27.0 * (now - tc0);
-                        if (now + est - t_rounds0 > share * (t_rounds0 - g_polseg_t0)) { free(V); free(lam); bad = 1; break; }
-                    }
                     memcpy(V, G, sizeof(double) * nn);
                     if (sym_eig(n, V, n, lam) != 0) bad = 1;
                     else if (lam[0] < 0) {
@@ -7217,7 +6495,6 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                 for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); blk_ATy(&P->blk[k], &S[k], w2, S[k].F); for (size_t i = 0; i < len; i++) S[k].G[i] += S[k].F[i]; memset(S[k].F, 0, sizeof(double) * len); }
                 Result R2 = *R;
                 const double s2 = measure_candidate(P, S, Xs, Zs, yb, &R2, Sc->t);
-                if (getenv("BRISK_GRAMDBG")) printf("   [polish alternating projection %d: score %.2e (X %.2e, pinf %.2e)]\n", rnd + 1, s2, R2.err[2], R2.pinf);
                 if (s2 < sp) {
                     const double q = s2 / sp;   /* (this round's factor) */
                     sp = s2; Rp = R2; for (int k = 0; k < nb; k++) memcpy(Gp[k], S[k].G, sizeof(double) * bsz(&P->blk[k]));
@@ -7225,11 +6502,10 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
                      * at this round's factor, reach the next status level (the tolerance, or the reduced-accuracy level when
                      * the point is above it). diamond_patch (Mittelmann, SDP, order 5,477): 2.49e-6 -> 1.73e-6 -> 1.6e-6 ->
                      * 1.52e-6 against the level 1e-6, each round about 40 s; case588_sdet (SDP): 3.8e-7 -> 2.4e-7 -> 1.5e-7
-                     * against 1e-8. BRISK_POLALTPRED=0: the rounds as before */
-                    static int pred = -1; if (pred < 0) { const char *e = getenv("BRISK_POLALTPRED"); pred = e ? atoi(e) != 0 : 1; }
+                     * against 1e-8 */
                     const double target = sp > g_polseg_red ? g_polseg_red : g_polseg_tol;
                     const int left = polalt - rnd - 1;
-                    if (pred && left > 0 && !(sp * pow(q, left) <= target)) break;
+                    if (left > 0 && !(sp * pow(q, left) <= target)) break;
                 }
                 else break;
             }
@@ -7239,7 +6515,6 @@ static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, co
     }
     if (!(sp < score_now)) rej_offer(P, Xs, yb, &Rp, sp);
     free(Xs); free(Zs);
-    brisk_memtrace("polish (Euclidean) end");
     if (verbose > 0)
         printf("   polishing: score %.2e -> %.2e (Gram CG residual %.1e) %s (%.3f s)\n",
                score_now, sp, rres, sp < score_now ? "accepted" : "rejected", wtime() - t_step0);
@@ -7322,151 +6597,6 @@ static int endrules_check(EndRules *E, int it, double a, int improved, double be
     return 0;
 }
 
-/* 5.16 (experiment, BRISK_HSDDUMP=<file>): at the first refinement solve at the floor (rel_e > 0.5),
- * the Schur system of the refinement is written for the square-root-solve microbenchmark
- * (tools in the session's scratchpad): the blocks' NT factors G (W = G G'), their constraint
- * matrices as the solver holds them, the right-hand side e and the double solution */
-static void hsd_dump_floor(const char *fn, const Problem *P, BS *S, int m, const double *e, const double *u, int it) {
-    FILE *f = fopen(fn, "wb"); if (!f) return;
-    int hdr[3] = { m, P->nblk, it }; fwrite(hdr, sizeof(int), 3, f);
-    for (int k = 0; k < P->nblk; k++) {
-        const Block *B = &P->blk[k]; BS *s = &S[k];
-        const size_t len = B->type == BLK_LP ? (size_t)B->n : (size_t)B->n * B->n;
-        int h[4] = { B->type, B->n, B->ncon, s->ntGbuf != NULL }; fwrite(h, sizeof(int), 4, f);
-        fwrite(s->X, sizeof(double), len, f); fwrite(s->Z, sizeof(double), len, f); fwrite(s->Zi, sizeof(double), len, f);
-        fwrite(B->con, sizeof(int), B->ncon, f);
-        for (int t = 0; t < B->ncon; t++) {
-            const SpSym *A = &B->A[t];
-            fwrite(&A->nnz, sizeof(int), 1, f);
-            fwrite(A->row, sizeof(int), A->nnz, f); fwrite(A->col, sizeof(int), A->nnz, f); fwrite(A->val, sizeof(double), A->nnz, f);
-        }
-    }
-    fwrite(e, sizeof(double), m, f); fwrite(u, sizeof(double), m, f);
-    fclose(f);
-    printf("   [HSDDUMP: refinement system of iteration %d written to %s]\n", it, fn);
-}
-/* 5.16 (experiment, BRISK_HSDQR=1: after the solve floor has been met, 2: from the first iteration):
- * the square-root solve. The Schur matrix is a Gram matrix, M_ij = <g_i, g_j> with
- * g_i = vec(L_X' A_i R_Z) (HKM: X = L_X L_X', Z^-1 = R_Z R_Z') or vec(G' A_i G) (NT: W = G G').
- * The Cholesky factor of D M D (+ reg I) is the triangular factor of a QR of the N x m matrix
- * [G D; sqrt(reg) I]: its error is that of a perturbation of the vectors, kappa(G) u =
- * sqrt(kappa(M)) u, where the Cholesky of the assembled M carries kappa(M) u (a solve that has
- * no digits at kappa(M) ~ 1e18 keeps 1e-9 here; the microbenchmark of REPORT_5.16). The QR
- * runs over chunks of rows stacked under the current R (dgeqrf on [R; chunk]). Dense Schur
- * path only. Returns 0 when done, 1 when not applicable. */
-static int g_qr_n = 0; static double g_qr_t = 0;
-extern void BL(dgeqrf_)(const int *, const int *, double *, const int *, double *, double *, const int *, int *);
-static int hsd_qr_factor(const Problem *P, BS *S, Schur *Sc, double **Zv) {
-    const int m = Sc->m, nb = P->nblk;
-    if (Sc->SC || Sc->E || Sc->bF || Sc->is_float || !Sc->Mc || !Sc->D) return 1;
-    size_t N = 0;
-    for (int k = 0; k < nb; k++) {
-        const Block *B = &P->blk[k];
-        if (B->type == BLK_SOC) return 1;
-        N += B->type == BLK_LP ? (size_t)B->n : (size_t)B->n * B->n;
-    }
-    const double t0 = wtime();
-    double *G = calloc(N * (size_t)m, sizeof(double));
-    if (!G) return 1;
-    size_t off = 0;
-    for (int k = 0; k < nb; k++) {
-        const Block *B = &P->blk[k]; BS *s = &S[k];
-        const int n = B->n;
-        if (B->type == BLK_LP) {
-            for (int t = 0; t < B->ncon; t++) {
-                const SpSym *A = &B->A[t]; const int i = B->con[t];
-                double *g = G + off + (size_t)i * N;
-                for (int q = 0; q < A->nnz; q++) { const int r = A->row[q]; g[r] = A->val[q] * sqrt(s->X[r] / s->Z[r]) * Sc->D[i]; }
-            }
-            off += (size_t)n; continue;
-        }
-        const int nt = Zv && Zv[k] && s->ntGbuf;
-        double *LX = NULL, *RZ = NULL;
-        if (!nt) {
-            int info;
-            LX = malloc(sizeof(double) * (size_t)n * n); RZ = malloc(sizeof(double) * (size_t)n * n);
-            memcpy(LX, s->X, sizeof(double) * (size_t)n * n); memcpy(RZ, s->Zi, sizeof(double) * (size_t)n * n);
-            BL(dpotrf_)("L", &n, LX, &n, &info); if (info) { free(LX); free(RZ); free(G); return 1; }
-            BL(dpotrf_)("L", &n, RZ, &n, &info); if (info) { free(LX); free(RZ); free(G); return 1; }
-        }
-        double *Ad = malloc(sizeof(double) * (size_t)n * n), *T1 = malloc(sizeof(double) * (size_t)n * n);
-        for (int t = 0; t < B->ncon; t++) {
-            const SpSym *A = &B->A[t]; const int i = B->con[t];
-            memset(Ad, 0, sizeof(double) * (size_t)n * n);
-            for (int q = 0; q < A->nnz; q++) { const int r = A->row[q], c = A->col[q]; Ad[r + (size_t)c * n] = A->val[q]; Ad[c + (size_t)r * n] = A->val[q]; }
-            double *T;
-            if (nt) {   /* T = G' A G */
-                BL(dsymm_)("L", "L", &n, &n, &DONE, Ad, &n, s->ntGbuf, &n, &DZERO, T1, &n);
-                BL(dgemm_)("T", "N", &n, &n, &n, &DONE, s->ntGbuf, &n, T1, &n, &DZERO, Ad, &n);
-                T = Ad;
-            } else {    /* T = L_X' A R_Z */
-                BL(dtrmm_)("L", "L", "T", "N", &n, &n, &DONE, LX, &n, Ad, &n);
-                BL(dtrmm_)("R", "L", "N", "N", &n, &n, &DONE, RZ, &n, Ad, &n);
-                T = Ad;
-            }
-            double *g = G + off + (size_t)i * N; const double d = Sc->D[i];
-            for (size_t p = 0; p < (size_t)n * n; p++) g[p] = T[p] * d;
-        }
-        free(Ad); free(T1); free(LX); free(RZ);
-        off += (size_t)n * n;
-    }
-    if (ENV_ON("BRISK_HSDQRDBG")) {
-        for (int i = 0; i < (m < 3 ? m : 3); i++) {
-            double gg = 0; for (size_t p = 0; p < N; p++) gg += G[p + (size_t)i * N] * G[p + (size_t)i * N];
-            printf("     [HSDQR diag %d: M_ii D_i^2 = %.6e (Md %.3e, D %.3e), |g_i|^2 = %.6e, Mc_ii %.3e]\n", i, Sc->Md[i] * Sc->D[i] * Sc->D[i], Sc->Md[i], Sc->D[i], gg, Sc->Mc[i + (size_t)i * m]);
-        }
-    }
-    /* the QR by row chunks: [R; chunk] -> R */
-    const int c = (int)fmin((double)N, fmax((double)m, 512.0));
-    const int ld = m + c;
-    double *St = calloc((size_t)ld * m, sizeof(double)), *tau = malloc(sizeof(double) * m);
-    int lwork = -1, info; double wq;
-    BL(dgeqrf_)(&ld, &m, St, &ld, tau, &wq, &lwork, &info);
-    lwork = (int)wq + 1; double *work = malloc(sizeof(double) * lwork);
-    const double sreg = Sc->reg > 0 ? sqrt(Sc->reg) : 0.0;
-    const size_t Nreg = N + (sreg > 0 ? (size_t)m : 0);
-    for (size_t r0 = 0; r0 < Nreg; r0 += c) {
-        const int rows = (int)fmin((double)c, (double)(Nreg - r0));
-        const int tot = m + rows;
-        /* keep R (upper m x m) in place, zero below the diagonal, load the chunk */
-        for (int j = 0; j < m; j++) {
-            double *col = St + (size_t)j * ld;
-            for (int i = j + 1; i < m; i++) col[i] = 0.0;
-            for (int i = 0; i < rows; i++) {
-                const size_t r = r0 + i;
-                col[m + i] = r < N ? G[r + (size_t)j * N] : (r - N == (size_t)j ? sreg : 0.0);
-            }
-        }
-        BL(dgeqrf_)(&tot, &m, St, &ld, tau, work, &lwork, &info);
-        if (info) { free(St); free(tau); free(work); free(G); return 1; }
-    }
-    /* the factor: Mc (lower) = R' */
-    for (int j = 0; j < m; j++)   /* the lower triangle only: the upper one holds M */
-        for (int i = j; i < m; i++) Sc->Mc[i + (size_t)j * m] = St[j + (size_t)i * ld];
-    if (ENV_ON("BRISK_HSDQRDBG")) {
-        /* check: M x against D^-1 (R'R - reg I) D^-1 x on a random x */
-        double *x = malloc(sizeof(double) * m), *y1 = malloc(sizeof(double) * m), *y2 = malloc(sizeof(double) * m);
-        unsigned sd = 12345u;
-        for (int i = 0; i < m; i++) { sd = sd * 1103515245u + 12345u; x[i] = ((sd >> 8) & 0xffff) / 65536.0 - 0.5; }
-        schur_mv(Sc, 1.0, x, 0.0, y1);
-        for (int i = 0; i < m; i++) y2[i] = x[i] / Sc->D[i];          /* R'R = D M D + reg I: M x = D^-1 (R'R - reg I) D^-1 x */
-        BL(dtrmv_)("L", "T", "N", &m, Sc->Mc, &m, y2, &IONE);   /* R z */
-        BL(dtrmv_)("L", "N", "N", &m, Sc->Mc, &m, y2, &IONE);   /* R' (R z) */
-        double nd = 0, ny = 0;
-        for (int i = 0; i < m; i++) { y2[i] = (y2[i] - Sc->reg * x[i] / Sc->D[i]) / Sc->D[i]; nd += (y2[i] - y1[i]) * (y2[i] - y1[i]); ny += y1[i] * y1[i]; }
-        double rf = 0, nx = 0; for (int j = 0; j < m; j++) for (int i = j; i < m; i++) rf += Sc->Mc[i + (size_t)j * m] * Sc->Mc[i + (size_t)j * m];
-        for (int i = 0; i < m; i++) nx += x[i] * x[i];
-        printf("     [HSDQR: m %d, N %zu, chunk %d, reg %.0e, |R'R - M x| / |M x| = %.2e (|R|_F %.3e, |x| %.3e, |Mx| %.3e, |R'Rx| %.3e, mv_ok %d, mT_ok %d, low_M %d), %.3f s]\n", m, N, c, Sc->reg, sqrt(nd / ny), sqrt(rf), sqrt(nx), sqrt(ny), sqrt(nd), Sc->mv_ok, Sc->mT_ok, Sc->low_M, wtime() - t0);
-        free(x); free(y1); free(y2);
-    }
-    free(St); free(tau); free(work);
-    { static int nref = -1; if (nref < 0) { const char *e = getenv("BRISK_HSDQRREF"); nref = e ? atoi(e) : 0; }
-      free(Sc->qrG); Sc->qrG = NULL; Sc->qrN = 0;
-      if (nref > 0) { Sc->qrG = G; Sc->qrN = N; } else free(G); }
-    Sc->qr_fact = 1; Sc->min_pivot = 1.0; Sc->trust = 0;
-    g_qr_n++; g_qr_t += wtime() - t0;
-    return 0;
-}
 static int g_epol_stop = 0;   /* hsd_run stopped on a passing polish probe */
 static int g_objcand = 0;     /* hsd_run returned its objective candidate (BRISK_OBJBEST) */
 static int g_oc_fits = 0;     /* the memory cap of the best iterate leaves room for the candidate's copies (set per solve) */
@@ -7487,9 +6617,8 @@ static double probe_polish(const Problem *P, BS *S, double tau, const double *y,
          * A (W (x) W) A' u = b - A(X): the matrix is the Schur complement just factored (one solve,
          * no assembly). Like the X-metric correction it moves X along its range and leaves its
          * near-null directions alone, where the Euclidean correction below breaks X >= 0 on moment
-         * relaxations (|y| large: the complementarity <X, C - A'y> lags by y'r_p). BRISK_WPOL=0 off. */
-        static int wpol = -1; if (wpol < 0) { const char *e = getenv("BRISK_WPOL"); wpol = e ? atoi(e) : 1; }
-        int wok = wpol;
+         * relaxations (|y| large: the complementarity <X, C - A'y> lags by y'r_p). */
+        int wok = 1;
         for (int k = 0; k < nb && wok; k++) if (P->blk[k].type != BLK_SDP || !S[k].ntGold) wok = 0;
         if (wok) {
             double *rhs = malloc(sizeof(double) * (m + 1));
@@ -7517,7 +6646,6 @@ static double probe_polish(const Problem *P, BS *S, double tau, const double *y,
             }
             const double sw = measure_candidate(P, S, Xs, Zs, yt, Rp, Sc->t);
             free(Xs); free(Zs); free(rhs);
-            if (getenv("BRISK_WPOLDBG")) printf("   [W-metric correction: score %.2e (pinf %.1e gap %.1e comp %.1e err2 %.1e err4 %.1e)]\n", sw, Rp->pinf, Rp->relgap, Rp->relcomp, Rp->err[2], Rp->err[4]);
             if (sw <= tol) { *rres = 0; return sw; }
             /* (Sc->t again for the Euclidean probe) */
             memcpy(Sc->t, P->b, sizeof(double) * m);
@@ -7527,8 +6655,7 @@ static double probe_polish(const Problem *P, BS *S, double tau, const double *y,
     double dmin = INFINITY;
     for (int i = 0; i < m; i++) dmin = fmin(dmin, P->d[i]);
     const double abs_tol = 1e-3 * tol * (1.0 + P->normb2) * dmin / P->bs;
-    g_gram_cap = g_probe_cgcap;
-    g_gpc_R = NULL;   /* (no factored Gram matrix built for a probe) */
+    g_gram_cap = g_probe_atstop ? 0 : g_probe_cgcap;
     *rres = gram_cg_polish(P, S, Sc->t, w, 1e-15, abs_tol, Sc->r, Sc->p, Sc->q);
     g_gram_cap = 0;
     double **Xs = malloc(sizeof(double *) * nb), **Zs = malloc(sizeof(double *) * nb);
@@ -7656,14 +6783,10 @@ static double sqrt_restore(const Problem *P, BS *S, double **Xc, const double *b
  * after a chordal conversion: the Euclidean projection leaves the clique blocks indefinite
  * at the 1e-8 level, which the positive semidefinite completion then has to clip.
  * Two passes (the residual after one is second order). Candidates as in polish_solution. */
-static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
+static int polish_xmetric_in(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
                           Result *R, double score_now, Schur *Sc, double *w, int verbose, int half) {
-    {   const double est = half ? g_end_last_half : (g_end_last_full > 0 ? g_end_last_full : 2.0 * g_end_last_half);
-        if (!end_allow(est, half ? "square-root-metric polishing" : "X-metric polishing", verbose)) return 0;
-    }
     const double t_step0 = wtime();   /* (10 November 2026: each end-phase step's time in its log line) */
     const int m = P->m, nb = P->nblk;
-    brisk_memtrace(half ? "polish (square-root metric) start" : "polish (X metric) start");
     double **Xc = malloc(sizeof(double *) * nb), **Zi = malloc(sizeof(double *) * nb);
     int zok = 1;
     for (int k = 0; k < nb; k++) {
@@ -7690,7 +6813,7 @@ static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, con
         alpha_min = sqrt_restore(P, S, Xc, P->b, Sc, 3, &rres, &why);
         ok = alpha_min > 0;
     }
-    static int xpol_np = -1; if (xpol_np < 0) { const char *e = getenv("BRISK_XPOLPASS"); xpol_np = e ? atoi(e) : 2; }   /* (test) */
+    static const int xpol_np = 2;   /* at most two passes of the X-metric correction */
     for (int pass = 0; pass < xpol_np && ok && !half; pass++) {
         memcpy(rp, P->b, sizeof(double) * m);
         for (int k = 0; k < nb; k++) blk_Aop(&P->blk[k], &S[k], Xc[k], rp, -1.0);
@@ -7698,8 +6821,8 @@ static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, con
          * user's moment relaxations the first pass reached the final score every time (ball (8,4):
          * 1.3e-8 -> 6.5e-11 either way, the second pass 6.9 of 50 s: an assembly and a
          * double-precision factorization of order 12869): not when the primal residual is below
-         * 1e-3 times the score being polished. BRISK_XPOLPASS=2 always two. */
-        if (pass > 0 && !getenv("BRISK_XPOLPASS")) {
+         * 1e-3 times the score being polished. */
+        if (pass > 0) {
             double r2 = 0;
             for (int i = 0; i < m; i++) { const double w = rp[i] * P->du[i]; r2 += w * w; }
             if (sqrt(r2) / (1 + P->normb2) <= 1e-3 * score_now) break;
@@ -7767,8 +6890,7 @@ static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, con
          * not the projection it stands for: on dense case6468 every such acceptance (7 of 7
          * runs, rres 0.88-0.99) lowered the converted score but ended at 2-3e-6 on the
          * original problem (second solve, +90 s), every rejection at 6e-8 - 7e-7 */
-        static double xres_max = -1;
-        if (xres_max < 0) { const char *e = getenv("BRISK_XPOLRES"); xres_max = e ? atof(e) : 0.1; }
+        static const double xres_max = 0.1;   /* the largest relative residual of the correction's solve that is accepted */
         /* only on the moment form of a chordal conversion, whose converted score is what
          * misleads (attr_henon_d8_K, unconverted: rres 0.94, 5.2e-7 -> 1.8e-7, then optimal) */
         /* 4.24: also with split free pairs (the embedding chosen for them): their slots are
@@ -7783,7 +6905,6 @@ static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, con
                    score_now, sp, rres, alpha_min, take ? "accepted" : sp < score_now ? "rejected (solve residual)" : "rejected", wtime() - t_step0,
                    R->pinf, R->err[2], R->dinf, R->err[4], R->relgap, R->relcomp);   /* (11 November 2026: the starting point's errors, to learn which profile a win starts from) */
         brisk_log_step(half ? "polish: projection in the metric of X^(1/2)" : "polish: projection in the metric of X", score_now, sp, take);
-        if (half && ENV_ON("BRISK_POLDBG")) printf("     [candidate: pinf %.2e dinf %.2e gap %.2e comp %.2e err %.1e %.1e]\n", Rp.pinf, Rp.dinf, Rp.relgap, Rp.relcomp, Rp.err[2], Rp.err[4]);
         if (take) {
             double tt[6] = { R->t_setup, R->t_schur, R->t_chol, R->t_dense, R->t_step, R->t_total };
             int it = R->iters;
@@ -7796,8 +6917,24 @@ static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, con
     free(rp);
     for (int k = 0; k < nb; k++) { free(Xc[k]); free(Zi[k]); }
     free(Xc); free(Zi);
-    if (half) g_end_last_half = wtime() - t_step0; else g_end_last_full = wtime() - t_step0;   /* (the end phase's budget: the measured cost) */
     return acc;
+}
+/* 9 December 2026: the end phase's time in the log's time line ("polish/endgame"): the polishes and the double-double
+ * endgame add their wall time to a per-thread total (the outermost call only: a polish inside another is not counted
+ * twice); main.c prints it and takes it out of "other", where it was counted before */
+static _Thread_local double g_t_endph; static _Thread_local int g_endph_depth;
+static double endph_begin(void) { return g_endph_depth++ ? -1.0 : wtime(); }
+static void endph_end(double t0) { g_endph_depth--; if (t0 >= 0) g_t_endph += wtime() - t0; }
+double brisk_endph_time(int reset) { const double t = g_t_endph; if (reset) g_t_endph = 0; return t; }
+static int polish_solution(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
+                           Result *R, double score_now, Schur *Sc, double *w, int verbose) {
+    const double t0 = endph_begin(); const int r = polish_solution_in(P, S, Xb, Zb, yb, R, score_now, Sc, w, verbose);
+    endph_end(t0); return r;
+}
+static int polish_xmetric(const Problem *P, BS *S, double **Xb, double **Zb, const double *yb,
+                          Result *R, double score_now, Schur *Sc, double *w, int verbose, int half) {
+    const double t0 = endph_begin(); const int r = polish_xmetric_in(P, S, Xb, Zb, yb, R, score_now, Sc, w, verbose, half);
+    endph_end(t0); return r;
 }
 
 /* ======================================================================== */
@@ -7818,9 +6955,7 @@ static BS *nt_view(BS *s, BS *tmp, int nt) {
     return tmp;
 }
 
-static int g_nt_ginv = -1;   /* (test, BRISK_NTGINV=1) nt_toX by the explicit G^{-1} */
 /* the NT scaling: the products (threaded), the eigen-decomposition (one thread), the rest (threaded) */
-static int g_nteig_env = -1;
 static void nt_prep(const Block *B, BS *s) {
     const int n = B->n;
     s->ntf_ok = 0;
@@ -7836,14 +6971,12 @@ static void nt_prep(const Block *B, BS *s) {
      * half the time of dgesdd on one thread at n = 330-792 (bench: the singular values agree to
      * 1.6e-15 of the largest). The squares lose accuracy only far from the central path
      * (relative error u (lam_max / lam_i)^2); the eigenvalues must come out positive, else
-     * dgesdd as before. BRISK_NTEIG=0: dgesdd always. */
-    if (g_nteig_env < 0) { const char *e = getenv("BRISK_NTEIG"); g_nteig_env = e ? atoi(e) : 1; }
-    if (g_nteig_env) pdgemm("T", "N", &n, &n, &n, &DONE, Mb, &n, Mb, &n, &DZERO, s->ntVt, &n);
+     * dgesdd as before. */
+    pdgemm("T", "N", &n, &n, &n, &DONE, Mb, &n, Mb, &n, &DZERO, s->ntVt, &n);
 }
 static void nt_eig(const Block *B, BS *s) {
     const int n = B->n;
     s->nt_einfo = 1;
-    if (!g_nteig_env) return;
     double *H = s->ntVt;
     s->nt_einfo = sym_eig(n, H, n, s->lam);
 }
@@ -7851,7 +6984,7 @@ static int nt_post(const Block *B, BS *s) {
     const int n = B->n;
     double *Mb = s->ntT, *G = s->ntGbuf;
     int done = 0, info = 0;
-    if (g_nteig_env && s->nt_einfo == 0 && s->lam[0] > 0) {
+    if (s->nt_einfo == 0 && s->lam[0] > 0) {
         double *H = s->ntVt;
         /* descending, as dgesdd's: lam_j = sqrt(w_{n-1-j}), V(:, j) = Q(:, n-1-j) */
         for (int j = 0; j < n; j++) memcpy(G + (size_t)j * n, H + (size_t)(n - 1 - j) * n, sizeof(double) * n);
@@ -7873,18 +7006,10 @@ static int nt_post(const Block *B, BS *s) {
             for (int i = 0; i < n; i++) G[i + (size_t)j * n] = s->ntVt[j + (size_t)i * n];
     }
     for (int j = 0; j < n; j++) if (!(s->lam[j] > 0)) return 1;
-    if (done || g_nt_ginv) {
+    if (done) {
         double *Gi = s->ntVt;
         for (int j = 0; j < n; j++)
             for (int i = 0; i < n; i++) Gi[j + (size_t)i * n] = G[i + (size_t)j * n];   /* V' */
-        if (g_nt_ginv) {
-            /* (test) G^{-1} = diag(lam)^{1/2} V' L_X^{-1} kept in ntVt: nt_toX two products */
-            xtrsm("R", "L", "N", "N", &n, &n, &DONE, s->LX, &n, Gi, &n);              /* V' L_X^{-1} */
-            for (int i = 0; i < n; i++) {
-                double *col = Gi + (size_t)i * n;
-                for (int j = 0; j < n; j++) col[j] *= sqrt(s->lam[j]);
-            }
-        }
     }
     xtrmm("L", "L", "N", "N", &n, &n, &DONE, s->LX, &n, G, &n);                   /* L_X V */
     for (int j = 0; j < n; j++) {
@@ -7896,7 +7021,6 @@ static int nt_post(const Block *B, BS *s) {
     return 0;
 }
 static int nt_scaling(const Block *B, BS *s) {
-    if (g_nt_ginv < 0) g_nt_ginv = ENV_ON("BRISK_NTGINV");
     const int n = B->n;
     if (B->type == BLK_LP) {
         for (int i = 0; i < n; i++) {
@@ -7955,8 +7079,7 @@ static void ps_trsm_blk(int left, int tr, int m, int n, const float *L, int ldl,
 static void ps_trsm(const char *side, const char *ta, int m, int n, const float *L, int ldl, float *Bm, int ldb) {
     const float one = 1.0f;
     const int left = side[0] == 'L', PW = 64, tot = left ? n : m, np = (tot + PW - 1) / PW;
-    static int blk_env = -1; if (blk_env < 0) blk_env = !ENV_ON("BRISK_PTBLK0");
-    const int blk = blk_env && (left ? m : n) > 128;
+    const int blk = (left ? m : n) > 128;
     #pragma omp parallel for schedule(static) if (np > 1 && !omp_in_parallel())
     for (int p = 0; p < np; p++) {
         const int r0 = p * PW, w = tot - r0 < PW ? tot - r0 : PW;
@@ -7978,12 +7101,11 @@ static void nt_float_prep(const Block *B, BS *s) {
     s->ntf_ok = 1;
 }
 static inline int nt_use_float(const Block *B) {
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_NTSP"); env = e ? atoi(e) : 1; }
     /* 5.16 (ISSUES 83): also inside a loop over blocks (the panels then run on one thread, the
      * same bits). Until 5.15 the float path ran only outside a parallel region: a block of order
      * >= 128 among several got the single-precision frames at one thread and the double ones at
      * two or more, other bits for another thread count. */
-    return env && g_ntsp && B->type == BLK_SDP && B->n >= 128;
+    return g_ntsp && B->type == BLK_SDP && B->n >= 128;
 }
 
 /* out = G' D G  (D symmetric) */
@@ -8010,7 +7132,7 @@ static void nt_toZ(const Block *B, BS *s, const double *D, double *out) {
 static void nt_toX(const Block *B, BS *s, const double *D, double *out) {
     const int n = B->n;
     if (B->type == BLK_LP) { for (int i = 0; i < n; i++) out[i] = D[i] / (s->ntGbuf[i] * s->ntGbuf[i]); return; }
-    if (nt_use_float(B) && !g_nt_ginv) {
+    if (nt_use_float(B)) {
         nt_float_prep(B, s);
         const size_t len = (size_t)n * n;
         float *T = s->ntTf, *U = s->ntT2f;
@@ -8023,13 +7145,6 @@ static void nt_toX(const Block *B, BS *s, const double *D, double *out) {
             const double sj = sqrt(s->lam[j]);
             for (int i = 0; i < n; i++) out[i + (size_t)j * n] = (double)T[i + (size_t)j * n] * sj * sqrt(s->lam[i]);
         }
-        symmetrize(n, out);
-        return;
-    }
-    if (g_nt_ginv) {
-        /* (test) G^{-1} (in ntVt, nt_scaling) times D times its transpose */
-        xsymm("R", "L", &n, &n, &DONE, D, &n, s->ntVt, &n, &DZERO, s->ntT, &n);
-        pdgemm("N", "T", &n, &n, &n, &DONE, s->ntT, &n, s->ntVt, &n, &DZERO, out, &n);
         symmetrize(n, out);
         return;
     }
@@ -8092,9 +7207,8 @@ static double res_score(const Result *R) {
      * the polish accepts by and the status is set from: a polished point outside the cone scored only by the other four
      * was kept against better candidates (hinf11, SDPLIB: the iterate's polish at 2.2e-7 here, 2.5e-6 in full, chosen
      * over the endgame's point, and the run ended at 2.5e-6 with a re-solve). An iterate's errors 2 and 4 are 0. */
-    static int old = -1; if (old < 0) old = ENV_ON("BRISK_RESSCORE_OLD");
     const double s4 = fmax(fmax(nan_inf(R->relgap), nan_inf(R->relcomp)), fmax(nan_inf(R->pinf), nan_inf(R->dinf)));
-    return old ? s4 : fmax(s4, fmax(nan_inf(R->err[2]), nan_inf(R->err[4])));
+    return fmax(s4, fmax(nan_inf(R->err[2]), nan_inf(R->err[4])));
 }
 /* 5.12: the same point in the DIMACS measures the status is set from (||b||_1 and ||C||_1 in the
  * denominators against ||b||_2 and ||C||_F in res_score; errors 2 and 4 are 0 inside the cone) */
@@ -8103,7 +7217,6 @@ static double dimacs_score(const Result *R) {
 }
 /* the loop stopped on dimacs_score (the best iterate is returned without endgame or polishing) */
 static int g_dstop = 0;
-static int dstop_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("BRISK_DSTOP"); on = e ? atoi(e) : 1; } return on; }
 
 static void nt_toZ(const Block *B, struct BS *s, const double *D, double *out);
 static void nt_fromS(const Block *B, struct BS *s, const double *Dt, double *out);
@@ -8270,16 +7383,6 @@ static int free_detect(const Problem *P, BS *S, FreeVars *F) {
             }
             a = b;
         }
-        if (getenv("BRISK_FVDBG")) {
-            int ng = 0;
-            for (int a = 0; a < nk; ) { int b = a; while (b < nk && K[b].h == K[a].h) b++; ng++; a = b; }
-            printf("   free_detect: block %d n %d nonempty %d groups %d pairs so far %d\n", k, n, nk, ng, F->nf);
-            for (int t = 0; t < 6 && t < nk; t++) {
-                int p = K[t].p;
-                printf("     key %016llx p %d sgn %d c %.3g nnz %d first (%d %.3g)\n", (unsigned long long)K[t].h, p, K[t].sgn, c[p],
-                       B->lp_ptr[p + 1] - B->lp_ptr[p], B->lp_con[B->lp_ptr[p]], B->lp_val[B->lp_ptr[p]]);
-            }
-        }
         free(used); free(K); free(c);
     }
     if (F->nf) {
@@ -8300,11 +7403,10 @@ static int free_detect(const Problem *P, BS *S, FreeVars *F) {
  * it, and that pair is taken out of the native set, so it stays a split pair of LP variables (whose barrier determines
  * it). The native set is then independent. A screen first: if G_s - 10 tol I factors (LAPACK), no pivot of the ordered
  * elimination is below tol. Only up to nf = 3000 (G dense, its elimination nf^3/3). Returns the number of pairs taken
- * out. BRISK_FREEDEP=0: off. */
+ * out. */
 static int free_dependent(const Problem *P, BS *S, FreeVars *F, int verbose) {
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_FREEDEP"); env = e ? atoi(e) : 1; }
     const int nf = F->nf, m = P->m;
-    if (!env || nf < 1 || nf > 3000) return 0;
+    if (nf < 1 || nf > 3000) return 0;
     const double tol = 1e-8;
     /* the free columns by constraint: for each constraint the (free index, value) entries */
     int *cnt = calloc((size_t)m + 1, sizeof(int));
@@ -8316,7 +7418,7 @@ static int free_dependent(const Problem *P, BS *S, FreeVars *F, int verbose) {
     for (int f = 0; f < nf; f++) { const Block *B = &P->blk[F->kb[f]]; const int p = F->ip[f];
         for (int a = B->lp_ptr[p]; a < B->lp_ptr[p + 1]; a++) { const int q = pos[B->lp_con[a]]++; rf[q] = f; rv[q] = B->lp_val[a]; } }
     free(pos);
-    double *G = calloc((size_t)nf * nf, sizeof(double));
+    double *G = brisk_try_calloc((size_t)nf * nf, sizeof(double));
     if (!G) { free(cnt); free(rf); free(rv); return 0; }
     for (int i = 0; i < m; i++)
         for (int a = cnt[i]; a < cnt[i + 1]; a++) for (int b = cnt[i]; b < cnt[i + 1]; b++)
@@ -8330,7 +7432,7 @@ static int free_dependent(const Problem *P, BS *S, FreeVars *F, int verbose) {
     free(dg);
     int screened = 0;
     if (!ndep) {
-        double *H = malloc(sizeof(double) * (size_t)nf * nf);
+        double *H = brisk_try_malloc(sizeof(double) * (size_t)nf * nf);
         if (H) {
             memcpy(H, G, sizeof(double) * (size_t)nf * nf);
             for (int f = 0; f < nf; f++) H[(size_t)f * nf + f] -= 10.0 * tol;
@@ -8479,14 +7581,13 @@ static int free_factor_aug(const Problem *P, Schur *Sc, FreeVars *F) {
     }
     double *K = F->K;
     /* 18 October 2026: dsytrf's algorithm with its trailing updates on the threads (brisk_dsytrf, the same bits at
-     * any thread count; a sphere SOS's saddle factorizations 13.4 s on one core). BRISK_SYTRF=0: LAPACK's */
-    static int sy_env = -1; if (sy_env < 0) { const char *e = getenv("BRISK_SYTRF"); sy_env = !(e && atoi(e) == 0); }
+     * any thread count; a sphere SOS's saddle factorizations 13.4 s on one core) */
     /* 19 October 2026: from order 512 (below it the threads' start costs more than a solve: an occupation-measure
      * file with a saddle system of order 199 was 12 % slower); below, LAPACK's dsytrf and dsytrs as before */
-    const int sy = sy_env && N >= 512;
+    const int sy = N >= 512;
     int info = 0, lwork = 1;
     double *work = NULL;
-    if (!sy || getenv("BRISK_SYTRFCHK")) {
+    if (!sy) {
         double wq; lwork = -1;
         BL(dsytrf_)("L", &N, K, &N, F->ipiv, &wq, &lwork, &info);
         lwork = (int)wq + 1;
@@ -8502,36 +7603,17 @@ static int free_factor_aug(const Problem *P, Schur *Sc, FreeVars *F) {
             for (int i = 0; i < m; i++) K[i + (size_t)i * N] += d;
             for (int f = 0; f < nf; f++) K[(m + f) + (size_t)(m + f) * N] -= d;
         }
-        if (getenv("BRISK_SYTRFCHK")) {
-            double *Kc = malloc(sizeof(double) * (size_t)N * N); int *pc = malloc(sizeof(int) * N), ic = 0;
-            memcpy(Kc, K, sizeof(double) * (size_t)N * N);
-            BL(dsytrf_)("L", &N, Kc, &N, pc, work, &lwork, &ic);
-            info = brisk_dsytrf(N, K, N, F->ipiv);
-            size_t nd = 0; for (int j = 0; j < N; j++) for (int i = j; i < N; i++) nd += memcmp(&K[i + (size_t)j * N], &Kc[i + (size_t)j * N], 8) != 0;
-            printf("     [sytrf check N %d: info %d/%d, pivots %s, entries differing %zu]\n", N, info, ic, memcmp(pc, F->ipiv, sizeof(int) * N) ? "differ" : "equal", nd);
-            free(Kc); free(pc);
-        } else if (sy) info = brisk_dsytrf(N, K, N, F->ipiv);
+        if (sy) info = brisk_dsytrf(N, K, N, F->ipiv);
         else BL(dsytrf_)("L", &N, K, &N, F->ipiv, work, &lwork, &info);
         F->reg = d;
         if (info == 0) break;
     }
     free(work);
-    /* (the solves with the threads: the factor converted once, brisk_dsytrs1; BRISK_SYTRF=0: dsytrs) */
+    /* (the solves with the threads: the factor converted once, brisk_dsytrs1) */
     F->kconv = 0;
     if (sy && info == 0) {
         if (!F->ke) F->ke = malloc(sizeof(double) * N);
-        if (getenv("BRISK_SYTRSCHK")) {
-            double *Kc = malloc(sizeof(double) * (size_t)N * N), *z1 = malloc(sizeof(double) * N), *z2 = malloc(sizeof(double) * N);
-            memcpy(Kc, K, sizeof(double) * (size_t)N * N);
-            for (int i = 0; i < N; i++) z1[i] = z2[i] = sin(1.0 + i);
-            int one_ = 1, inf2 = 0;
-            BL(dsytrs_)("L", &N, &one_, Kc, &N, F->ipiv, z1, &N, &inf2);
-            brisk_dsyconv(N, K, N, F->ipiv, F->ke);
-            brisk_dsytrs1(N, K, N, F->ipiv, F->ke, z2);
-            double dm = 0, xm = 0; for (int i = 0; i < N; i++) { dm = fmax(dm, fabs(z1[i] - z2[i])); xm = fmax(xm, fabs(z1[i])); }
-            printf("     [sytrs check N %d: largest difference %.2e of %.2e]\n", N, dm, xm);
-            free(Kc); free(z1); free(z2);
-        } else brisk_dsyconv(N, K, N, F->ipiv, F->ke);
+        brisk_dsyconv(N, K, N, F->ipiv, F->ke);
         F->kconv = 1;
     }
     F->aug = 1;
@@ -8545,10 +7627,10 @@ static int free_factor(const Problem *P, Schur *Sc, FreeVars *F) {
     if (!F->Y) F->Y = amalloc(sizeof(double) * (size_t)m * nf);
     if (!F->Sf) F->Sf = amalloc(sizeof(double) * (size_t)nf * nf);
     /* the sparse factor: the nf columns in one pass over L (schol_solve_many), then each column's residual check and
-     * refinement as in schur_solve, from that start (BRISK_FREEBLK=0: a column at a time) */
-    static int blk = -1; if (blk < 0) { const char *e = getenv("BRISK_FREEBLK"); blk = e ? atoi(e) : 3; }
+     * refinement as in schur_solve, from that start */
+    static const int blk = 3;   /* the free columns' solves: 3 = the sparse forward solves of W below */
     F->wL = NULL;
-    if (blk == 3 && Sc->SC && !Sc->bF && !Sc->qr_fact && !Sc->lr) {
+    if (blk == 3 && Sc->SC && !Sc->bF && !Sc->lr) {
         /* Sf = Af' M^{-1} Af = W'W, W = L^{-1} P Af by sparse forward solves: a free column's entries reach only the
          * supernodes on their paths to the roots (the 20 columns of a user's unsteady Navier-Stokes model, SDP: 12% of
          * 20 full forward solves); the backward half is left to free_solve, once per pass (W dxf) */
@@ -8569,16 +7651,14 @@ static int free_factor(const Problem *P, Schur *Sc, FreeVars *F) {
         for (int j = 0; j < nf; j++) for (int i = 0; i < j; i++) F->Sf[i + (size_t)j * nf] = F->Sf[j + (size_t)i * nf];   /* (symmetrize averages) */
         F->wL = Sc->SC;
     } else {
-    const int block = blk && Sc->SC && !Sc->bF && !Sc->qr_fact && nf > 8;
+    const int block = blk && Sc->SC && !Sc->bF && nf > 8;
     /* 12 November 2026 (ISSUES 877): on the dense Schur complement the free columns are solved eight at a time
      * (schur_solve_multi: the triangular solves with the factor and the products with M on all eight columns in one
      * pass over the matrix, the conjugate-gradient refinement in lockstep, each column to its own tolerance), not one
      * by one: the k-means relaxation's 121 free columns (SDP, m = 7,260) spent 25 s of a 42 s run in single-column
-     * solves, each reading the factor of 7,260^2 entries. BRISK_FREEMULTI=0: a column at a time */
-    static int fmul = -1; if (fmul < 0) { const char *e = getenv("BRISK_FREEMULTI"); fmul = !(e && atoi(e) == 0); }
-    const int dmulti = fmul && !block && !Sc->SC && !Sc->E && !Sc->bF && !Sc->qr_fact && !Sc->lr && nf >= 2;
+     * solves, each reading the factor of 7,260^2 entries */
+    const int dmulti = !block && !Sc->SC && !Sc->E && !Sc->bF && !Sc->lr && nf >= 2;
     double *Af = (block || dmulti) ? calloc((size_t)m * nf, sizeof(double)) : NULL;
-    if (getenv("BRISK_FREEREACH")) printf("     [free_factor: nf %d, blk %d, SC %d, bF %d, qr %d]\n", nf, blk, Sc->SC != NULL, Sc->bF != NULL, Sc->qr_fact);
     for (int f = 0; f < nf; f++) {
         double *col = Af ? Af + (size_t)f * m : F->w;
         if (!Af) memset(col, 0, sizeof(double) * m);
@@ -8586,14 +7666,6 @@ static int free_factor(const Problem *P, Schur *Sc, FreeVars *F) {
         const int p = F->ip[f];
         for (int a = B->lp_ptr[p]; a < B->lp_ptr[p + 1]; a++) col[B->lp_con[a]] += B->lp_val[a];
         if (!Af) schur_solve(Sc, col, F->Y + (size_t)f * m, 0);
-    }
-    if (Af && block && getenv("BRISK_FREEREACH")) {   /* debug: the multiplications of the free columns' sparse forward solves */
-        extern double schol_lsolve_sparse_flops(const SChol *S, const int *bi, int nb, int *sn, char *mark);
-        const int ns = schol_nsuper(Sc->SC); int *sn = malloc(sizeof(int) * ns), *bi = malloc(sizeof(int) * m); char *mk = calloc(ns, 1);
-        double fl = 0;
-        for (int f = 0; f < nf; f++) { int nb = 0; for (int i = 0; i < m; i++) if (Af[i + (size_t)f * m] != 0) bi[nb++] = i; fl += schol_lsolve_sparse_flops(Sc->SC, bi, nb, sn, mk); }
-        printf("     [free columns %d: sparse forward solves %.3g multiplications, a full solve %.3g each (%.3g for all)]\n", nf, fl, 2.0 * schol_nnz(Sc->SC), 2.0 * nf * 2.0 * schol_nnz(Sc->SC));
-        free(sn); free(bi); free(mk);
     }
     if (Af && dmulti && !Sc->is_float && Sc->reg == 0) {
         /* an exact double-precision factor: one panel solve for all the columns (backward stable; the conjugate-gradient
@@ -8675,46 +7747,8 @@ static int free_ks_setup(const Problem *P, Schur *Sc, FreeVars *F) {
         }
     }
     const size_t cap = (size_t)fmin(3e7 * brisk_mem_scale(), 0.45 * (double)N * N) + 1000;
-    /* 7 November 2026: the order of the bordered system. The rows of each free variable f are already a clique of M's
-     * pattern (its split pair's column); placed right after the last of its rows, f's column of the factor is that row's
-     * column (the later structure of an earlier row of a clique lies in the last one's), so it joins that supernode and adds
-     * no fill elsewhere, and the rows are eliminated before f (its pivot -delta - a' M^{-1} a stays clearly negative: the
-     * quasi-definite factorization stays stable). The rows are ordered by the compressed dissection (compressed_nd_order).
-     * A user's unsteady Navier-Stokes relaxation as read (SDP, 4,278 free variables): AMD's order of the bordered pattern
-     * 1.31e11 flops in 5,045 supernodes, this order 4.35e10 (194 -> 135 s, OPTIMAL both); but on the same model on its kept
-     * monomials 2.05e10 against AMD's 1.05e10 (a free variable whose last row lies in a large separator inherits its long
-     * column), and this factorization runs at about 8 Gflop/s. Experiment, off: BRISK_KSCND=1 */
-    static int kscnd = -1; if (kscnd < 0) { const char *e = getenv("BRISK_KSCND"); kscnd = e && atoi(e) == 1; }
-    int *kperm = NULL;
-    if (kscnd && m >= 2) {
-        int *mdeg = malloc(sizeof(int) * (m + 1)), **mnbr = malloc(sizeof(int *) * (m + 1)), *pm = malloc(sizeof(int) * (m + 1));
-        for (int i = 0; i < m; i++) { mdeg[i] = (int)(aptr[i + 1] - aptr[i]); mnbr[i] = adj + aptr[i]; }
-        int ncl = 0; double tcn = 0;
-        if (!compressed_nd_order(m, mdeg, mnbr, pm, &ncl, &tcn, NULL)) {
-            int *pos = malloc(sizeof(int) * (m + 1)), *last = malloc(sizeof(int) * (nf + 1)), *head = malloc(sizeof(int) * (m + 1)), *nxt = malloc(sizeof(int) * (nf + 1));
-            for (int k = 0; k < m; k++) pos[pm[k]] = k;
-            for (int k = 0; k < m; k++) head[k] = -1;
-            for (int f = nf - 1; f >= 0; f--) {
-                int l = -1;
-                for (int q = 0; q < deg[m + f]; q++) { const int r = nbr[m + f][q]; if (r < m && pos[r] > l) l = pos[r]; }
-                last[f] = l;
-                if (l >= 0) { nxt[f] = head[l]; head[l] = f; }
-            }
-            kperm = malloc(sizeof(int) * (N + 1));
-            int w = 0;
-            for (int f = 0; f < nf; f++) if (last[f] < 0) kperm[w++] = m + f;      /* (a free variable in no row: first) */
-            for (int k = 0; k < m; k++) { kperm[w++] = pm[k]; for (int f = head[k]; f >= 0; f = nxt[f]) kperm[w++] = m + f; }
-            free(pos); free(last); free(head); free(nxt);
-            if (w != N) { free(kperm); kperm = NULL; }
-            if (getenv("BRISK_FVDBG")) printf("   [bordered order: the compressed dissection of the rows (%d classes, %.2f s), each free variable after its last row]\n", ncl, tcn);
-        }
-        free(mdeg); free(mnbr); free(pm);
-    }
-    extern void schol_set_perm_only(int on);
-    if (kperm) { schol_set_perm(kperm); schol_set_perm_only(1); F->KS = schol_analyze_adj(N, deg, nbr, cap); schol_set_perm_only(0); schol_set_perm(NULL); free(kperm);
-                 if (F->KS) { extern SChol *schol_reanalyze_amalg(SChol *S, double f); F->KS = schol_reanalyze_amalg(F->KS, 0.3); } }
     if (!F->KS) {
-        { extern int g_nd_block; g_nd_block = !getenv("BRISK_NDKS"); }
+        { extern int g_nd_block; g_nd_block = 1; }
         F->KS = schol_analyze_adj(N, deg, nbr, cap);
         { extern int g_nd_block; g_nd_block = 0; }
     }
@@ -8722,7 +7756,6 @@ static int free_ks_setup(const Problem *P, Schur *Sc, FreeVars *F) {
     free(nbr); free(deg); free(cnt);
     if (!F->KS) { free(aptr); free(adj); return 1; }
     schol_set_inplace(F->KS, 1);       /* its values are refilled before every factorization */
-    if (getenv("BRISK_FVDBG")) printf("   [bordered factor: N %d, %zu nonzeros, %.3g flops, %d supernodes]\n", N, schol_nnz(F->KS), schol_flops(F->KS), schol_nsuper(F->KS));
     signed char *sg = malloc(N + 1);
     for (int i = 0; i < N; i++) sg[i] = i < m ? 1 : -1;
     schol_set_signs(F->KS, sg);
@@ -8763,7 +7796,7 @@ static int free_ks_setup(const Problem *P, Schur *Sc, FreeVars *F) {
     F->kd = malloc(sizeof(double) * (N + 1));
     F->kz = malloc(sizeof(double) * (N + 1));
     F->kr = malloc(sizeof(double) * (N + 1));
-    { const char *e = getenv("BRISK_KSDELTA"); F->kdelta = e ? atof(e) : 1e-9; }
+    F->kdelta = 1e-9;   /* the first shift of the bordered system's quasi-definite factorization */
     return 0;
 }
 
@@ -8791,7 +7824,6 @@ static int free_ks_factor(const Problem *P, Schur *Sc, FreeVars *F) {
         else F->kdelta *= 10;
     }
     g_tfa += wtime() - t0;
-    if (getenv("BRISK_FVDBG")) printf("       [ks factor: delta %.1e ok %d]\n", F->kdelta, ok);
     return ok ? 0 : 1;
 }
 
@@ -8805,11 +7837,9 @@ static int free_ks_factor(const Problem *P, Schur *Sc, FreeVars *F) {
 double g_bf_fact = 0, g_bf_all = 0; long g_bf_n = 0;
 double g_ph[10], g_ph_last;
 double g_pt[8];   /* (BRISK_SOLDBG) predictor parts: second-order term, endpoints, sigma search of the passes, -, -, passes */
-static double g_hsdg0 = 0.9;   /* (test, BRISK_HSDG0) floor of the step factor in the embedding */
-int g_xtri = 1;   /* 4.24: on by default (lock-free small triangular kernels) */
+static const double g_hsdg0 = 0.9;   /* floor of the step factor in the embedding */
 /* 4.22: small recursive dtrsm (BRISK_XTRI=1): 2.5-5x faster per call, no measurable gain on the runs */
-int g_xsymm_loops = 0;   /* 4.23: BRISK_XSYMMLOOPS restores the inline loops of xsymm */
-int g_bord_minit = -1;
+static const int g_bord_minit = 1;   /* the first iteration that may switch to the bordered factorization */
 static int bord_factor(const Problem *P, Schur *Sc, FreeVars *F) {
     const int m = P->m, nf = F->nf;
     double t0 = wtime();
@@ -8836,12 +7866,11 @@ static int bord_factor(const Problem *P, Schur *Sc, FreeVars *F) {
      * lose the primal residual at its end, the default's too (pinf 18 at iteration 39); the best iterate polished is
      * iteration 36 (mu 7e-9) there and 39 (mu 1.5e-10, nearer the boundary) here, whose polish leaves X >= 0 at 5e-8).
      * Off for the release of 5 November 2026 (the owner: to be tested properly in the next round): default 1, the shifted
-     * bordered factor as before; BRISK_BORDSHIFT=0 goes back to M. */
-    /* (7 November 2026: back to M by default, the round's test of ISSUES 761 together with the rule at the switch,
-     * lambda_min(M_K) <= lambda_min(M); BRISK_BORDSHIFT=1: the shifted bordered factor as in 1.6.5) */
-    static int bs_env = -1; if (bs_env < 0) { const char *e = getenv("BRISK_BORDSHIFT"); bs_env = e ? atoi(e) : 0; }
+     * bordered factor as before. */
+    /* (7 November 2026: back to M, the round's test of ISSUES 761 together with the rule at the switch,
+     * lambda_min(M_K) <= lambda_min(M); the shifted bordered factor of 1.6.5 not adopted) */
     for (int attempt = 0; attempt < 8 && !ok; attempt++) {
-        if (attempt == 1 && !bs_env) { Sc->t_fact += wtime() - t0; g_bf_all += wtime() - t0; g_bf_n++; return 2; }
+        if (attempt == 1) { Sc->t_fact += wtime() - t0; g_bf_all += wtime() - t0; g_bf_n++; return 2; }
         schol_zero(F->KS);
         for (size_t q = 0; q < F->nkm; q++) kv[F->km_k[q]] = mv[F->km_sc[q]] * d[F->km_r[q]] * d[F->km_c[q]];
         for (size_t q = 0; q < F->naf; q++) kv[F->kaf_off[q]] += F->kaf_val[q] * d[F->kaf_r[q]] * d[m + F->kaf_f[q]];
@@ -8854,7 +7883,6 @@ static int bord_factor(const Problem *P, Schur *Sc, FreeVars *F) {
     }
     Sc->reg = delta;
     if (delta > 0) Sc->nreg++;
-    if (getenv("BRISK_BORDDBG")) printf("     [bord factor: ok %d delta %.1e]\n", ok, delta);
     Sc->is_float = 0;
     Sc->t_fact += wtime() - t0;
     g_bf_all += wtime() - t0; g_bf_n++;
@@ -8870,12 +7898,7 @@ static void bord_mv(Schur *S, const double *x, double *y) {
     free_A(P, F, F->t, 1.0, y);
 }
 /* x = M^{-1} rhs through K [x; t] = [rhs; 0], refined on K itself (no large entries) */
-static int g_bdbg = -1, g_bskip = -1, g_btol = -1; static double g_btolcap = -1; static long g_bh0[5], g_bhp[6], g_b1ok, g_b1bad; static double g_bprev0, g_b1worst;
 static double bord_solve(Schur *S, const double *rhs, double *x, double tol_rel) {
-    if (g_bdbg < 0) g_bdbg = getenv("BRISK_SOLDBG") != NULL;
-    if (g_bskip < 0) g_bskip = getenv("BRISK_BSKIP0") == NULL;
-    if (g_btol < 0) g_btol = getenv("BRISK_BORDTOL") != NULL;   /* opt-in: 2-20% of the solve time, iteration counts +-1 */
-    if (g_btolcap < 0) { const char *e = getenv("BRISK_BORDTOLCAP"); g_btolcap = e ? atof(e) : 1e-10; }
     const Problem *P = S->bP;
     FreeVars *F = S->bF;
     const int m = S->m, nf = F->nf, N = m + nf;
@@ -8908,21 +7931,16 @@ static double bord_solve(Schur *S, const double *rhs, double *x, double tol_rel)
         rel = nr / nb;
         if (pass == 0 && rel < S->ok_rel) S->ok_rel = rel;
         if (pass) S->pcg_iters++;
-        if (g_bdbg) { if (pass == 0) { int b = rel <= 1e-13 ? 0 : rel <= 1e-11 ? 1 : rel <= 1e-9 ? 2 : rel <= 1e-7 ? 3 : 4; g_bh0[b]++; g_bprev0 = rel; }
-                      else if (pass == 1 && g_bprev0 > 1e-13 && g_bprev0 <= 1e-11) { if (rel <= 1e-13) g_b1ok++; else { g_b1bad++; if (rel > g_b1worst) g_b1worst = rel; } } }
-        /* 4.22: the caller's tolerance (correctors ask for 1e-7) */
-        if (getenv("BRISK_BORDDBG")) printf("     [bord solve pass %d rel %.2e]\n", pass, rel);
-        if (rel <= fmax(1e-13, g_btol ? fmin(tol_rel, g_btolcap) : 0.0) || !(nr < 0.5 * prev)) { if (g_bdbg) g_bhp[pass < 5 ? pass : 5]++; break; }
+        if (rel <= 1e-13 || !(nr < 0.5 * prev)) { break; }
         /* 4.22: from <= 1e-11 one more pass is applied without its residual check (a
          * product with M and the border saved). Refinement stagnates at that level anyway
          * (TSSOS case2869: from (1e-13, 1e-11] one pass reached 1e-13 in 27 of 109 solves,
          * the others stayed at 1e-12..1e-11 and stopped); the pre-pass value is reported */
-        if (pass == 0 && rel <= 1e-11 && g_bskip) {
+        if (pass == 0 && rel <= 1e-11) {
             for (int i = 0; i < N; i++) z[i] = res[i] * F->kd[i];
             schol_solve(F->KS, z, wk);
             for (int i = 0; i < N; i++) sol[i] += z[i] * F->kd[i];
             S->pcg_iters++;
-            if (g_bdbg) g_bhp[1]++;
             break;
         }
         prev = nr;
@@ -8988,7 +8006,6 @@ static void free_gmres_wl(const Problem *P, Schur *Sc, FreeVars *F, const double
         for (int i = 0; i < m; i++) res[i] = r1[i] - wk[i];
         for (int f = 0; f < nf; f++) res[m + f] = (r2 ? r2[f] : 0.0) - wk[m + f];
         const double beta = sqrt(ddot_n(N, res, res));
-        if (getenv("BRISK_FVDBG")) printf("       [free_solve gmres (tiny pivots) cycle %d: |r| %.2e |res| %.2e]\n", cycle, nb, beta);
         if (!(beta > 1e-14 * nb)) break;
         for (int i = 0; i < N; i++) V[i] = res[i] / beta;
         memset(g, 0, sizeof(double) * (KM + 1));
@@ -9066,7 +8083,6 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
             for (int i = 0; i < m; i++) res[i] = r1[i] - wk[i];
             for (int f = 0; f < nf; f++) res[m + f] = (r2 ? r2[f] : 0.0) - wk[m + f];
             double beta = sqrt(ddot_n(N, res, res));
-            if (getenv("BRISK_FVDBG")) printf("       [free_solve gmres cycle %d: |r| %.2e |res| %.2e]\n", cycle, nb, beta);
             if (!(beta > 1e-13 * nb)) break;
             for (int i = 0; i < N; i++) V[i] = res[i] / beta;
             memset(g, 0, sizeof(double) * (KM + 1));
@@ -9128,8 +8144,7 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
         for (int f = 0; f < nf; f++) { q2[f] = r2 ? r2[f] : 0.0; n1 += q2[f] * q2[f]; }
         memset(dy, 0, sizeof(double) * m);
         memset(dxf, 0, sizeof(double) * nf);
-        static int alp = -1;
-        if (alp < 0) { const char *e = getenv("BRISK_ALPASS"); alp = e ? atoi(e) : 8; }
+        static const int alp = 8;                      /* refinement passes of the augmented solve */
         for (int pass = 0; pass < alp; pass++) {
             for (int f = 0; f < nf; f++) t[f] = F->wf[f] * q2[f];
             memcpy(w, q1, sizeof(double) * m);
@@ -9150,7 +8165,6 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
             for (int f = 0; f < nf; f++) q2[f] = (r2 ? r2[f] : 0.0) - q2[f];
             double nr = ddot_n(m, q1, q1) + ddot_n(nf, q2, q2);
             g_nfp++;
-            if (getenv("BRISK_FVDBG")) printf("       [free_solve al pass %d: |r| %.2e |res| %.2e]\n", pass, sqrt(n1), sqrt(nr));
             if (!(nr > 1e-24 * n1) || !(nr < 0.25 * prev)) break;
             prev = nr;
         }
@@ -9179,7 +8193,6 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
             free_AT(P, F, dy, res + m);
             for (int f = 0; f < nf; f++) res[m + f] = (r2 ? r2[f] : 0.0) - res[m + f];
             double nr = ddot_n(N, res, res);
-            if (getenv("BRISK_FVDBG")) printf("       [free_solve aug pass %d: |r| %.2e |res| %.2e]\n", pass, sqrt(n1), sqrt(nr));
             g_nfp++;
             if (!(nr > 1e-24 * n1) || !(nr < 0.25 * prev)) break;     /* 1e-12 relative is enough */
             prev = nr;
@@ -9193,20 +8206,17 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
     double prev = INFINITY, n1 = 0;
     for (int i = 0; i < m; i++) n1 += r1[i] * r1[i];
     for (int f = 0; f < nf; f++) n1 += r2 ? r2[f] * r2[f] : 0.0;
-    /* with W (sparse path): the factor applied once in each pass, no inner refinement of M alone (BRISK_FREEINNER=1:
-     * as before); M without the free columns is singular where they carry rank, and its inner PCG to full accuracy was
+    /* with W (sparse path): the factor applied once in each pass, no inner refinement of M alone; M without the free columns is singular where they carry rank, and its inner PCG to full accuracy was
      * the cost (a user's unsteady Navier-Stokes model, SDP: 245 PCG steps against 57 with the pairs); the passes refine
      * the bordered system itself, which is regular */
-    static int inner = -1; if (inner < 0) { const char *e = getenv("BRISK_FREEINNER"); inner = e ? atoi(e) : 0; }
-    static int fgm = -1; if (fgm < 0) { const char *e = getenv("BRISK_FREEGMRES"); fgm = !(e && atoi(e) == 0); }
-    static double gtol = -1; if (gtol < 0) { const char *e = getenv("BRISK_FREEGMTOL"); gtol = e ? atof(e) : 1e-10; }
+    static const double gtol = 1e-10;                  /* relative residual of the passes below which no GMRES follows */
     double nkeep = INFINITY;                            /* the squared residual of the solution kept */
-    const int npass = F->wL && !inner ? 8 : 4;
+    const int npass = F->wL ? 8 : 4;
     for (int pass = 0; pass < npass; pass++) {
         const double *q1 = pass ? res1 : r1;
         const double *q2 = pass ? res2 : r2;
         double *oy = pass ? ey : dy, *ox = pass ? ex : dxf;
-        if (F->wL && !inner) {
+        if (F->wL) {
             /* one solve with the factor: z = L^{-1} P q1, then (between the halves) dxf = Sf^{-1} (W'z - q2) and
              * z -= W dxf, then oy = P' L^{-T} z (schol_solve_mid; the halves by hand where it does not apply) */
             FreeMid fm = { F, q2, ox, m };
@@ -9248,7 +8258,6 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
         double nr = 0;
         for (int i = 0; i < m; i++) nr += res1[i] * res1[i];
         for (int f = 0; f < nf; f++) nr += res2[f] * res2[f];
-        if (getenv("BRISK_FVDBG")) printf("       [free_solve pass %d: |r| %.2e |res| %.2e]\n", pass, sqrt(n1), sqrt(nr));
         if (pass && !(nr < 0.25 * prev)) {         /* no progress: undo this correction */
             if (nr > prev) {
                 for (int i = 0; i < m; i++) dy[i] -= ey[i];
@@ -9260,9 +8269,8 @@ static void free_solve(const Problem *P, Schur *Sc, FreeVars *F, const double *r
         if (!(nr > 1e-28 * n1)) break;
     }
     /* the passes stalled well above the rounding level after a factorization that dropped tiny pivots: the rest by GMRES
-     * on the residual (free_gmres_wl); where the passes reach 1e-10 relative (BRISK_FREEGMTOL; a measured value, not derived) nothing more. Measured (the user's unsteady models and the 21 option-pricing relaxations, SDP): GMRES at every such solve 21 of 21 OPTIMAL but the model on its kept monomials 16 % slower (126 solves); at 1e-12 3-8 % slower on the grids; at 1e-10 21 of 21, the kept-monomial model unchanged (8 solves). Measured: at 1e-8, 1e-9 left the direction too inaccurate on the ill-conditioned bordered systems of option pricing (SDP: 20 of 21 OPTIMAL, one numerical difficulties) */
-    if (getenv("BRISK_FVDBG") && F->wL && Sc->reg > 0) printf("       [free_solve after tiny pivots: passes end at %.2e relative]\n", sqrt(nkeep / fmax(n1, 1e-300)));
-    if (F->wL && !inner && fgm && Sc->reg > 0 && nkeep > gtol * gtol * n1 && n1 > 0) {
+     * on the residual (free_gmres_wl); where the passes reach 1e-10 relative (gtol; a measured value, not derived) nothing more. Measured (the user's unsteady models and the 21 option-pricing relaxations, SDP): GMRES at every such solve 21 of 21 OPTIMAL but the model on its kept monomials 16 % slower (126 solves); at 1e-12 3-8 % slower on the grids; at 1e-10 21 of 21, the kept-monomial model unchanged (8 solves). Measured: at 1e-8, 1e-9 left the direction too inaccurate on the ill-conditioned bordered systems of option pricing (SDP: 20 of 21 OPTIMAL, one numerical difficulties) */
+    if (F->wL && Sc->reg > 0 && nkeep > gtol * gtol * n1 && n1 > 0) {
         memcpy(res1, r1, sizeof(double) * m);
         schur_mv(Sc, -1.0, dy, 1.0, res1);
         free_A(P, F, dxf, -1.0, res1);
@@ -9290,35 +8298,12 @@ static void free_set_dir(const FreeVars *F, BS *S, double **DX, double **DZ, con
  * inverse iteration for the selected vectors and back-transformation of those only, so
  * the cost is 4/3 n^3 + O(n^2 k) instead of the ~9 n^3 of a full decomposition.
  * Returns k (vectors in V, n x k, values in w), or -1 on failure. */
-static int eig_outside_full(int n, double *E, double lo, double hi, double *w, double *V) {
-    double *ev = malloc(sizeof(double) * (n + 1));
-    const int info = ev ? sym_eig(n, E, n, ev) : -1;
-    int k = 0;
-    if (info == 0) {
-        for (int j = 0; j < n; j++)
-            if (ev[j] < lo || ev[j] > hi) { w[k] = ev[j]; memcpy(V + (size_t)k * n, E + (size_t)j * n, sizeof(double) * n); k++; }
-    } else k = -1;
-    free(ev);
-    return k;
-}
-static double g_ko[6]; static int g_kostat = -1;
-static double g_cp[8];      /* debug (BRISK_KOSTAT): corrector pieces: frame, product, T sum, K solves */      /* debug (BRISK_KOSTAT): calls, ko == 0, 1-10, 11-100, more; time */
-static void kostat_print(void) { fprintf(stderr, "   [eig_outside: %.0f calls, outside 0: %.0f, 1-10: %.0f, 11-100: %.0f, more: %.0f; %.3f s; corrector frame %.3f product %.3f T sum %.3f K solves %.3f; tridiagonalization %.3f]\n", g_ko[0], g_ko[1], g_ko[2], g_ko[3], g_ko[4], g_ko[5], g_cp[0], g_cp[1], g_cp[2], g_cp[3], g_cp[4]); }
 static int eig_outside_(int n, double *E, double lo, double hi, double *w, double *V);
 static int eig_outside(int n, double *E, double lo, double hi, double *w, double *V) {
-    if (g_kostat < 0) { g_kostat = getenv("BRISK_KOSTAT") != NULL; if (g_kostat) atexit(kostat_print); }
-    const double t0 = g_kostat ? omp_get_wtime() : 0;
     const int k = eig_outside_(n, E, lo, hi, w, V);
-    if (g_kostat) {
-        #pragma omp critical
-        { g_ko[0]++; g_ko[k <= 0 ? 1 : k <= 10 ? 2 : k <= 100 ? 3 : 4]++; g_ko[5] += omp_get_wtime() - t0; }
-    }
     return k;
 }
 static int eig_outside_(int n, double *E, double lo, double hi, double *w, double *V) {
-    static int eigfull = -1, eigdbg = -1;
-    if (eigfull < 0) { eigfull = getenv("BRISK_EIGFULL") != NULL; eigdbg = getenv("BRISK_EIGDBG") != NULL; }
-    if (eigfull) return eig_outside_full(n, E, lo, hi, w, V);
     int info, lwork = -1;
     double wq;
     double *d = malloc(sizeof(double) * 4 * (size_t)n), *e = d + n, *tau = e + n, *wt = tau + n;
@@ -9327,9 +8312,7 @@ static int eig_outside_(int n, double *E, double lo, double hi, double *w, doubl
     if (lwork < 64 * n) lwork = 64 * n;
     double *work = malloc(sizeof(double) * (size_t)lwork);
     int *iw = malloc(sizeof(int) * 8 * (size_t)n);
-    { const double tt0 = omp_get_wtime();
     info = brisk_dsytrd_low(n, E, n, d, e, tau);           /* 5.12: on the threads, fixed panels (dsytrd below 256) */
-    g_cp[4] += omp_get_wtime() - tt0; }
     int k = 0;
     if (info != 0) k = -1;
     /* the two tails separately (bisection costs in proportion to the eigenvalues found) */
@@ -9337,7 +8320,6 @@ static int eig_outside_(int n, double *E, double lo, double hi, double *w, doubl
     for (int i = 0; i < n; i++) big = fmax(big, fabs(d[i]) + (i ? fabs(e[i - 1]) : 0) + (i < n - 1 ? fabs(e[i]) : 0));
     big = 2.0 * big + 1.0;
     if (!isfinite(big)) k = -1;
-    if (eigdbg && !isfinite(big)) printf("     [eig_outside: non-finite matrix, n %d]\n", n);
     for (int side = 0; side < 2 && k >= 0; side++) {
         double vl = side ? hi : -big, vu = side ? big : lo;
         if (!(vu > vl)) continue;
@@ -9376,12 +8358,10 @@ static int eig_outside_(int n, double *E, double lo, double hi, double *w, doubl
  *   dZ = C dtau - A'dy,  dX = K - sym(Zi dZ X),  dkappa = (t_c - kappa dtau) / tau.
  * The corrected direction is kept if its step grows by the factor acc.
  * Returns 1 if accepted (dX, dZ, dy, dt, dk, am updated).                          */
-static int g_cbox = 1;
-static int g_pfloor = 1;   /* HSD: stop at the primal residual floor (BRISK_PFLOOR=0 off) */
-static int g_brkdn = 1;    /* HSD: stop at a primal breakdown at the accuracy floor (BRISK_BREAKDOWN=0 off) */   /* corrector: skip blocks inside the box (BRISK_NOCBOX) */
-static int g_hpar = 0;   /* 4.24: parallel block loops in the embedding (BRISK_HPAR=0 off) */
-static int g_hbign = 128;   /* (test, 8 November 2026) the least order of a block kept outside the loops: BRISK_HBIGN */
-static int g_hchunk = 16;   /* (test, 8 November 2026) the block loops' chunk: BRISK_HCHUNK=0 from the block count */
+   /* corrector: skip blocks inside the box (BRISK_NOCBOX) */
+static int g_hpar = 0;   /* 4.24: parallel block loops in the embedding */
+static const int g_hbign = 128;   /* the least order of a block kept outside the loops */
+static const int g_hchunk = 16;   /* the block loops' chunk */
 #define HPAR_FOR _Pragma("omp parallel for schedule(dynamic, 16) if (g_hpar)")
 /* Blocks too large to balance in a loop over blocks (g_hbig[k]: the block's dense work n^3 exceeds
  * the total over all blocks divided by the thread count) run after the parallel loop, one at a
@@ -9393,34 +8373,12 @@ static unsigned char *g_hbig = NULL; static int g_hbig_n = 0;
                                   else { for (int k = 0; k < (n_); k++) { __VA_ARGS__ } } } while (0)
 static double *g_hred = NULL; static int g_hred_n = 0;
 static double *hred(int nb, int w) {      /* per-block partials, w per block, zeroed */
-    if (nb * w > g_hred_n) { free(g_hred); g_hred_n = nb * w; g_hred = malloc(sizeof(double) * g_hred_n); }
+    if (nb * w > g_hred_n) { free(g_hred); g_hred = NULL; g_hred_n = 0; g_hred = malloc(sizeof(double) * (nb * w)); brisk_persist(g_hred); g_hred_n = nb * w; }   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
     if (nb * w > 0) memset(g_hred, 0, sizeof(double) * nb * w);
     return g_hred;
 }
-static double g_ct[12], g_asm[4];   /* 4.23 SOLDBG: corrector parts (pass1, pass2, Aop, solve, back, maxstep) */
+static double g_ct[12];   /* 4.23: corrector parts (pass1, pass2, Aop, solve, back, maxstep) */
 
-/* research hook (4.35): BRISK_DUMPXZ=prefix writes the iterates X/tau, Z/tau of every
- * iteration (scaled problem coordinates) with the row scaling d, bs, cs and y/tau, for offline experiments */
-static void dump_xz(const Problem *P, const BS *S, const double *y, int it, double tau) {
-    const char *pre = getenv("BRISK_DUMPXZ"); if (!pre) return;
-    char fn[1024]; snprintf(fn, sizeof fn, "%s_it%02d.bin", pre, it);
-    FILE *f = fopen(fn, "wb"); if (!f) return;
-    const int m = P->m, nb = P->nblk;
-    fwrite(&m, sizeof(int), 1, f); fwrite(&nb, sizeof(int), 1, f);
-    for (int k = 0; k < nb; k++) { fwrite(&P->blk[k].type, sizeof(int), 1, f); fwrite(&P->blk[k].n, sizeof(int), 1, f); }
-    for (int k = 0; k < nb; k++) {
-        const size_t len = bsz(&P->blk[k]); double *t = malloc(sizeof(double) * len);
-        for (size_t i = 0; i < len; i++) t[i] = S[k].X[i] / tau;
-        fwrite(t, sizeof(double), len, f);
-        for (size_t i = 0; i < len; i++) t[i] = S[k].Z[i] / tau;
-        fwrite(t, sizeof(double), len, f);
-        free(t);
-    }
-    fwrite(P->d, sizeof(double), m, f); fwrite(&P->bs, sizeof(double), 1, f); fwrite(&P->cs, sizeof(double), 1, f);
-    /* (23 October 2026) and y / tau, scaled, for the Newton system at the iterate (ISSUES 241 prototype) */
-    { double *t = malloc(sizeof(double) * (m + 1)); for (int i = 0; i < m; i++) t[i] = y[i] / tau; fwrite(t, sizeof(double), m, f); free(t); }
-    fclose(f);
-}
 
 /* 5.16 (13 October): the tau column of the embedding, in the original or in shifted variables. The Newton system of the embedding has the
  * column (-b; C) for dtau. Eliminating it through the Schur complement forms <C, H(C)>, A(H(C)) and
@@ -9435,7 +8393,7 @@ static void dump_xz(const Problem *P, const BS *S, const double *y, int it, doub
  * feasible primal point: qap, |y| ~ 4e6). So each iteration takes the form whose error in the gap row was
  * smaller at the previous one, eps <C, H C> |dtau| against |y'e| / tau (ISSUES 84). BRISK_HSDSHIFT=0: always
  * the original column, 2: always shifted. Not with free variables (their column is c_f; the original form). */
-typedef struct { int on; double tau, theta; double **F; const char *pk; const double *bmh; double tauf; } HsdShift;
+typedef struct { int on; double tau, theta; double **F; const char *pk; const double *bmh; } HsdShift;
 /* with the shift A(H C^) = b + (h_d - rp) / tau is close to b: b - A(H C^) is formed as the vector
  * bmh = (rp - h_d) / tau (the products b'u and hc'u would cancel where M^-1 is large) */
 /* <Rd_k, D>: Rd is the copy F[k], or theta R0 on the pattern route */
@@ -9453,25 +8411,11 @@ static void shift_addC(const HsdShift *sh, const BS *s, int k, size_t len, doubl
  * exactly, so the direction takes it exactly as well. dZ gets c Rd / tau before the scaling is applied and c Z / tau
  * after it, and dX gets -c X / tau in place of the computed -H(c Z / tau): Z^-1 Z X (or W Z W) formed in floating
  * point is X only to eps kappa(Z), and that error went into A(dX) unbalanced by the right-hand side (an option
- * pricing file: the primal residual 5.7e-11 -> 4.2e-7 at one shifted step). Experiment, off (BRISK_SHIFTCONS=1): no
- * effect there, the jump comes from the Schur solve at the end (both forms; ISSUES 84). */
-static int shift_cons(void) { static int v = -1; if (v < 0) { const char *e = getenv("BRISK_SHIFTCONS"); v = e ? atoi(e) : 0; } return v; }
-/* D += (c / tau) Rd (the part of c C^ that goes through the scaling) */
-static void shift_addRd(const HsdShift *sh, const BS *s, int k, size_t len, double c, double *D) {
-    const double f = c / sh->tau;
-    if (sh->pk[k]) add_R0(s, len, f * sh->theta, D);
-    else { const double *F = sh->F[k]; PAR_LEN_FOR(len, D[i] += f * F[i];); }
-}
-/* before the scaling: c C^ (old) or c Rd / tau (consistent) */
+ * pricing file: the primal residual 5.7e-11 -> 4.2e-7 at one shifted step). Not adopted: no effect there, the jump
+ * comes from the Schur solve at the end (both forms; ISSUES 84); the old form is the one used. */
+/* before the scaling: c C^ */
 static void shift_pre(const HsdShift *sh, const BS *s, int k, size_t len, double c, double *D) {
-    if (shift_cons()) shift_addRd(sh, s, k, len, c, D); else shift_addC(sh, s, k, len, c, D);
-}
-/* after the scaling (consistent form only): DX += sx (c / tau) X and DZ += (c / tau) Z */
-static void shift_post(const HsdShift *sh, const BS *s, size_t len, double c, double sx, double *DX, double *DZ) {
-    if (!shift_cons()) return;
-    const double f = c / sh->tau, *X = s->X, *Z = s->Z;
-    if (DX) PAR_LEN_FOR(len, DX[i] += sx * f * X[i];);
-    if (DZ) PAR_LEN_FOR(len, DZ[i] += f * Z[i];);
+    shift_addC(sh, s, k, len, c, D);
 }
 /* nu_k = <Z, Z^-1>: the order of an SDP or LP block, 1 for a cone (x'z = mu on the path) */
 static inline double shift_nu(const Block *B) { return B->type == BLK_SOC ? 1.0 : (double)B->n; }
@@ -9517,7 +8461,6 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
             /* the frame of this HKM form (Z dX + dZ X linearized): Z = L L',
              * L' X~ L and L^{-1} Z~ L^{-T} = I + at L^{-1} dZ L^{-T}                  */
             const double *L = s->LZ;
-            const double tq0 = omp_get_wtime();
             PAR_LEN_FOR(len, Xt[i] = s->X[i] + at * s->dX[i];);
             xtrmm("L", "L", "T", "N", &n, &n, &DONE, L, &n, Xt, &n);
             xtrmm("R", "L", "N", "N", &n, &n, &DONE, L, &n, Xt, &n);
@@ -9525,11 +8468,8 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
             xtrsm("L", "L", "N", "N", &n, &n, &at, L, &n, Zt, &n);
             xtrsm("R", "L", "T", "N", &n, &n, &DONE, L, &n, Zt, &n);
             for (int i = 0; i < n; i++) Zt[i + (size_t)i * n] += 1.0;
-            if (g_kostat > 0) g_cp[0] += omp_get_wtime() - tq0;
         }
-        const double tq1 = omp_get_wtime();
         pdgemm("N", "N", &n, &n, &n, &DONE, Xt, &n, Zt, &n, &DZERO, E, &n);
-        if (g_kostat > 0) g_cp[1] += omp_get_wtime() - tq1;
         symmetrize(n, E);
         for (int j = 0; j < n; j++) trial += E[j + (size_t)j * n];
         pr1[2 * (size_t)k] = trial;
@@ -9565,7 +8505,7 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
         double *T = s->Xn, *Vv = s->Zn;   /* T = V diag(t) V' over the eigenpairs outside the box */
         /* 4.20: a small block whose trial product lies inside the box (two Cholesky tests,
          * n^3/3) needs no eigenvalues and contributes K = 0 (case1354: most of 2,500 blocks) */
-        if (n <= SMALL_BLOCK && g_cbox && small_pd_shift(n, s->Ct, bmin * mu_t, 1.0) && small_pd_shift(n, s->Ct, bmax * mu_t, -1.0)) {
+        if (n <= SMALL_BLOCK && small_pd_shift(n, s->Ct, bmin * mu_t, 1.0) && small_pd_shift(n, s->Ct, bmax * mu_t, -1.0)) {
             memset(K, 0, sizeof(double) * len);
             continue;
         }
@@ -9575,9 +8515,8 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
             eigfail = 1;
             continue;
         }
-        const double tq2 = omp_get_wtime();
         memset(T, 0, sizeof(double) * len);
-        if (ko >= 8 && n >= 128 && !ENV_ON("BRISK_TSUM0")) {
+        if (ko >= 8 && n >= 128) {
             /* 5.12: T = (V diag(t)) V' by one product (was ko rank-one updates in a scalar loop: up to
              * 100 of order 792 per call); the pushed-back eigenpairs first moved to the front of V */
             int q = 0;
@@ -9615,14 +8554,11 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
                 for (int i = 0; i < n; i++) T[i + (size_t)j * n] *= 2.0 / (s->lam[i] + s->lam[j]);
             nt_fromS(B, s, T, K);
         } else {                          /* K = L^{-T} T L^{-1} */
-            const double tq3 = omp_get_wtime();
-            if (g_kostat > 0) g_cp[2] += tq3 - tq2;
             const double *L = s->LZ;
             memcpy(K, T, sizeof(double) * len);
             xtrsm("L", "L", "T", "N", &n, &n, &DONE, L, &n, K, &n);
             xtrsm("R", "L", "N", "N", &n, &n, &DONE, L, &n, K, &n);
             symmetrize(n, K);
-            if (g_kostat > 0) g_cp[3] += omp_get_wtime() - tq3;
         }
         pr1[2 * (size_t)k + 1] = trT;
     });
@@ -9659,7 +8595,7 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
     if (FV->nf) free_solve(P, Sc, FV, rhs, NULL, uc, ufc);
     else schur_solve(Sc, rhs, uc, 1e-7);
     R->t_chol += wtime() - tc0; g_ct[3] += wtime() - tc0;
-    const double dtc = shc->tauf * (shc->on ? CK - ddot_n(m, shc->bmh, uc) + tcc / tau : CK - ddot_n(m, P->b, uc) + ddot_n(m, hc, uc) + tcc / tau
+    const double dtc = (shc->on ? CK - ddot_n(m, shc->bmh, uc) + tcc / tau : CK - ddot_n(m, P->b, uc) + ddot_n(m, hc, uc) + tcc / tau
                         + (FV->nf ? ddot_n(FV->nf, FV->c, ufc) : 0.0)) / denom;
     /* (experiment BRISK_TAUFREEZE: tau kept in the endgame) */
     const double dkc = (tcc - kap * dtc) / tau;
@@ -9679,7 +8615,6 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
         else if (B->type == BLK_SOC) soc_H(s, n, s->F, s->G, s->stmp);
         else if (pk[k]) { prod_pat(&hp[k], n, s, s->F, RX, s->G); symmetrize(n, s->G); }
         else { prod_zi(n, s, s->F, RX, s->G); symmetrize(n, s->G); }
-        if (shc->on) shift_post(shc, s, len, dtc, 1.0, s->G, s->F);   /* G = H(dZc) with H(Z) = X */
         memcpy(bX[k], s->dX, sizeof(double) * len);
         memcpy(bZ[k], s->dZ, sizeof(double) * len);
         PAR_LEN_FOR(len, s->dX[i] += s->Q[i] - s->G[i]; s->dZ[i] += s->F[i];);
@@ -9696,8 +8631,6 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
     const double ndt = *dt + dtc, ndk = *dk + dkc;
     if (ndt < 0) a1 = fmin(a1, -tau / ndt);
     if (ndk < 0) a1 = fmin(a1, -kap / ndk);
-    if (ENV_ON("BRISK_HSDDBG"))
-        printf("     [corrector: am %.3f -> %.3f (at %.3f, trT %.2e mu_t %.2e)]\n", *am, a1, at, trT, mu_t);
     if (a1 >= fmax(par->hsd_cacc, accf) * *am) {
         for (int i = 0; i < m; i++) dyd[i] += uc[i];
         *dt = ndt; *dk = ndk; *am = a1;
@@ -9711,7 +8644,6 @@ static int hsd_corrector(Problem *P, const Params *par, BS *S, Schur *Sc, double
     return 0;
 }
 
-static double g_kfix0 = 0.3;   /* below this factor/corrector cost ratio: no correctors */
 /* 4.25: the time limit, tested after iteration `it`: stop when the next iteration (at the
  * average length so far) would end more than half of it past the limit (thetaG51 at 7 s per
  * iteration otherwise overshot a 1 s limit by one full iteration) */
@@ -9756,30 +8688,14 @@ static const char *g_hsd_why = NULL;      /* why the embedding stopped short (pr
  * at its end; their ratio decides the re-solve of an embedding that failed with its primal start at the size the first one
  * revealed */
 static double g_hsd_fx0 = 0, g_hsd_fxe = 0;
-/* 5.16 (ISSUES 83): BRISK_BITSDBG=1 prints a fingerprint (FNV-1a) of the bits of X, Z, y, tau and
- * kappa at every iteration, to find the first iteration at which two runs differ. Not inlined: code
- * added inside hsd_run changes how the compiler contracts and vectorizes its arithmetic, and so the
- * bits of every run. */
-static __attribute__((noinline)) void hsd_bits(const Problem *P, const BS *S, const double *y, double tau, double kap, int it) {
-    uint64_t h[3] = { 1469598103934665603ull, 1469598103934665603ull, 1469598103934665603ull };
-    for (int k = 0; k < P->nblk; k++) {
-        const size_t len = bsz(&P->blk[k]);
-        for (size_t i = 0; i < len; i++) { uint64_t u, v; memcpy(&u, &S[k].X[i], 8); memcpy(&v, &S[k].Z[i], 8); h[0] = (h[0] ^ u) * 1099511628211ull; h[1] = (h[1] ^ v) * 1099511628211ull; }
-    }
-    for (int i = 0; i < P->m; i++) { uint64_t u; memcpy(&u, &y[i], 8); h[2] = (h[2] ^ u) * 1099511628211ull; }
-    uint64_t ut, uk; memcpy(&ut, &tau, 8); memcpy(&uk, &kap, 8);
-    printf("     [bits it %d X %016llx Z %016llx y %016llx tau %016llx kap %016llx]\n", it, (unsigned long long)h[0], (unsigned long long)h[1],
-           (unsigned long long)h[2], (unsigned long long)ut, (unsigned long long)uk);
-}
 static int g_early_a = 0;    /* (ISSUES 737: rule A fired in this iteration) */
 static int g_early_a_ended = 0;   /* (rule A ended this solve: its end steps are skipped, the re-solve follows) */
-static double g_pol_s0 = -1, g_pol_t0 = -1;   /* (BRISK_POLDBG: the end steps measured, brisk_solve_body) */
 /* 2 November 2026: the embedding's corrector count from the deterministic work model (4.25) alone: per-iteration
  * factorization + assembly against one corrector, least-squares fit on 135 instances; the thresholds as set then. The
  * model needs only the problem's sizes, so the count is fixed before the first iteration; until today it was fixed after
  * three iterations, a leftover of the timed rule, and those three ran correctors at the full count: on diamond_patch
  * (Mittelmann, SDP, one block of order 5,477) each corrector's eigenvalues outside the box cost a tridiagonal reduction
- * of the block, about 200 s of the embedding's 706 s, for a model verdict of no correctors. BRISK_KFLATE=1: as before. */
+ * of the block, about 200 s of the embedding's 706 s, for a model verdict of no correctors. */
 static int hsd_corr_count_model(const Problem *P, const Params *par, const Schur *Sc, int nb, int m, double *rho_out) {
     double f_chol = 0, f_nnz = 0, f_asm = 0, f_dense = 0, f_small = 0, f_aop = 0;
     if (Sc->SC) { f_chol = schol_flops(Sc->SC); f_nnz = (double)schol_nnz(Sc->SC); }
@@ -9806,7 +8722,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
     const int m = P->m, nb = P->nblk;
     g_hsd_why = NULL;
     for (int k = 0; k < nb; k++) S[k].zpat = 0;        /* 5.12: the pattern passes are the standard loop's (dense passes here) */
-    { const char *e = getenv("BRISK_KFIX0"); if (e) g_kfix0 = atof(e); if (getenv("BRISK_NOCBOX")) g_cbox = 0; }
     double tau = 1.0, kap = 1.0, ndim = 0;
     for (int k = 0; k < nb; k++) ndim += P->blk[k].type == BLK_SOC ? 1 : P->blk[k].n;   /* 5.16: a cone counts once (x o z = mu e) */
     if (par->hsd_corr > 0)            /* 4.25: the corrector buffers, on first use */
@@ -9820,27 +8735,16 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 if (!s->ev) s->ev = amalloc(sizeof(double) * (P->blk[k].n + 1));
             }
         }
-    { const char *e = getenv("BRISK_XTRI"); if (e) g_xtri = atoi(e); }
-    { const char *e = getenv("BRISK_LOCKFREE"); if (e) { g_lockfree = atoi(e); if (!g_lockfree && !getenv("BRISK_XTRI")) g_xtri = 0; } }
-    if (getenv("BRISK_XSYMMLOOPS")) g_xsymm_loops = 1;
-    if (getenv("BRISK_NOFLAT")) g_noflat = 1;
-    if (getenv("BRISK_NOFASTL")) g_nofastl = 1;
-    { const char *e = getenv("BRISK_NTUPPER"); g_ntupper = e ? atoi(e) != 0 : 1; }
-    { const char *e = getenv("BRISK_HPAR"), *e2 = getenv("BRISK_HPARMIN"); const int nbmin = e2 ? atoi(e2) : 16;   /* (test: the least block count) */
-      g_hpar = (e ? atoi(e) : 1) && nthreads_cap() > 1 && nb >= nbmin; }
-    { const char *e = getenv("BRISK_HCHUNK"); const int T = nthreads_cap() > 0 ? nthreads_cap() : 1; const int c = nb / (4 * T);
-      g_hchunk = e && atoi(e) == 0 ? (c < 1 ? 1 : c > 16 ? 16 : c) : 16; }
-    { const char *e = getenv("BRISK_HBIGN"); g_hbign = e ? atoi(e) : 128; }
-    {   /* the automatic split of the block loops above (BRISK_HPAR=1 keeps every block in the loop) */
-        const char *e = getenv("BRISK_HPAR");
+    g_hpar = nthreads_cap() > 1 && nb >= 16;   /* (from 16 blocks) */
+    {   /* the automatic split of the block loops above */
         g_hbig_n = 0;
-        if (g_hpar && !e) {
+        if (g_hpar) {
             const int T = nthreads_cap();
             /* (23 October 2026: an LP block's work is its entries, which its products read every pass: a D-optimal design's
              * LP block of 9.9 million entries ran on one thread inside the loop while the 63 small blocks shared the others) */
             double tot = 0;
             for (int k = 0; k < nb; k++) { const double n = P->blk[k].n; tot += P->blk[k].type == BLK_SDP ? n * n * n : (double)blk_nnz(&P->blk[k]); }
-            free(g_hbig); g_hbig = calloc((size_t)nb + 1, 1);
+            free(g_hbig); g_hbig = NULL; g_hbig = brisk_try_calloc((size_t)nb + 1, 1); brisk_persist(g_hbig);
             int nbig = 0;
             for (int k = 0; g_hbig && k < nb; k++) {
                 const double n = P->blk[k].n;
@@ -9853,31 +8757,10 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         }
     }
     aop_map_build(P);
-    if (getenv("BRISK_TREEDBG") && Sc->SC) { extern void schol_tree_stats(const SChol *); schol_tree_stats(Sc->SC); }
-    if (getenv("BRISK_FLATCHK")) {
-        double worst = 0; long nbad = 0, ntot = 0;
-        for (int k = 0; k < nb; k++) {
-            const Block *B = &P->blk[k];
-            if (B->type == BLK_LP || !B->foff) continue;
-            for (int a = 0; a < B->ns; a++) {
-                const SpSym *S2 = &B->A[B->slist[a]];
-                const int k0 = B->foff[a], k1 = B->foff[a + 1];
-                if (k1 - k0 != S2->ef) { nbad++; continue; }
-                for (int q = 0; q < S2->ef; q++) {
-                    ntot++;
-                    if (B->ffr[k0 + q] != S2->fr[q] || B->ffc[k0 + q] != S2->fc[q]) { nbad++; continue; }
-                    double d = fabs(B->ffv[k0 + q] - S2->fv[q]) / (fabs(S2->fv[q]) + 1e-300);
-                    if (d > worst) worst = d;
-                }
-            }
-        }
-        printf("   [flat check: %ld entries, %ld mismatched patterns, worst relative value difference %.2e]\n", ntot, nbad, worst);
-    }
     /* 4.22: no switch to the bordered factorization on the first iteration: its miss there
      * comes from the starting point (TSSOS case2869 with X0 x 10: 1.7e5 of 1.3e3, then 1e-12
      * until iteration 40), and the switch made all later factorizations the bordered one
      * (2.28e10 against 1.57e10 flops on TSSOS case6468) */
-    { const char *e = getenv("BRISK_BORDMINIT"); g_bord_minit = e ? atoi(e) : 1; }
     int acopf_cls = 0;   /* 4.22: AC-OPF-type relaxation (moment form or TSSOS-like), set below */
     {   /* 4.22: primal starting point scaled up on AC-OPF-type relaxations. Their primal
          * optimum (the multipliers of the moment problem) is far larger than the least-norm
@@ -9886,11 +8769,10 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * MOSEK 71; 45 with X0 x 10). Measured on the moment-SOS image/kernel forms and
          * SDPLIB it hurts (control10, attr_vdp_d12_I, roa_acrobot_d4_I fail at 1e-6), so it
          * applies to the class only: the moment form of a chordal conversion (m >= 1000), or
-         * many small SDP blocks with split free pairs (TSSOS models). BRISK_HSDX0 overrides. */
-        const char *ex = getenv("BRISK_HSDX0"), *ez = getenv("BRISK_HSDZ0");
-        double fx = ex ? atof(ex) : par->hsd_x0 > 0 ? par->hsd_x0 : 1.0;
-        const double fz = ez ? atof(ez) : 1.0;
-        if (!ex && !(par->hsd_x0 > 0)) {
+         * many small SDP blocks with split free pairs (TSSOS models). -hsdx0 overrides. */
+        double fx = par->hsd_x0 > 0 ? par->hsd_x0 : 1.0;
+        const double fz = 1.0;
+        if (!(par->hsd_x0 > 0)) {
             int nsdp = 0, maxn = 0;
             for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) { nsdp++; if (P->blk[k].n > maxn) maxn = P->blk[k].n; }
             /* the moment form of a dense conversion too (dense case9241: 63 its, 375 s
@@ -9920,15 +8802,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         for (int k = 0; k < nb; k++) g_hsd_fx0 += ddot_n(bsz(&P->blk[k]), S[k].X, S[k].X);
         g_hsd_fx0 = sqrt(g_hsd_fx0);
     }
-    if (ENV_ON("BRISK_SCALEDBG")) {
-        double tx = 0, tz = 0, nd = 0;
-        for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; const int n = B->n;
-            if (B->type == BLK_LP) for (int i = 0; i < n; i++) { tx += S[k].X[i]; tz += S[k].Z[i]; }
-            else if (B->type == BLK_SOC) { tx += S[k].X[0]; tz += S[k].Z[0]; }
-            else for (int i = 0; i < n; i++) { tx += S[k].X[i + (size_t)i * n]; tz += S[k].Z[i + (size_t)i * n]; }
-            nd += n; }
-        printf("   SCALEDBG start trX %.3e trZ %.3e ndim %.0f normb %.3e normC %.3e bs %.3e cs %.3e\n", tx, tz, nd, P->normb2, P->normC2, P->bs, P->cs);
-    }
     /* 4.22: the predictor-phase Schur solves of AC-OPF-type problems to 1e-10 instead of full
      * accuracy: on M (split-pair weights) the 1e-13 check failed in ~85% of the iterations and
      * PCG took ~19 products with M per iteration (18% of the time on TSSOS case6468); the
@@ -9936,19 +8809,12 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
      * side by side, same 50 iterations, 1.7e-8 against 6.8e-8. Everywhere (all HSD runs) it
      * cost qap8 its 1e-8 and hinf11 39 -> 68 iterations, so it is limited to the class. */
     double soltol = par->hsd_soltol;
-    if (soltol == 0 && acopf_cls && !getenv("BRISK_SOLTOL0")) soltol = 1e-10;
-    const double soltol_cls = soltol;
-    /* 4.23 option: strict solves again near the end (relative gap below BRISK_STRICTGAP or
-     * the bordered factorization on) */
-    double strict_gap = 0;
-    { const char *e = getenv("BRISK_STRICTGAP"); if (e) strict_gap = atof(e); }
+    if (soltol == 0 && acopf_cls) soltol = 1e-10;
     /* 4.23: loose solves (correctors, 1e-7) skip their residual check once the factor has
      * met 1e-3 of that at a first check. TSSOS case6468: 102.4 -> 91.8 s side by side (50 ->
      * 48 its, reduced -> optimal). Everywhere it cost attr_vdp_d12_I 30 -> 41 iterations, so
-     * the class only; BRISK_LOOSESKIP=0/1 overrides. */
-    { const char *e = getenv("BRISK_LOOSESKIP"); g_looseskip = e ? atoi(e) : acopf_cls; }
-    const int looseskip_cls = g_looseskip;
-    int looseskip_safe = 0;
+     * the class only. */
+    g_looseskip = acopf_cls;
     /* free variables given as split LP pairs: handled natively (see FreeVars) */
     FreeVars FV, BV;
     memset(&BV, 0, sizeof(BV));
@@ -9967,13 +8833,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
      * complementarity and dual residual are measured that way while the pairs stay LP slots (not when the free
      * variables are handled natively, nf > 0 below). The user's unsteady cavity on the kept monomials (4,278 pairs):
      * all errors 4e-9 at iteration 16 while x+ z+ + x- z- held relcomp at 6e-7; the run went on to 20 iterations and
-     * a primal residual of 1e-2 (with the measure: relcomp 1.9e-7 at 16, 1.2e-8 at 17, still above 1e-8). BRISK_PAIRCOMP=1 on. */
-    int nmp = 0, *mp_b = NULL, *mp_p = NULL, *mp_q = NULL;
-    { static int pc_env = -1; if (pc_env < 0) { const char *e = getenv("BRISK_PAIRCOMP"); pc_env = e ? atoi(e) : 0; }   /* (off until judged on the files with split pairs; BRISK_PAIRCOMP=1 on) */
-      if (nf && pc_env) {
-          nmp = nf; mp_b = malloc(sizeof(int) * nf); mp_p = malloc(sizeof(int) * nf); mp_q = malloc(sizeof(int) * nf);
-          memcpy(mp_b, FV.kb, sizeof(int) * nf); memcpy(mp_p, FV.ip, sizeof(int) * nf); memcpy(mp_q, FV.im, sizeof(int) * nf);
-      } }
+     * a primal residual of 1e-2 (with the measure: relcomp 1.9e-7 at 16, 1.2e-8 at 17, still above 1e-8). Not adopted. */
     if (nf && !par->hsd_free) { free_release(P, S, &FV); nf = 0; }
     if (!par->hsd_free) memset(&FV, 0, sizeof(FV));
     int fmode = par->hsd_free;
@@ -9990,28 +8850,24 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * nf x nf factor, refinement passes - dpotrf + 2 m^2 nf. The same when the saddle is
          * over the budget and the free variables are few (they were kept as pairs before). */
         const double N = (double)m + nf, extra = (N * N * N - (double)m * m * m) / 3.0, saddle = 2.5 * N * N * N / 3.0;
-        static int sc_env = -1;
-        if (sc_env < 0) { const char *e = getenv("BRISK_FREESCHUR"); sc_env = e ? atoi(e) : 1; }
-        const int few = sc_env && nf <= 0.02 * m;
+        const int few = nf <= 0.02 * m;
         if (!Sc->SC && !Sc->E && few && saddle > 1e11) fmode = 2;
         else if (!Sc->SC && !Sc->E && extra <= 2e10) fmode = 3;
         else if (!Sc->SC && !Sc->E && few) fmode = 2;
         /* 7 November 2026: and on the sparse path when the free variables left are few (those an elimination kept): the
          * Schur complement of M takes nf solves with M's own factor and an nf x nf factorization, while as split pairs a
          * handful of them made M singular (a user's unsteady Navier-Stokes relaxation, SDP, 13 pairs left: M regularized in
-         * 12 iterations, 129 PCG steps, 18 iterations; 3 pairs: none, 7, 14). On by default since 7 November 2026 (BRISK_FREESCSP=0: the pairs kept): Sf = W'W with W = L^{-1} P Af by sparse
+         * 12 iterations, 129 PCG steps, 18 iterations; 3 pairs: none, 7, 14). On by default since 7 November 2026: Sf = W'W with W = L^{-1} P Af by sparse
          * forward solves, one solve with the factor per refinement pass (free_factor, free_solve); the user's unsteady models 236 ->
          * 209 s in all (the model as built 9.9 -> 5.5 s, its 5x2x2 grid 20.8 -> 13.9 s, its 10x1x1 grid as read 17.1 -> 10.1 s),
          * the 21 moment relaxations of option pricing 19 -> 20 optimal; the 5x2x2 grid as read optimal -> reduced (1.9e-8) */
-        else if (Sc->SC && few && !(getenv("BRISK_FREESCSP") && atoi(getenv("BRISK_FREESCSP")) == 0)) fmode = 2;
+        else if (Sc->SC && few) fmode = 2;
         else {
             /* split pairs kept; on the sparse path, bordered (see bord_factor) when all
              * pairs are in one LP block */
             int one = 1;
             for (int f = 1; f < nf; f++) if (FV.kb[f] != FV.kb[0]) one = 0;
-            static int bord_env = -1;
-            if (bord_env < 0) { const char *e = getenv("BRISK_BORD"); bord_env = e ? atoi(e) : 1; }
-            if (Sc->SC && one && bord_env && par->hsd_free < 0) {
+            if (Sc->SC && one && par->hsd_free < 0) {
                 for (int k = 0; k < P->nblk; k++) { free(S[k].fm); S[k].fm = NULL; }
                 {   /* the quasi-definite analysis is made when the switch happens (bord_setup) */
                     bord = 1;
@@ -10034,7 +8890,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
     /* 15 November 2026 (ISSUES 886): only the native treatment's bordered system [M Af; Af' 0] is singular on dependent free
      * columns (the split pairs, bordered or not, have their barrier) */
     if (nf) { free_dependent(P, S, &FV, par->verbose); nf = FV.nf; }
-    if (nf) nmp = 0;   /* handled natively: their slots are not LP entries of the measure */
     double *uf0 = NULL, *uf1 = NULL, *vf = NULL, *ufa = NULL, *rf = NULL, *dxfd = NULL, *qf = NULL;
     if (nf) {
         ndim -= 2.0 * nf;
@@ -10065,55 +8920,35 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
     int ncorr = 0, n_tstep = 0, nrefine = 0, ntry_c = 0, hoc_nfail = 0, hoc_nkept = 0;
     double tc_avg = 0, tc_sum = 0, t_iter_prev = 0, t_iter_start = wtime(), mu_at_best = INFINITY, mu_best_it = INFINITY;
     double score_prog = INFINITY;
-    double score_last = INFINITY;     /* (test BRISK_EPOLFAST) the previous iteration's score */
-    static int epolfast = -1; if (epolfast < 0) { const char *e = getenv("BRISK_EPOLFAST"); epolfast = e ? atoi(e) : 0; }
     double *shist = malloc(sizeof(double) * 4096), *phist = calloc(4096, sizeof(double));
     double *ghist = calloc(4096, sizeof(double));   /* relative gap per iteration (breakdown rule) */
     double *ihist = calloc(4096, sizeof(double)), *mhist = calloc(4096, sizeof(double));
     int it_sprog = 0;   /* last iteration of score progress (caps the steady-progress extension) */
-    const int steady_on = !getenv("BRISK_NOSTEADY");
     /* 5.16: the path of the embedding. With the residual target of this method the homogeneous
      * residuals are theta R0 in exact arithmetic (theta = prod (1 - alpha (1 - sigma))). Once a
      * residual exceeds twice its path value, the part a step got wrong is larger than the part
      * the method controls, and later steps only scale it with theta: progress of the current
-     * iterate no longer keeps the run going (a better iterate still does). BRISK_PATHRULE=0: off. */
-    static int path_on = -1;
-    if (path_on < 0) { const char *e = getenv("BRISK_PATHRULE"); path_on = e ? atoi(e) != 0 : 1; }
-    double pth = 1.0, pth_best = 1.0, prp0 = 0, prd0 = 0;
+     * iterate no longer keeps the run going (a better iterate still does). */
+    double pth = 1.0, prp0 = 0, prd0 = 0;
     int offpath = 0;
     static int shift_env = -1;
     if (shift_env < 0) { const char *e = getenv("BRISK_HSDSHIFT"); shift_env = e ? atoi(e) : 1; }
     int shift_next = 0;                 /* the formulation chosen for the next iteration (1: shifted) */
     int shift_off = 0, shift_prev = 0;  /* the shifted form spoiled the primal rows once: not again in this run */
-    static double inex_beta = -1; if (inex_beta < 0) { const char *e = getenv("BRISK_HSDINEX"); inex_beta = e ? atof(e) : 0.0; }
-    int inex_have = 0, n_inex = 0, n_proj = 0, n_miss = 0, n_ray = 0, n_gal = 0; double mu0_ray = 0;
-    static int ray_on = -1; if (ray_on < 0) { const char *re = getenv("BRISK_HSDRAY"); ray_on = re ? atoi(re) : 0; }
-    /* experiment (BRISK_HSDYTM=1): dtau from the normalization row of the Ye-Todd-Mizuno embedding instead of the gap
-     * row. YTM's extra row -b~'y + <c~, X> - z~ tau = -(n+1) (b~, c~, z~ the residual data at the start) pins the scale
-     * of the iterate; its derivative along the direction, <Rd0, dX> - rp0'dy - rg0 dtau = 0, gives dtau as the step's
-     * component along the initial residuals. Applied here as a side condition on the present direction: dy, dX, dZ
-     * are affine in dtau through v and the tau column, so one scalar correction delta moves the direction to the row */
-    static int ytm_on = -1; if (ytm_on < 0) { const char *ye = getenv("BRISK_HSDYTM"); ytm_on = ye ? atoi(ye) : 0; }
-    double *rp0 = ytm_on ? malloc(sizeof(double) * (m + 1)) : NULL; double rg0 = 0; int n_ytm = 0; double inex_R2 = 0, inex_RE = 0, inex_E2 = 0, inex_sig = 0;
-    if ((getenv("BRISK_HSDPROJ") || getenv("BRISK_HSDMISSSTOP") || getenv("BRISK_HSDGAL")) && inex_beta <= 0) inex_beta = 1e300;   /* the projection needs the miss measured (the cap never binds at beta = 1e300) */
     double rpo_it = 0, rpo_pred = 0;    /* this iteration's primal residual, and the next one's predicted value */
     double hcC0 = 0;                    /* <C, H C> of this iteration (the size of the cancelling terms) */
-    HsdShift shc = { 0, 1.0, 0.0, NULL, NULL, NULL, 1.0 };
+    HsdShift shc = { 0, 1.0, 0.0, NULL, NULL, NULL };
     shc.F = calloc(nb, sizeof(double *));
     double *bmh = malloc(sizeof(double) * (2 * (size_t)m + 1));
     shc.bmh = bmh;
-    { const char *e = getenv("BRISK_PFLOOR"); g_pfloor = e ? atoi(e) : 1; }
-    { const char *e = getenv("BRISK_BREAKDOWN"); g_brkdn = e ? atoi(e) : 1; }
     int kfix = 0, kf_n = 0, tiny_steps = 0, small_steps = 0, kmodel = -2;
-    double kg_gain[4] = { 0, 0, 0, 0 };   /* (test, BRISK_KGAIN) the correctors' marginal progress gains before the count is fixed */
     static int epolish_on = -1; if (epolish_on < 0) { const char *e = getenv("BRISK_EPOLISH"); epolish_on = e ? atoi(e) : 1; }
     int n_epol = 0;
+    int n_floorsign = 0, n_lifted = 0;
     int n_xprobe = 0, n_rprobe = 0; double rprobe_last = INFINITY, pinf_lo = INFINITY;
-    static int rprobe_on = -1; if (rprobe_on < 0) rprobe_on = getenv("BRISK_NORPROBE") == NULL;
-    static int xprobe_on = -1; if (xprobe_on < 0) xprobe_on = getenv("BRISK_NOXPROBE") == NULL;
-    static double xprobe_gap = -1; if (xprobe_gap < 0) xprobe_gap = getenv("BRISK_XPROBEGAP") ? atof(getenv("BRISK_XPROBEGAP")) : 0.5;
+    static const double xprobe_gap = 0.5;   /* the X-metric probe: the relative gap at most this share of the tolerance */
     EndRules ER; endrules_init(&ER, dd_small_problem(P, par), (par->hsd_first_on && !par->no_retry) ? par->retry_hsd1 : 0.0);
-    if (par->tol < 1e-8 && !getenv("BRISK_NOFLOOR")) ER.floor_at = fmin(1e-8, 100.0 * par->tol);
+    if (par->tol < 1e-8) ER.floor_at = fmin(1e-8, 100.0 * par->tol);
     double epol_last = INFINITY;      /* max(pinf, gap, dinf) at the last failed probe: the next needs half of it */
     /* 4.29: with a tolerance below the default, the probe keeps its gates at 1e-8 and a
      * candidate that passes 1e-8 but not the tolerance is kept as a fallback: the run goes
@@ -10125,7 +8960,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
      * 2e-7 into the 600 s limit, swissroll 64 -> 130 s, inc_600 37 -> 72 s, no gain) */
     const double ptol = fmax(par->tol, 1e-8);
     double fb_score = INFINITY; Result fb_R; memset(&fb_R, 0, sizeof(fb_R));
-    int fb_drift = 0;   /* 20 October 2026: the fallback is the probe point the drift guard held back (returned only when the run then ends without a tolerance stop) */
     /* Objective drift (on by default since 21 October 2026; BRISK_DRIFT=0 off). On a degenerate problem whose optimal face is
      * thin (moment relaxations with free off-diagonal entries: ni35 order 2 with the full
      * objective cut), the iterates reach residuals of 1e-11 and a duality gap of 1e-9 while
@@ -10146,7 +8980,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
      * was made for needed 8 and 10 more): a drift that persists (an unattained optimum, tau -> 0) must not keep the run
      * from its stops until the iteration limit or the infeasibility test; then the guard is off for the run */
     const int drift_max = 12;
-    /* The objective candidate (BRISK_OBJBEST=0 off): the iterate with the best primal
+    /* The objective candidate: the iterate with the best primal
      * objective among those with primal and dual residuals within 10 tol. The best
      * iterate is the one with the smallest DIMACS score, and on such a problem that can be
      * an early one: ni35 order 2 with the completed objective cut ended at a primal
@@ -10154,21 +8988,14 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
      * was smaller and whose objective 7 worse. A run that does not end at the tolerance
      * returns the candidate instead when it is better by more than max(100 tol, 10 x the
      * best iterate's gap). */
-    int objbest_on; { const char *e = getenv("BRISK_OBJBEST"); objbest_on = e ? atoi(e) : 1; }
+    int objbest_on = 1;   /* (off for the rest of the run when its copies cannot be allocated) */
     double **ocX = NULL, **ocZ = NULL, *ocy = NULL, oc_po = INFINITY;
     int oc_it = -1, oc_used = 0;
     g_objcand = 0;
     Result oc_R; memset(&oc_R, 0, sizeof(oc_R));
     double **fbX = NULL, **fbZ = NULL, *fby = NULL;
-    static double epol_pgate = -1; if (epol_pgate < 0) { const char *e = getenv("BRISK_EPOLPGATE"); epol_pgate = e ? atof(e) : 100.0; }
-    static int refskip_on = -1; if (refskip_on < 0) { const char *e = getenv("BRISK_REFSKIP"); refskip_on = e ? atoi(e) : 1; }
-    double ref_floor = 0;             /* absolute A(dX) miss the last correction could not resolve */
+    static double epol_pgate = -1; if (epol_pgate < 0) { const char *e = getenv("BRISK_EPOLPGATE"); epol_pgate = e ? atof(e) : 100.0; }   /* the Euclidean polish probe: the primal residual within this many times ptol (BRISK_EPOLPGATE: a test) */
     int nref_skip = 0, nref_fail = 0;
-    static int crawl_on = -1; if (crawl_on < 0) { const char *e = getenv("BRISK_CRAWL"); crawl_on = e ? atoi(e) : 1; }
-    double kap_best = 1.0, theta_best = 1.0;
-    int rescued = 0;
-    if (g_prek < 0) { const char *e = getenv("BRISK_PREK"); g_prek = e ? atoi(e) : 2; }
-    double kf_fact = 0;
     int it_prog = 0;
     /* NT inside the embedding (-hsddir 1): s->Zi holds the scaling W (W Z W = X), and the
      * products Z^{-1} F X become W F W; the true inverse Z^{-1} (needed for A(Z^{-1}) and
@@ -10230,40 +9057,13 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
     if (par->hsd_pivtol > 0) Sc->pivtol = par->hsd_pivtol;
 
     const double t_loop0 = wtime();
-    /* 4.30: the trace-bound row (sum tr X + s = R tau) and its slack; R grows online when
-     * the bound binds (its dual w far from zero once the gap is small): s += dR tau keeps
-     * the row satisfied, so nothing restarts. A bound that never binds leaves X at a
-     * moderate scale, which is the point: the Gram matrices of kernel-form SOS problems
-     * otherwise run off along a recession direction (trX/tau 1e5-1e7, tau -> 0). */
-    int tb_row = -1, tb_blk = -1, tb_idx = -1, tb_grow = 0;
-    if (P->tbR != 0)
-        for (int i = 0; i < m; i++) if (P->b0[i] == P->tbR) { tb_row = i; break; }
-    if (tb_row >= 0) {
-        for (int k = 0; k < nb && tb_blk < 0; k++) {
-            const Block *B = &P->blk[k];
-            if (B->type != BLK_LP) continue;
-            for (int t = 0; t < B->ncon; t++) if (B->con[t] == tb_row && B->A[t].nnz == 1) { tb_blk = k; tb_idx = B->A[t].row[0]; break; }
-        }
-        if (tb_blk < 0) tb_row = -1;
-    }
     for (it = 0; it <= par->maxit; it++) {
         if (it > 0) brisk_threads_adapt(par->verbose);          /* 5.11: the threads of this iteration = the free cores */
-        if (tb_row >= 0 && it > 0 && tb_grow < 8 && R->relgap < 1e-3 && getenv("BRISK_TBGROW")) {
-            /* the bound's price in original units: w = cs d y; binding if w R is a
-             * noticeable fraction of the objective */
-            const double w = fabs(P->cs * P->d[tb_row] * y[tb_row]) * P->tbR;
-            if (w > 1e-4 * (1.0 + fabs(R->pobj) + fabs(R->dobj))) {
-                const double f = 100.0, db = (f - 1.0) * P->b[tb_row];
-                S[tb_blk].X[tb_idx] += db * tau / P->d[tb_row];
-                P->b[tb_row] *= f; P->b0[tb_row] *= f; P->tbR *= f;
-                tb_grow++;
-                if (par->verbose > 1) printf("   HSD: trace bound binding (w R = %.1e), R -> %.3g\n", w, P->tbR);
-            }
-        }
         double td = wtime();
         if (it > 0) t_iter_prev = td - t_iter_start;
         t_iter_start = td;
         int zerr = 0;
+        const int pmb_ = brisk_par_mark();
         HBLK_FOR(k, nb, { /* Z^{-1} */
             const Block *B = &P->blk[k];
             BS *s = &S[k];
@@ -10279,17 +9079,12 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 } else soc_inv(n, s->Z, s->Zi);
             }
             else if (s->zon && !Zv[k]) {                           /* 5.12: Z^{-1} from the sparse factor */
-                if (getenv("BRISK_ZINVOLD")) {
-                    pzero(bsz(B), s->Zi);
-                    for (int i = 0; i < n; i++) s->Zi[i + (size_t)i * n] = 1.0;
-                    schol_solve_rows(s->zf, s->Zi, n, n);
-                    symmetrize(n, s->Zi);
-                } else schol_inverse(s->zf, s->Zi, n);
+                schol_inverse(s->zf, s->Zi, n);
             }
             else {
                 double *Zinv = Zv[k] ? Zv[k] : s->Zi;
                 memcpy(Zinv, s->LZ, sizeof(double) * bsz(B));
-                if (n <= (g_lockfree ? LOCKFREE_N : PROD_SMALL)) { inv_from_chol_small(n, Zinv); lower_to_full(n, Zinv); }
+                if (n <= LOCKFREE_N) { inv_from_chol_small(n, Zinv); lower_to_full(n, Zinv); }
                 else {
                     info = brisk_dpotri_full(n, Zinv, n);       /* 5.12: in panels on the threads from n = 768 */
                     if (info) {
@@ -10309,6 +9104,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 }
             }
         });
+        brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+          * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
         if (zerr) { status = 4; g_hsd_why = "Z of the start is not positive definite"; goto done; }
         g_ph_last = wtime();
         /* residuals of the embedding (tau = 1 by normalization below) */
@@ -10336,18 +9133,9 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             aop_end();
             for (int k = 0; k < nb; k++) { const double *r5 = pr + 5 * (size_t)k; nAty += r5[0]; rd2 += r5[1]; dev2 += r5[2]; cX += r5[3]; xz += r5[4]; }
         }
-        /* the split pairs measured as the problem as read sees them (see nmp above): their products out of the
-         * complementarity, their dual equation into the dual residual (in a fixed order: the pair list) */
         double xz_m = xz, rd2_m = rd2;
-        for (int f = 0; f < nmp; f++) {
-            const BS *s = &S[mp_b[f]]; const int p = mp_p[f], q = mp_q[f];
-            const double ef = 0.5 * ((s->F[p] + s->Z[p]) - (s->F[q] + s->Z[q]));
-            xz_m -= s->X[p] * s->Z[p] + s->X[q] * s->Z[q];
-            rd2_m += ef * ef - s->F[p] * s->F[p] - s->F[q] * s->F[q];
-        }
         rd2_m = fmax(rd2_m, 0.0);
         double bty = ddot_n(m, P->b, y), rg = kap + cX - bty;
-        if (rp0 && it == 0) { memcpy(rp0, rp, sizeof(double) * m); rg0 = rg; }
         double cfx = 0;                            /* c_f' x_f: cX without it is the cone part */
         for (int f = 0; f < nf; f++) {
             rf[f] = S[FV.kb[f]].F[FV.ip[f]];       /* tau c_f - Af' y */
@@ -10355,15 +9143,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             cfx += FV.c[f] * FV.xf[f];
         }
         double mu = (xz + tau * kap) / ndim1;
-        if (it == 0) mu0_ray = mu;
-        if (ENV_ON("BRISK_SCALEDBG")) {
-            double tx = 0, tz = 0;
-            for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; const int n = B->n;
-                if (B->type == BLK_LP) for (int i = 0; i < n; i++) { tx += S[k].X[i]; tz += S[k].Z[i]; }
-                else if (B->type == BLK_SOC) { tx += S[k].X[0]; tz += S[k].Z[0]; }
-                else for (int i = 0; i < n; i++) { tx += S[k].X[i + (size_t)i * n]; tz += S[k].Z[i + (size_t)i * n]; } }
-            printf("   SCALEDBG it %d trX/tau %.3e trZ/tau %.3e ratio %.3e tau %.3e\n", it, tx / tau, tz / tau, tz / fmax(tx, 1e-300), tau);
-        }
         double rpo = 0;
         for (int i = 0; i < m; i++) { double w = rp[i] * P->du[i]; rpo += w * w; }
         rpo = sqrt(rpo);
@@ -10382,10 +9161,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         /* a shifted step whose primal residual came out above twice its prediction (1 - alpha (1 - sigma)) rp: the shifted
          * form's own miss in the primal rows (A(dX) through C^ = (Z + Rd) / tau) dominates there; the original form from now
          * on (option pricing: rp 5.7e-11 -> 3.6e-6 at one shifted step) */
-        static int shift_kill = -1; if (shift_kill < 0) { const char *e = getenv("BRISK_SHIFTKILL"); shift_kill = e ? atoi(e) : 1; }
-        if (shift_kill && it > 0 && shift_prev && !shift_off && rpo > 2.0 * rpo_pred) {
+        if (it > 0 && shift_prev && !shift_off && rpo > 2.0 * rpo_pred) {
             shift_off = 1;
-            if (ENV_ON("BRISK_SHIFTDBG")) printf("     [tau column: the shifted step left rp at %.2e, %.1f times its prediction: original form from here]\n", rpo, rpo / fmax(rpo_pred, 1e-300));
         }
         rpo_it = rpo;
         if (it == 0) { prp0 = rpo; prd0 = rdo; }
@@ -10394,16 +9171,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             if (par->verbose > 1) printf("   HSD: the residuals left the path at iteration %d (primal %.1f, dual %.1f times theta R0)\n",
                                          it, rpo / fmax(pth * prp0, 1e-300), rdo / fmax(pth * prd0, 1e-300));
         }
-        if (ENV_ON("BRISK_BITSDBG")) hsd_bits(P, S, y, tau, kap, it);
-        if (ENV_ON("BRISK_PATHDBG")) printf("     [path it %d theta %.2e  rp/(theta rp0) %.2e  rd/(theta rd0) %.2e  tau %.2e]\n", it, pth,
-                                          rpo / fmax(pth * prp0, 1e-300), rdo / fmax(pth * prd0, 1e-300), tau);
-        const int onpath = !(path_on && offpath);
+        const int onpath = !offpath;
         R->t_dense += wtime() - td;
-        if (strict_gap > 0 && !looseskip_safe) {
-            const int strict = bord_on || R->relgap < strict_gap;
-            soltol = strict ? par->hsd_soltol : soltol_cls;
-            g_looseskip = strict ? 0 : looseskip_cls;
-        }
         double score = res_score(R);
         double drift = INFINITY;
         if (it > 0 && isfinite(po_prev))
@@ -10421,19 +9190,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             printf("%3d %+.8e %+.8e %.2e %.2e %.2e %.2e %.3f %.3f %.3f %7.2f  kap/mu %.1e%s\n",
                    it, po, dob, R->pinf, R->dinf, R->relgap, mu, alpha, alpha, sigma,
                    wtime() - par->t_start, tau * kap / mu, "");
-        dump_xz(P, S, y, it, tau);
-        if (ENV_ON("BRISK_SCOREDBG")) printf("   SCORE it %d score %.3e comp %.3e best %.3e itbest %d t %.4f\n", it, score, R->relcomp, fmin(score, *best_score), score < *best_score ? it : *it_best, wtime() - par->t_start);
-        if (ENV_ON("BRISK_HSDDBG")) {
-            double trX = 0, trZ = 0;
-            for (int k = 0; k < nb; k++) {
-                const Block *B = &P->blk[k];
-                if (B->type == BLK_LP) for (int i = 0; i < B->n; i++) { trX += S[k].X[i]; trZ += S[k].Z[i]; }
-                else if (B->type == BLK_SOC) { trX += S[k].X[0]; trZ += S[k].Z[0]; }
-                else for (int i = 0; i < B->n; i++) { trX += S[k].X[i + (size_t)i * B->n]; trZ += S[k].Z[i + (size_t)i * B->n]; }
-            }
-            printf("     [tau %.3e kap %.3e  trX/tau %.3e trZ/tau %.3e |y|/tau %.3e relcomp %.2e score %.2e]\n", tau, kap, trX / tau, trZ / tau,
-                   sqrt(ddot_n(m, y, y)) / tau, R->relcomp, score);
-        }
         btrack_offer(par, P, S, y, tau, mu, R, it);
         rcand_offer(rc, P, S, y, tau, R, it);
         const int improved_er = score < *best_score;
@@ -10441,10 +9197,10 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * objective through a gap; its copies only when the memory cap leaves room for them, allocated with a check) */
         if (objbest_on && keep_best && g_oc_fits && R->pinf <= 10.0 * ptol && R->dinf <= 10.0 * ptol && fabs(R->relgap) <= 10.0 * ptol && po < oc_po) {
             if (!ocX) {
-                int okm = (ocX = calloc(nb, sizeof(double *))) && (ocZ = calloc(nb, sizeof(double *))) && (ocy = malloc(sizeof(double) * (m + 1)));
+                int okm = (ocX = brisk_try_calloc(nb, sizeof(double *))) && (ocZ = brisk_try_calloc(nb, sizeof(double *))) && (ocy = malloc(sizeof(double) * (m + 1)));
                 for (int k = 0; k < nb && okm; k++) {
                     const size_t len = bsz(&P->blk[k]);
-                    okm = (ocX[k] = malloc(sizeof(double) * (len + 1))) && (ocZ[k] = malloc(sizeof(double) * (len + 1)));
+                    okm = (ocX[k] = brisk_try_malloc(sizeof(double) * (len + 1))) && (ocZ[k] = malloc(sizeof(double) * (len + 1)));
                 }
                 if (!okm) {
                     if (ocX) for (int k = 0; k < nb; k++) free(ocX[k]);
@@ -10465,7 +9221,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         if (score < *best_score) {
             *best_score = score; *it_best = it; *best = *R;
             mu_best_it = mu;
-            kap_best = kap / tau; theta_best = theta / tau; pth_best = pth / tau;
             for (int i = 0; i < m; i++) ybest[i] = y[i] / tau;
             if (keep_best)
                 for (int k = 0; k < nb; k++) {
@@ -10485,7 +9240,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * try to close that difference (thetaG51, b of 6910 ones: primal residual 2.8e-8
          * here, 3.4e-10 as read; six iterations and two failed polishes, 30 of 68 s).
          * BRISK_DSTOP=0 off. */
-        if (dstop_on() && !moving && !drift_seen && keep_best && it > *it_best && dimacs_score(best) <= 0.5 * par->tol) {
+        if (!moving && !drift_seen && keep_best && it > *it_best && dimacs_score(best) <= 0.5 * par->tol) {
             if (par->verbose > 1) printf("   HSD: the best iterate (%d) meets the tolerance in the DIMACS measures (%.1e), stopping\n", *it_best, dimacs_score(best));
             g_dstop = 1; status = 4; g_hsd_why = "the best iterate meets the tolerance in the DIMACS measures"; break;
         }
@@ -10497,18 +9252,24 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * Gram polish (which makes err6 = err5) fixed it. The polish is tried as soon as gap,
          * dinf and pinf allow it, and the run stops only if its verified score meets tol.
          * BRISK_EPOLISH=0 turns it off. */
-        /* (test) fast local convergence: the score fell tenfold in this iteration and is within ten
-         * times the tolerance, so the next iteration is expected to meet it: no probes now */
-        const int fast_conv = epolfast && score_last >= 10.0 * score && score <= 10.0 * par->tol;
-        score_last = score;
-        if (epolish_on && !fast_conv && keep_best && !nf && !bord && !g_has_soc && n_epol < 4 && score > par->tol && R->relcomp > par->tol && !drift_seen &&
-            fmax(R->relgap, R->dinf) <= ptol && R->pinf <= epol_pgate * ptol &&
-            fmax(R->pinf, fmax(R->relgap, R->dinf)) <= 0.5 * epol_last) {
+        /* (8 December 2026; on by default, BRISK_FLOORSIGN=0 turns it off, bits 1, 2, 4 the three parts below) the primal floor's first sign: a step of at least one half, which in
+         * exact arithmetic multiplies the primal residual by 1 - alpha, leaves it no smaller; the directions have lost their
+         * primal accuracy and the projection of the probe is the only remedy left, so the probe's gate on the primal
+         * residual is lifted (control11, SDP: the gap at 2.1e-9 while the primal residual sat at 3.4e-6) */
+        static int floorsign_mode = -1; if (floorsign_mode < 0) { const char *e = getenv("BRISK_FLOORSIGN"); floorsign_mode = e ? atoi(e) : 7; }
+        const int floor_sign = (floorsign_mode & 3) && it >= 1 && it <= 4096 && alpha >= 0.5 && phist[it - 1] > 0 && R->pinf >= phist[it - 1]
+            && *best_score < 1e-4 && fmax(fmax(R->relgap, R->relcomp), R->dinf) < 0.1 * R->pinf;
+        if (floor_sign) n_floorsign++;
+        if (floor_sign && par->verbose > 1) printf("   HSD: the primal residual did not fall on a step of %.3f (%.1e -> %.1e): its floor\n", alpha, phist[it - 1], R->pinf);
+        const int lifted = floor_sign && (floorsign_mode & 1) && R->pinf > epol_pgate * ptol && R->pinf <= 1e4 * ptol && n_lifted < 2;
+        if (epolish_on && keep_best && !nf && !bord && !g_has_soc && score > par->tol && R->relcomp > par->tol && !drift_seen &&
+            fmax(R->relgap, R->dinf) <= ptol && (lifted || (n_epol < 4 && R->pinf <= epol_pgate * ptol &&
+            fmax(R->pinf, fmax(R->relgap, R->dinf)) <= 0.5 * epol_last))) {
             Result Rp = *R;
             double rres = 0;
             const double sp = probe_polish(P, S, tau, y, Sc, a0, dy, &Rp, &rres, par->tol);
-            n_epol++;
-            epol_last = fmax(R->pinf, fmax(R->relgap, R->dinf));
+            if (lifted) n_lifted++;
+            else { n_epol++; epol_last = fmax(R->pinf, fmax(R->relgap, R->dinf)); }
             if (sp <= par->tol && moving) {
                 if (par->verbose > 1 && !drift_seen) printf("   HSD: the probe meets the tolerance but the objective still moves (%.1e per iteration against a gap of %.1e), continuing\n", drift, R->relgap);
                 drift_seen = 1; if (drift_first < 0) drift_first = it;
@@ -10537,9 +9298,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
              * iterate; when the continuation stops at the tolerance, its point is returned. Off (BRISK_DRIFTFB=1 on): the
              * continuation's value is the more accurate one on those files (qap9 4.9e-6 -> 4.2e-8 from the double-double
              * reference), so the fallback trades that accuracy for the time; the owner's decision */
-            static int drift_fb = -1; if (drift_fb < 0) { const char *e = getenv("BRISK_DRIFTFB"); drift_fb = e ? atoi(e) != 0 : 0; }   /* (off: the owner decides; BRISK_DRIFTFB=1 on) */
-            const int held = drift_fb && sp <= par->tol && moving && !fb_drift;
-            if (held || (sp <= fmax(ptol, par->red_acc) && sp < fb_score && sp < *best_score && !moving && !drift_seen)) {   /* (not a point of the drift, but the held one) */
+            if (!lifted && sp <= fmax(ptol, par->red_acc) && sp < fb_score && sp < *best_score && !moving && !drift_seen) {   /* (not a point of the drift) */
                 if (!fbX) {
                     fbX = calloc(nb, sizeof(double *)); fbZ = calloc(nb, sizeof(double *));
                     fby = malloc(sizeof(double) * (m + 1));
@@ -10553,15 +9312,15 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     memcpy(fbX[k], S[k].G, sizeof(double) * len); memcpy(fbZ[k], S[k].Q, sizeof(double) * len);
                 }
                 memcpy(fby, a0, sizeof(double) * m);
-                fb_score = sp; fb_R = Rp; fb_drift = held;
-                if (par->verbose > 1) printf("   HSD: probe candidate %.2e kept as the fallback%s\n", sp, held ? " (the point the drift guard holds back)" : "");
+                fb_score = sp; fb_R = Rp;
+                if (par->verbose > 1) printf("   HSD: probe candidate %.2e kept as the fallback%s\n", sp, "");
             }
             /* 5.5: the Euclidean probe failed although the residuals and the gap are within the
              * tolerance and the score is close: the X-metric correction (the one the end of the solve
              * applies to the best iterate) is tried now, once. On degenerate moment relaxations
              * (Motzkin's form on the sphere, order 20) the run otherwise went on for four iterations
              * to the primal residual floor and then returned this iterate, polished, anyway. */
-            if (xprobe_on && !n_xprobe && sp > par->tol && improved_er && par->polish_x && score <= 10.0 * par->tol
+            if (!n_xprobe && sp > par->tol && improved_er && par->polish_x && score <= 10.0 * par->tol
                 && fmax(R->pinf, fmax(R->relgap, R->dinf)) <= par->tol
                 && R->relgap <= xprobe_gap * par->tol        /* (the correction brings the complementarity down to the gap, not below it) */
                 && fabs(Rp.err[4]) <= par->tol && fabs(Rp.err[3]) <= par->tol) {   /* (Z = C - A'y at this y passes: only X needs the correction, and the X-metric one does not touch y) */
@@ -10604,7 +9363,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * have fallen by four more. A user's relaxation with a block of order 473: stop at
          * iteration 33 with 1e-10 instead of six more iterations at steps below 0.3.
          * BRISK_NORPROBE turns it off. */
-        if (rprobe_on && par->polish_r && rc && rc->have && rc->it == it && keep_best && !nf && !bord && !g_has_soc && n_rprobe < 2 && score > par->tol && !drift_seen) {
+        if (par->polish_r && rc && rc->have && rc->it == it && keep_best && !nf && !bord && !g_has_soc && n_rprobe < 2 && score > par->tol && !drift_seen) {
             const double rs = fmax(R->dinf, fabs(R->relcomp));
             if (rs <= 0.5 * par->tol && rs <= 0.25 * rprobe_last && R->pinf >= 4.0 * pinf_lo) {
                 n_rprobe++; rprobe_last = rs;
@@ -10634,8 +9393,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         /* from the fourth iteration. 18-19 October 2026: from the first one was tried (the adversarial set's random
          * infeasible SDPs 4 -> 1-3 iterations), but on Mittelmann's e_moment_quadknap_17_100 the test fired at
          * iteration 1 on the presolved problem with an X that is no ray of the data as read: a false "dual
-         * infeasible". BRISK_CERTIT=k: from iteration k + 1 (test). */
-        static int certit = -1; if (certit < 0) { const char *e = getenv("BRISK_CERTIT"); certit = e ? atoi(e) : 3; }
+         * infeasible". */
+        static const int certit = 3;   /* the infeasibility certificates are tested after this iteration */
         if (it > certit && !par->known_feasible) {
             /* certificates need tau small against kappa: near a normal optimum (tau ~ 1)
              * the ratio tests alone can fire on badly scaled data */
@@ -10663,7 +9422,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 status = 4; g_hsd_why = "collapsed or creeping steps"; break;
             }
         }
-        if (crawl_on && small_steps >= 3 && *best_score < 100.0 * ptol && *best_score > ptol &&
+        if (small_steps >= 3 && *best_score < 100.0 * ptol && *best_score > ptol &&
             it > *it_best && score >= 0.7 * *best_score) {
             if (par->verbose > 1) printf("   HSD: crawl near the target (best %.1e at iteration %d), stopping\n", *best_score, *it_best);
             status = 4; g_hsd_why = "crawl near the target"; break;
@@ -10676,31 +9435,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
              * solves, no loose checks, no correctors): the collapse at mu ~ 1e-8 is a lost
              * direction, and which iteration it hits depends on rounding (TSSOS case6468:
              * collapsed at iteration 43 with pinf 6e-6 in one build, fine to 1e-8 in another) */
-            if (!rescued && keep_best && *best_score > par->tol && getenv("BRISK_RESCUE")) {   /* opt-in: did not help on TSSOS case6468 (collapsed again from the restored point) */
-                rescued = 1;
-                if (par->verbose > 1) printf("   HSD: collapsed step (primal residual %.1e against %.1e): back to iteration %d with safe settings\n", R->pinf, best->pinf, *it_best);
-                int bad = 0;
-                for (int k = 0; k < nb; k++) {
-                    const Block *B = &P->blk[k];
-                    BS *s = &S[k];
-                    const size_t len = bsz(B);
-                    memcpy(s->X, s->Xb, sizeof(double) * len); memcpy(s->Z, s->Zb, sizeof(double) * len);
-                    if (B->type != BLK_SDP) { memcpy(s->LX, s->X, sizeof(double) * len); memcpy(s->LZ, s->Z, sizeof(double) * len); }
-                    else {
-                        memcpy(s->LX, s->X, sizeof(double) * len); memcpy(s->LZ, s->Z, sizeof(double) * len);
-                        if (chol_lower(B->n, s->LX) || chol_lower(B->n, s->LZ)) bad = 1;
-                    }
-                    s->stepped[0] = s->stepped[1] = 0;
-                }
-                if (!bad) {
-                    for (int k = 0; k < nb; k++) S[k].zon = 0;      /* the dense factors were just made */
-                    for (int i = 0; i < m; i++) y[i] = ybest[i];
-                    tau = 1.0; kap = kap_best; theta = theta_best; pth = pth_best; offpath = 0;
-                    g_looseskip = 0; looseskip_safe = 1; soltol = par->hsd_soltol;
-                    kfix = -1; tiny_steps = 0; stall = 0;
-                    continue;
-                }
-            }
             if (par->verbose > 1) printf("   HSD: collapsed step (primal residual %.1e against %.1e), stopping\n", R->pinf, best->pinf);
             status = 4; g_hsd_why = "collapsed step"; break;
         }
@@ -10721,7 +9455,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * Large AC-OPF (TSSOS case6468: the objective moves 42 -> 149 over 60 iterations at
          * alpha 0.1-0.4, as MOSEK's does) stopped at iteration 27 with 8e-5. Bounded by
          * 6 hsd_stall iterations after the last score progress. */
-        if (steady_on && onpath && it >= 8 && it < 4096 && ihist[it - 8] > 0 && ihist[it] < 0.9 * ihist[it - 8] &&
+        if (onpath && it >= 8 && it < 4096 && ihist[it - 8] > 0 && ihist[it] < 0.9 * ihist[it - 8] &&
             mhist[it] < 0.5 * mhist[it - 8] && it - it_sprog < 6 * par->hsd_stall && it > it_prog) it_prog = it;
         if (it - it_prog >= par->stall_win && *best_score < 1e-6) { status = 4; g_hsd_why = "no progress near the accuracy floor"; break; }
         /* no better iterate for hsd_stall iterations: give up, unless mu keeps falling fast
@@ -10732,7 +9466,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * best at iteration 26 with the complementarity at 2e-3, then 23 iterations while mu fell 1e6 times and the
          * primal residual rose from 5e-6 to 20, stopped by a collapsed step; the best iterate returned either way) */
         const int mu_falls = *best_score > 1e-5 && mu < 1e-1 * mu_at_best && it - it_prog < 5 * par->hsd_stall
-            && (ENV_ON("BRISK_STALLRES_OLD") || fmax(R->pinf, R->dinf) <= fmax(*best_score, 100.0 * fmax(best->pinf, best->dinf)));
+            && fmax(R->pinf, R->dinf) <= fmax(*best_score, 100.0 * fmax(best->pinf, best->dinf));
         if (it - it_prog >= par->hsd_stall && !mu_falls) {
             if (par->verbose > 1 && *best_score > 1e-5 && mu < 1e-1 * mu_at_best && it - it_prog < 5 * par->hsd_stall)
                 printf("   HSD: no better iterate for %d iterations, the residuals %.1e far above the best iterate's %.1e, stopping\n",
@@ -10752,10 +9486,14 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         /* primal floor (4.20): the primal residual dominates the score by 10x, has not fallen
          * in 4 iterations and the best iterate is 4 old: the directions no longer reduce it
          * (roa_univar_d16_I: pinf 3.5e-6 .. 4.4e-6 for 14 iterations while mu fell 1e4x) */
-        if (g_pfloor && it >= 8 && it < 4096 && *best_score < 1e-4 && it - *it_best >= 4 && phist[it - 4] > 0 &&
+        int floor_stop = 0, bd_stop = 0;
+        if ((floorsign_mode & 2) && floor_sign && n_floorsign >= 2) {
+            if (par->verbose > 1) printf("   HSD: primal residual floor (%.1e, its second sign), stopping\n", R->pinf);
+            floor_stop = 1;
+        } else if (it >= 8 && it < 4096 && *best_score < 1e-4 && it - *it_best >= 4 && phist[it - 4] > 0 &&
             R->pinf >= 0.9 * phist[it - 4] && fmax(fmax(R->relgap, R->relcomp), R->dinf) < 0.1 * R->pinf) {
             if (par->verbose > 1) printf("   HSD: primal residual floor (%.1e), stopping\n", R->pinf);
-            status = 4; g_hsd_why = "primal residual floor"; break;
+            floor_stop = 1;
         }
         /* primal breakdown at the accuracy floor: mu has reached the rounding level and the
          * primal residual, after falling below 1e-6, jumps 100x above its lowest value (or 10x
@@ -10776,22 +9514,54 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
          * stopping at 45 would have lost 0.3-0.6 of it). And only once the residual itself is
          * above the reduced-accuracy level 1e-6: a jump from 1e-15 to 2.6e-8 is no breakdown
          * (beamSelfWeight_3_msos_ad: stopping there returned 9.1e-9 instead of 2.9e-9). */
-        if (g_brkdn && it >= 8 && it < 4096 && mu < 1e-13) {
+        if (it >= 8 && it < 4096 && mu < 1e-13) {
             double pmin = INFINITY;
             int imin = -1;
             for (int j = 0; j < it; j++) if (phist[j] > 0 && phist[j] < pmin) { pmin = phist[j]; imin = j; }
             if (pmin < 1e-6 && imin >= 0 && ghist[imin] < 1e-7 && it - *it_best >= 2 && R->pinf > 1e-6 && (R->pinf > 100.0 * pmin || (R->pinf > 10.0 * pmin && phist[it - 1] > 10.0 * pmin))) {
                 if (par->verbose > 1) printf("   HSD: primal breakdown at the accuracy floor (residual %.1e against %.1e at iteration %d, mu %.1e), stopping\n",
                                              R->pinf, pmin, imin, mu);
-                status = 4; g_hsd_why = "primal breakdown at the accuracy floor"; break;
+                bd_stop = 1;
             }
+        }
+        if (floor_stop || bd_stop) {
+            /* (8 December 2026; BRISK_FLOORSIGN bit 4) at the primal floor the directions no longer reduce the
+             * primal residual, while the gap and the dual residual still fall; the projection onto A(X) = b repairs the
+             * primal residual but not the gap. The best-scored iterate is chosen by a score that the primal residual
+             * dominates, so it is an older iterate with a larger gap and a less settled objective (control8, SDP, with
+             * another rounding of the Schur factor: iteration 23, gap 1.3e-8, returned; iterations 24-27 had gaps of
+             * 5e-10 to 8e-10). The probe is run on the last iterate, whatever the drift guard held: the run stops here
+             * either way, and this iterate's objective is the most settled one */
+            if ((floorsign_mode & 4) && epolish_on && keep_best && !nf && !bord && !g_has_soc && score > par->tol
+                && fmax(R->relgap, R->dinf) <= ptol && R->pinf <= 1e-4) {
+                Result Rp = *R; double rres = 0;
+                g_probe_atstop = 1;   /* (the run stops here either way: the probe's step cap, about one iteration's work, has no purpose) */
+                const double sp = probe_polish(P, S, tau, y, Sc, a0, dy, &Rp, &rres, par->tol);
+                g_probe_atstop = 0;
+                if (par->verbose > 1) printf("   HSD: polish probe at the primal floor or breakdown (iteration %d): score %.2e -> %.2e (pinf %.1e dinf %.1e gap %.1e comp %.1e)\n",
+                                             it, score, sp, Rp.pinf, Rp.dinf, Rp.relgap, Rp.relcomp);
+                if (sp <= par->tol) {
+                    g_epol_R = Rp;
+                    *best_score = score; *it_best = it; *best = *R;
+                    memcpy(ybest, a0, sizeof(double) * m);
+                    for (int k = 0; k < nb; k++) {
+                        const size_t len = bsz(&P->blk[k]);
+                        PAR_LEN_FOR(len, S[k].Xb[i] = S[k].X[i] / tau; S[k].Zb[i] = S[k].Z[i] / tau;);
+                    }
+                    g_epol_stop = 1;
+                    status = 0; break;
+                }
+                /* (not kept as a fallback when it misses the tolerance: its score is a polished one, the best
+                 * iterate's is not, and polished the best iterate may do better: case1354_pegase, SDP, best iterate
+                 * 3.4e-6 polished to 8.7e-9, this probe 3.9e-8) */
+            }
+            status = 4; g_hsd_why = floor_stop ? "primal residual floor" : "primal breakdown at the accuracy floor"; break;
         }
 
         if (use_pat) {
             const double dev = sqrt(dev2);
             if (dev > 1e-10 * (1.0 + theta * r0norm) && dev > 1e-12) {
                 /* re-base: R0 <- true residual (dense: it contains Z), products go dense */
-                if (rp0) { memcpy(rp0, rp, sizeof(double) * m); rg0 = rg; }
                 theta = 1.0; r0norm = sqrt(rd2); nrebase++; use_pat = 0;
                 for (int k = 0; k < nb; k++) {
                     const Block *B = &P->blk[k];
@@ -10818,19 +9588,16 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
              * 1e-3: there M is factored in single precision anyway and the direction needs a few digits
              * only (from 1e-3 on, a user's ball (5,5) took 9 iterations instead of 5). The products run
              * at 62-64 GF/s a thread against 37 (box (4,8): assembly 16.2 -> 10.8 s with the symmetric
-             * gather, which the single-precision products always take). BRISK_ASMF=0 off,
-             * BRISK_ASMFTHR the threshold. */
+             * gather, which the single-precision products always take). asmf_thr: the threshold. */
             /* 5.12: the factor in double precision once the residuals and the gap are all below 1e-6
              * (the last iteration or two): the single-precision factor with PCG to the requested
              * tolerance gave a direction that raised the primal residual from 3e-8 to 7e-6 where the
              * PCG statistics had not yet switched to double (a generated ball (5,7): 5 -> 7 iterations
-             * after the row products of the first iterations changed in the last bits). BRISK_FLLATE
-             * the threshold (0: off). */
-            { static double fl_late = -1; if (fl_late < 0) { const char *e = getenv("BRISK_FLLATE"); fl_late = e ? atof(e) : 1e-6; }
+             * after the row products of the first iterations changed in the last bits). fl_late: the threshold. */
+            { static const double fl_late = 1e-6;
               if (Sc->allow_float && !Sc->want_double && fmax(R->pinf, fmax(R->dinf, R->relgap)) < fl_late) Sc->want_double = 1; }
-            { extern int g_asmsp; static int asmf_env = -1; static double asmf_thr = 1e-3;
-              if (asmf_env < 0) { const char *e0 = getenv("BRISK_ASMF"); asmf_env = e0 ? atoi(e0) : 1; const char *e = getenv("BRISK_ASMFTHR"); if (e) asmf_thr = atof(e); }
-              g_asmsp = asmf_env && Sc->allow_float && !Sc->want_double && !Sc->SC && !Sc->E
+            { extern int g_asmsp; static const double asmf_thr = 1e-3;   /* the row products in single precision while the errors are above this */
+              g_asmsp = Sc->allow_float && !Sc->want_double && !Sc->SC && !Sc->E
                         && fmax(R->pinf, fmax(R->dinf, R->relgap)) > asmf_thr;
               extern int g_ntsp; g_ntsp = g_asmsp; }
         asm_again: ;
@@ -10846,18 +9613,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 }
             }
             if (bord_on) { memset(bD, 0, sizeof(double) * nbord); g_bpf = bpf; g_bpB = &P->blk[BV.kb[0]]; g_bD = bD; }
-            static int asmdbg = -1; if (asmdbg < 0) asmdbg = getenv("BRISK_SOLDBG") != NULL;
-            g_asmdbg = asmdbg;
-            if (asmdbg && nthreads() <= 1)
-            for (int k = 0; k < nb; k++) {
-                BS vtmp;
-                const double ta0 = asmdbg ? wtime() : 0;
-                if (P->blk[k].type == BLK_LP) schur_lp(&P->blk[k], &S[k], m, Ma);
-                else if (P->blk[k].type == BLK_SOC) schur_soc(&P->blk[k], &S[k], m, Ma);
-                else schur_sdp(&P->blk[k], nt_view(&S[k], &vtmp, Zv[k] != NULL), m, Ma);
-                if (asmdbg) { const Block *Bk = &P->blk[k]; g_asm[Bk->type == BLK_LP ? 0 : Bk->lowrank ? 1 : Bk->dict ? 2 : 3] += wtime() - ta0; }
-            }
-            else schur_assemble_all(P, S, Sc, Zv, m, Ma);
+            schur_assemble_all(P, S, Sc, Zv, m, Ma);
             if (bord_on) {
                 g_bpf = NULL; g_bpB = NULL; g_bD = NULL;
                 for (int f = 0; f < nbord; f++) Sc->bE[f] = bD[f] > 1e-300 ? 1.0 / bD[f] : 1e300;
@@ -10866,10 +9622,9 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             schur_asm_end(Sc);
             /* 5.12: the Schur solves' products with M from the blocks when that is cheaper than
              * reading M: sum n_b^3 < 1.5 m^2 (4 sum n^3 flops against 4 m^2 bytes: the products of order
-             * 792 ran at 70 GF/s, M was read at 41 GB/s; BRISK_MVFREE=0 off, 1 always, BRISK_MVFRATIO) */
-            { static int mvf_env = -2; if (mvf_env == -2) { const char *e = getenv("BRISK_MVFREE"); mvf_env = e ? atoi(e) : -1; }
-              static double mvf_ratio = -1; if (mvf_ratio < 0) { const char *e = getenv("BRISK_MVFRATIO"); mvf_ratio = e ? atof(e) : 1.5; }
-              if (mvf_env != 0 && !Sc->SC && !Sc->E && !bord_on && !(nf && fmode == 1) && !g_has_soc) {
+             * 792 ran at 70 GF/s, M was read at 41 GB/s) */
+            { static const double mvf_ratio = 1.5;   /* the products from the blocks when their work is below this many m^2 */
+              if (!Sc->SC && !Sc->E && !bord_on && !(nf && fmode == 1) && !g_has_soc) {
                   double cub = 0, dat = 0;
                   for (int k = 0; k < nb; k++) {
                       const Block *Bk = &P->blk[k]; const double nk = Bk->n;
@@ -10884,28 +9639,11 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                           dat += 32.0 * (Bk->type == BLK_SDP ? Bk->A[t].ef : Bk->A[t].nnz);
                       }
                   }
-                  static int mvf_dat = -1; if (mvf_dat < 0) { const char *e = getenv("BRISK_MVFDATA"); mvf_dat = e ? atoi(e) : 1; }
-                  if (mvf_env == 1 || cub + (mvf_dat ? 0.43 * dat : 0.0) < mvf_ratio * (double)m * m) mvfree_take(Sc, P, S, Zv);
+                  if (cub + 0.43 * dat < mvf_ratio * (double)m * m) mvfree_take(Sc, P, S, Zv);
               } }
-            {   /* (test) BRISK_DUMPW=k: the scaling matrices of the assemblies from iteration k on, to BRISK_DUMPDIR */
-                static int dw = -2; if (dw == -2) { const char *e = getenv("BRISK_DUMPW"); dw = e ? atoi(e) : -1; }
-                if (dw >= 0 && it >= dw) {
-                    const char *dir = getenv("BRISK_DUMPDIR"); char fn[512];
-                    for (int k = 0; k < nb; k++) {
-                        const Block *Bk = &P->blk[k];
-                        const size_t len = Bk->type != BLK_SDP ? (size_t)Bk->n : (size_t)Bk->n * Bk->n;
-                        snprintf(fn, sizeof fn, "%s/W_%d_%d.bin", dir ? dir : ".", it, k);
-                        FILE *fw = fopen(fn, "wb");
-                        if (fw) { fwrite(Zv[k] ? S[k].Zi : S[k].X, sizeof(double), len, fw); if (!Zv[k]) fwrite(S[k].Zi, sizeof(double), len, fw); fclose(fw); }
-                    }
-                    printf("   [dumped the scaling matrices of iteration %d]\n", it);
-                }
-            }
         }
         R->t_schur += wtime() - tsch;
         double tc = wtime();
-        static int itseg = -1; if (itseg < 0) itseg = getenv("BRISK_ITSEG") != NULL;   /* (diagnosis: the iteration's assembly and factorization times) */
-        if (itseg) printf("     [it %d: assembly %.3f s]\n", it, tc - tsch);
         t_fact_it = wtime() - tsch;
         if (nf && fmode == 3 && !Sc->SC && !Sc->E) {
             if (free_factor_aug(P, Sc, &FV)) { status = 4; g_hsd_why = "factorization of the free-variable system failed"; break; }
@@ -10934,60 +9672,22 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                  * positive definiteness to the solves' errors: M is factored again in double precision, from then on,
                  * and the free-variable system tried again before the embedding gives up. The k-means relaxation
                  * (SDP, 120 points, image form): the failure at iteration 10 after a single-precision factor with
-                 * smallest pivot 6.3e-6. BRISK_FREEDBL=0: the embedding stops as before */
-                static int fdbl = -1; if (fdbl < 0) { const char *e = getenv("BRISK_FREEDBL"); fdbl = !(e && atoi(e) == 0); }
+                 * smallest pivot 6.3e-6 */
                 int again = 0;
-                if (fdbl && Sc->is_float) {
+                if (Sc->is_float) {
                     Sc->want_double = 1;
                     if (par->verbose > 1) printf("   HSD: the free-variable system failed on the single-precision factor: M factored in double precision\n");
                     again = !schur_factor(Sc) && !free_factor(P, Sc, &FV);
                 }
                 if (!again) { status = 4; g_hsd_why = "factorization of the free-variable system failed"; break; }
             }
-            { static int qrm = -1; if (qrm < 0) { const char *e = getenv("BRISK_HSDQR"); qrm = e ? atoi(e) : 0; }
-              if (qrm && !nf && (qrm >= 2 || nref_fail > 0)) hsd_qr_factor(P, S, Sc, Zv); }
         }
-        R->t_chol += wtime() - tc; if (itseg) printf("     [it %d: factorization %.3f s, shift %.1e]\n", it, wtime() - tc, Sc->reg);
+        R->t_chol += wtime() - tc;
         t_fact_it = wtime() - tsch;
-        if (getenv("BRISK_SOLVEBENCH") && it == 1) {
-            SChol *F = bord_on ? BV.KS : Sc->SC;
-            if (F) {
-                const int n = bord_on ? m + BV.nf : m;
-                double *b = malloc(sizeof(double) * (n + 1)), *wk = malloc(sizeof(double) * (n + 1)), *y2 = malloc(sizeof(double) * (n + 1));
-                for (int i = 0; i < n; i++) b[i] = 1.0 / (1 + i % 7);
-                double t0 = wtime();
-                for (int r = 0; r < 10; r++) schol_solve(F, b, wk);
-                double ts = (wtime() - t0) / 10;
-                t0 = wtime();
-                for (int r = 0; r < 10; r++) schol_mv(Sc->SC, b, y2);
-                double tm = (wtime() - t0) / 10;
-                double *B3 = malloc(sizeof(double) * 3 * (n + 1)), *W3 = malloc(sizeof(double) * 3 * (n + 1));
-                for (int i = 0; i < 3 * n; i++) B3[i] = 1.0 / (1 + i % 5);
-                t0 = wtime();
-                for (int r = 0; r < 10; r++) schol_solve_many(F, B3, 3, W3);
-                double t3 = (wtime() - t0) / 10;
-                t0 = wtime();
-                for (int r = 0; r < 10; r++) { schol_solve2(F, B3, B3 + n, W3); schol_solve(F, B3 + 2 * n, wk); }
-                double t21 = (wtime() - t0) / 10;
-                printf("   [solve bench: 3 rhs: solve_many %.1f ms, solve2+solve %.1f ms, 3 x solve %.1f ms]\n", 1e3 * t3, 1e3 * t21, 3e3 * ts);
-                free(B3); free(W3);
-                const double gb = 2.0 * 8.0 * (double)schol_pansz(F) / 1e9;
-                printf("   [solve bench: n %d, panels %.3g entries, nnz(L) %.3g: solve %.1f ms (%.2f GB/s over the panels), M*x %.1f ms, %d supernodes]\n",
-                       n, (double)schol_pansz(F), (double)schol_nnz(F), 1e3 * ts, gb / ts, 1e3 * tm, schol_nsuper(F));
-                free(b); free(wk); free(y2);
-            }
-        }
-
         { double _t = wtime(); g_ph[1] += _t - g_ph_last; g_ph_last = _t; }
         /* ---- pieces: a0 = A(Zi), h_d = A(sym(Zi Rd X)), h_c = A(sym(Zi C X)) */
         td = wtime();
         shc.on = nf ? 0 : shift_env == 2 ? 1 : (shift_env == 1 && shift_next); shc.tau = tau; shc.theta = theta; shc.pk = pk;
-        {   /* experiment (BRISK_TAUFREEZE=g): tau kept (dtau = 0) once the relative gap is below g. Near the end the
-             * embedding's solutions form a ray, tau is a normalization only, and the Newton direction's tau component
-             * (scaling y, Z and tau one way and X the other) reopens the gap (ISSUES 84) */
-            static double tfz = -1; if (tfz < 0) { const char *e = getenv("BRISK_TAUFREEZE"); tfz = e ? atof(e) : 0.0; }
-            shc.tauf = (tfz > 0 && it > 0 && R->relgap < tfz) ? 0.0 : 1.0;
-        }
         memset(a0, 0, sizeof(double) * m);
         memset(hd, 0, sizeof(double) * m);
         memset(hc, 0, sizeof(double) * m);
@@ -11031,9 +9731,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         for (int k = 0; k < nb; k++) { cZi += prp3[3 * (size_t)k]; hcRd += prp3[3 * (size_t)k + 1]; hcC += prp3[3 * (size_t)k + 2]; }
         double rgs = rg, cXs = cX;      /* the gap row's right-hand side and <C, X> of the tau column */
         hcC0 = hcC;
-        const double hcRd_o = hcRd, hcC_o = hcC;   /* (diagnostic BRISK_TAUBOTH: the original form's scalars) */
-        double *hc_o = NULL;
-        if (shc.on && ENV_ON("BRISK_TAUBOTH")) { hc_o = malloc(sizeof(double) * (m + 1)); memcpy(hc_o, hc, sizeof(double) * m); }
         if (shc.on) {
             /* G = H(Rd) from the pieces; with Rd' = theta R0 on the pattern route (the model the
              * directions use) and a copy of Rd otherwise (the correctors reuse F as a work array) */
@@ -11094,36 +9791,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         if (nf) free_solve(P, Sc, &FV, rhs, rf, u0, ufa);
         else if (!par->hsd_batch) schur_solve(Sc, rhs, u0, 1e-7);
         R->t_chol += wtime() - tc;
-        double dtau_a = shc.tauf * ((shc.on ? rgs - cXs - hcRd - ddot_n(m, bmh, u0) : rg - (cX - cfx) - hcRd - ddot_n(m, P->b, u0) + ddot_n(m, hc, u0)) - kap
+        double dtau_a = ((shc.on ? rgs - cXs - hcRd - ddot_n(m, bmh, u0) : rg - (cX - cfx) - hcRd - ddot_n(m, P->b, u0) + ddot_n(m, hc, u0)) - kap
                          + (nf ? ddot_n(nf, FV.c, ufa) : 0.0)) / denom;
-        if (hc_o) {   /* diagnostic: the predictor's dtau in the original form at this iterate */
-            double *rh = malloc(sizeof(double) * (m + 1)), *vo = malloc(sizeof(double) * (m + 1));
-            for (int i = 0; i < m; i++) rh[i] = P->b[i] + hc_o[i];
-            schur_solve(Sc, rh, vo, soltol);
-            const double den_o = ddot_n(m, P->b, vo) + hcC_o - ddot_n(m, hc_o, vo) + kap / tau;
-            const double num_o = rg - cX - hcRd_o - ddot_n(m, P->b, u0) + ddot_n(m, hc_o, u0) - kap;
-            const double num_s = rgs - cXs - hcRd - ddot_n(m, bmh, u0) - kap;
-            printf("     [tau both it %d: shifted dtau %.6e (num %.3e den %.3e; bmh'u0 %.3e bmh'v %.3e hcC %.3e)  original dtau %.6e (num %.3e den %.3e; b'v %.3e hcC %.3e hc'v %.3e)]\n",
-                   it, dtau_a, num_s, denom, ddot_n(m, bmh, u0), ddot_n(m, bmh, v), hcC, num_o / den_o, num_o, den_o, ddot_n(m, P->b, vo), hcC_o, ddot_n(m, hc_o, vo));
-            free(rh); free(vo); free(hc_o); hc_o = NULL;
-        }
-        if (shc.on && !nf && ENV_ON("BRISK_TAUDWR")) {
-            /* the scalars of the shifted tau equation with the dual-weighted residual correction: the error of w'x for a
-             * computed solve x of M x = r is z'(r - M x), z = M^-1 w, to first order (w = bmh here) */
-            double *z = malloc(sizeof(double) * (m + 1)), *rr = malloc(sizeof(double) * (m + 1));
-            schur_solve(Sc, bmh, z, soltol);
-            for (int i = 0; i < m; i++) rr[i] = P->b[i] + hc[i];
-            schur_mv(Sc, -1.0, v, 1.0, rr);
-            const double cv = ddot_n(m, z, rr);
-            for (int i = 0; i < m; i++) rr[i] = tau * P->b[i] + hd[i];
-            schur_mv(Sc, -1.0, u0, 1.0, rr);
-            const double cu = ddot_n(m, z, rr);
-            const double bv = ddot_n(m, bmh, v), bu = ddot_n(m, bmh, u0);
-            const double den_c = bv + cv + hcC + kap / tau, num_c = rgs - cXs - hcRd - (bu + cu) - kap;
-            printf("     [tau dwr it %d: dtau %.6e -> %.6e (den %.3e -> %.3e, bmh'v %.3e + %.3e; bmh'u0 %.3e + %.3e)]\n",
-                   it, dtau_a, num_c / den_c, denom, den_c, bv, cv, bu, cu);
-            free(z); free(rr);
-        }
         double dkap_a = -kap - (kap / tau) * dtau_a;
         td = wtime();
         for (int i = 0; i < m; i++) dy[i] = u0[i] + dtau_a * v[i];
@@ -11142,7 +9811,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             else if (B->type == BLK_SOC) soc_H(s, n, s->dZ, s->G, s->stmp);
             else if (pk[k]) { prod_pat(&hp[k], n, s, s->dZ, RX, s->G); symmetrize(n, s->G); }
             else { prod_zi(n, s, s->dZ, RX, s->G); symmetrize(n, s->G); }
-            if (shc.on) shift_post(&shc, s, len, dtau_a, 1.0, s->G, s->dZ);
             PAR_LEN_FOR(len, s->dX[i] = -s->G[i] - s->X[i];);
         });
         if (nf) {
@@ -11168,30 +9836,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             for (int k = 0; k < nb; k++) xza += px[k];
         }
         double mua = (xza + (tau + aa * dtau_a) * (kap + aa * dkap_a)) / ndim1;
-        if (ENV_ON("BRISK_HSDDBG")) {
-            /* centrality: spectrum of L_X' Z L_X / mu over the SDP blocks */
-            double lmn = 1e300, lmx = 0;
-            for (int k = 0; k < nb; k++) {
-                const Block *B = &P->blk[k];
-                BS *s = &S[k];
-                int n = B->n;
-                if (B->type == BLK_LP) { for (int i = 0; i < n; i++) { if (s->fm && s->fm[i]) continue; double w = s->X[i] * s->Z[i] / mu; lmn = fmin(lmn, w); lmx = fmax(lmx, w); } continue; }
-                if (B->type == BLK_SOC) { const double l0 = s->lam[0], lb = soc_nb(n, s->lam); lmn = fmin(lmn, (l0 - lb) * (l0 - lb) / mu); lmx = fmax(lmx, (l0 + lb) * (l0 + lb) / mu); continue; }
-                double *T = malloc(sizeof(double) * n * n), *ev = malloc(sizeof(double) * n);
-                memcpy(T, s->Z, sizeof(double) * n * n);
-                BL(dtrmm_)("L", "L", "T", "N", &n, &n, &DONE, s->LX, &n, T, &n);
-                BL(dtrmm_)("R", "L", "N", "N", &n, &n, &DONE, s->LX, &n, T, &n);
-                int lw = 3 * n + 1, info; double *wk = malloc(sizeof(double) * lw);
-                BL(dsyev_)("N", "L", &n, T, &n, ev, wk, &lw, &info);
-                for (int i = 0; i < n; i++) { lmn = fmin(lmn, ev[i] / mu); lmx = fmax(lmx, ev[i] / mu); }
-                free(T); free(ev); free(wk);
-            }
-            printf("     [centrality: lambda(XZ)/mu in [%.2e, %.2e], tau kap/mu %.2f; affine aX %.3f aZ %.3f -> %.3f, sigma_m %.3f]\n",
-                   lmn, lmx, tau * kap / mu, aaX, aaZ, aa, pow(fmax(mua / mu, 0.0), 3.0));
-        }
         double expon = R->relgap > 1e-6 ? fmax(1.0, 3.0 * aa * aa) : 3.0;
-        { static double hexp = -2; if (hexp < -1) { const char *e = getenv("BRISK_HSDEXP"); hexp = e ? atof(e) : -1; } if (hexp > 0) expon = hexp; }   /* (test) */
-        { static int g0i = 0; if (!g0i) { const char *e = getenv("BRISK_HSDG0"); if (e) g_hsdg0 = atof(e); g0i = 1; } }
         double sig_m = fmin(1.0, pow(fmax(mua / mu, 0.0), expon));
 
         /* the sigma search on the family d0 + sigma (d1 - d0) at hand: the candidate with the largest predicted
@@ -11218,9 +9863,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             R->t_step += wtime() - tst; \
             if (dt_ < 0) am_ = fmin(am_, -tau / dt_); \
             if (dk_ < 0) am_ = fmin(am_, -kap / dk_); \
-            if (ENV_ON("BRISK_HSDDBG")) \
-                printf("     [sigma %.3g: aX %.3f aZ %.3f atau %.3g akap %.3g -> %.3f]\n", sg_, amX_, amZ_, \
-                       dt_ < 0 ? -tau / dt_ : 1e30, dk_ < 0 ? -kap / dk_ : 1e30, am_); \
             double gam_ = g_hsdg0 + (par->gamma_max - g_hsdg0) * fmin(1.0, am_); \
             double al_ = fmin(1.0, gam_ * am_); \
             double merit_ = al_ * (1.0 - sg_);                     /* predicted mu reduction */ \
@@ -11229,26 +9871,23 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
         /* experimental (BRISK_HSDHOC = k): the second-order term re-evaluated k times at the combined
          * direction of the Mehrotra sigma (a fixed-point iteration on the complementarity equation
          * with the factorization at hand) */
-        int hoc_on = 0, hoc_kept = 0;   /* passes allowed in this iteration; passes kept */
+        int hoc_kept = 0;   /* passes kept */
         double cQ = 0, tk2 = 0, n0 = 0, n1 = 0, dt0 = 0, dt1 = 0, dk0 = 0, dk1 = 0;
-        static int nhoc_env = -2; static double hoc_theta = 0.9, hoc_theta1 = 0.9, hoc_amin = 0;
-        if (nhoc_env < -1) { const char *e1 = getenv("BRISK_HSDHOCT1"); if (e1) hoc_theta1 = atof(e1); }
-        if (nhoc_env < -1) { const char *eh = getenv("BRISK_HSDHOC"); nhoc_env = eh ? atoi(eh) : -1; const char *et = getenv("BRISK_HSDHOCT"); if (et) hoc_theta = atof(et); const char *ek = getenv("BRISK_HSDHOCA"); if (ek) hoc_amin = atof(ek); }
-        static int hoc_fmax = -1; if (hoc_fmax < 0) { const char *ef = getenv("BRISK_HSDHOCF"); hoc_fmax = ef ? atoi(ef) : 3; }
+        static const double hoc_theta = 0.9, hoc_theta1 = 0.9, hoc_amin = 0;   /* the passes' contraction tests (later, first) and the least predictor step */
+        static const int hoc_fmax = 3;   /* the iterations of failed passes after which they are given up */
         /* the passes (and the long step) are given up for the rest of the solve after hoc_fmax iterations in which
          * they predicted less than the first direction: the fixed point is not the better direction on this problem */
-        const int nhoc_max = hoc_nfail >= hoc_fmax ? 0 : nhoc_env >= 0 ? nhoc_env : par->hsd_hoc;
+        const int nhoc_max = hoc_nfail >= hoc_fmax ? 0 : par->hsd_hoc;
         /* the passes and the long step only after a predictor that went at least hoc_amin of the way to the boundary */
-        static double hoc_end = -1; if (hoc_end < 0) { const char *ee = getenv("BRISK_HSDHOCEND"); hoc_end = ee ? atof(ee) : 100.0; }
+        static const double hoc_end = 100.0;   /* the passes not within this factor of the tolerance */
         /* not within a factor 100 of the tolerance: a problem that arrives there step by step (not in one
          * superlinear step) is ill-conditioned, and the standard step settles better at its accuracy floor
          * (12 fragile problems x 12 perturbations: 82 OPTIMAL with this rule, 75 without, 87 before 5.7) */
         const int hoc_late = hoc_end > 0 && fmax(R->pinf, fmax(R->relgap, R->dinf)) <= hoc_end * par->tol;
         const int nhoc = (aa >= hoc_amin && !hoc_late) ? nhoc_max : 0;
-        hoc_on = nhoc > 0;
         /* Qp, qvp, ...: the state of the last accepted pass; Q0s, ...: of pass 0 (Mehrotra's direction), to
          * which the iteration returns unless the passes have converged (total contraction <= kappa) */
-        double **Qp = NULL, *qvp = NULL, cQp = 0, tk2p = 0, hoc_d = 0, hoc_d0 = 0;
+        double **Qp = NULL, *qvp = NULL, cQp = 0, tk2p = 0, hoc_d = 0;
         double **Q0s = NULL, *qv0s = NULL, *u0s = NULL, *uf0s = NULL, cQ0s = 0, tk20s = 0;
         int hoc_redo = 0, hoc_have = 0; double hoc_m0 = 0, hoc_s0 = 0, hoc_al0 = 0, hoc_am0 = 0, hoc_sig = 0, hoc_ms = 0, hoc_ss = 0, hoc_als = 0, hoc_ams = 0;
         if (nhoc > 0) {
@@ -11314,7 +9953,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 d += t; }
             d = sqrt(d + (hoc == 0 ? tk2 * tk2 : (tk2 - tk2p) * (tk2 - tk2p)));
             const int fail = hoc > 0 && !(d <= (hoc == 1 ? hoc_theta1 : hoc_theta) * hoc_d);
-            if (ENV_ON("BRISK_HSDDBG") && hoc > 0) printf("     [second-order pass %d: change %.3e (previous %.3e, first %.3e)%s]\n", hoc, d, hoc_d, hoc_d0, fail ? " stop" : "");
             if (fail) {
                 if (1) {
                     /* converged enough (or nothing was accepted): the last accepted state stands */
@@ -11328,7 +9966,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 memcpy(u0, u0s, sizeof(double) * m); if (nf) memcpy(uf0, uf0s, sizeof(double) * nf);
                 hoc_redo = 1;
             } else {
-                if (hoc == 0) { hoc_d0 = d; for (int k = 0; k < nb; k++) memcpy(Q0s[k], S[k].Q, sizeof(double) * bsz(&P->blk[k])); memcpy(qv0s, qv, sizeof(double) * m); cQ0s = cQ; tk20s = tk2; }
+                if (hoc == 0) { for (int k = 0; k < nb; k++) memcpy(Q0s[k], S[k].Q, sizeof(double) * bsz(&P->blk[k])); memcpy(qv0s, qv, sizeof(double) * m); cQ0s = cQ; tk20s = tk2; }
                 hoc_d = d;
                 for (int k = 0; k < nb; k++) memcpy(Qp[k], S[k].Q, sizeof(double) * bsz(&P->blk[k]));
                 memcpy(qvp, qv, sizeof(double) * m); cQp = cQ; tk2p = tk2;
@@ -11366,7 +10004,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     + (-tau * kap - tk2) / tau + (nf ? ddot_n(nf, FV.c, uf0) : 0.0);
         n1 = (shc.on ? -rgs + mu * cZi + hcRd - ddot_n(m, bmh, u1) : -rg + mu * cZi + hcRd - ddot_n(m, P->b, u1) + ddot_n(m, hc, u1)) + mu / tau
                     + (nf ? ddot_n(nf, FV.c, uf1) : 0.0);
-        dt0 = shc.tauf * n0 / denom; dt1 = shc.tauf * (n0 + n1) / denom;
+        dt0 = n0 / denom; dt1 = (n0 + n1) / denom;
         dk0 = (-tau * kap - tk2) / tau - (kap / tau) * dt0;
         dk1 = (mu - tau * kap - tk2) / tau - (kap / tau) * dt1;
 
@@ -11392,7 +10030,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 else if (B->type == BLK_SOC) soc_H(s, n, DZ, s->G, s->stmp);
                 else if (pk[k]) { prod_pat(&hp[k], n, s, DZ, RX, s->G); symmetrize(n, s->G); }
                 else { prod_zi(n, s, DZ, RX, s->G); symmetrize(n, s->G); }
-                if (shc.on) shift_post(&shc, s, len, dt, 1.0, s->G, DZ);
                 PAR_LEN_FOR(len, DX[i] = -s->G[i] - s->X[i] - s->Q[i] + sg * mu * ZI[i];);
             });
             if (nf) {
@@ -11410,9 +10047,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             const double tpt2 = wtime();
             HSD_SIGSEARCH(mer, sgb, alb, amb);
             g_pt[2] += wtime() - tpt2;
-            if (ENV_ON("BRISK_HSDDBG")) printf("     [second-order pass %d: predicted reduction %.4f (sigma %.3g, step %.4f)]\n", hoc, mer, sgb, alb);
             hoc_kept = hoc;
-            if (hoc == 0) { hoc_m0 = mer; hoc_s0 = sgb; hoc_al0 = alb; hoc_am0 = amb; hoc_sig = getenv("BRISK_HSDHOCSIGM") ? sig_m : sgb; }
+            if (hoc == 0) { hoc_m0 = mer; hoc_s0 = sgb; hoc_al0 = alb; hoc_am0 = amb; hoc_sig = sgb; }
             if (hoc == 0 || mer >= hoc_m0) { hoc_ms = mer; hoc_ss = sgb; hoc_als = alb; hoc_ams = amb; hoc_have = 1; }
             else {
                 /* worse than the first family: back to it */
@@ -11437,7 +10073,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             /* recompute the scalars and the endpoints from the restored u0 */
             hoc_redo = 1;
             n0 = (shc.on ? rgs - cQ - cXs - hcRd - ddot_n(m, bmh, u0) : rg - cQ - (cX - cfx) - hcRd - ddot_n(m, P->b, u0) + ddot_n(m, hc, u0)) + (-tau * kap - tk2) / tau + (nf ? ddot_n(nf, FV.c, uf0) : 0.0);
-            dt0 = shc.tauf * n0 / denom; dt1 = shc.tauf * (n0 + n1) / denom;
+            dt0 = n0 / denom; dt1 = (n0 + n1) / denom;
             dk0 = (-tau * kap - tk2) / tau - (kap / tau) * dt0;
             dk1 = (mu - tau * kap - tk2) / tau - (kap / tau) * dt1;
             for (int e = 0; e < 2; e++) {
@@ -11459,7 +10095,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     else if (B->type == BLK_SOC) soc_H(s, n, DZ, s->G, s->stmp);
                     else if (pk[k]) { prod_pat(&hp[k], n, s, DZ, RX, s->G); symmetrize(n, s->G); }
                     else { prod_zi(n, s, DZ, RX, s->G); symmetrize(n, s->G); }
-                    if (shc.on) shift_post(&shc, s, len, dt, 1.0, s->G, DZ);
                     PAR_LEN_FOR(len, DX[i] = -s->G[i] - s->X[i] - s->Q[i] + sg * mu * ZI[i];);
                 });
                 if (nf) {
@@ -11501,7 +10136,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                  * six iterations went to the correctors the model would not have run) */
                 if (kmodel == -2) {
                     double rho0 = 0;
-                    kmodel = ENV_ON("BRISK_KFLATE") ? g_prek : hsd_corr_count_model(P, par, Sc, nb, m, &rho0);
+                    kmodel = hsd_corr_count_model(P, par, Sc, nb, m, &rho0);
                     if (par->verbose > 1 && kmodel < g_prek)
                         printf("   HSD: at most %d correctors an iteration before the count is fixed (factor/corrector cost %.2f)\n", kmodel > 0 ? kmodel : 0, rho0 / par->hsd_cfrac);
                 }
@@ -11519,13 +10154,9 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     const double accf = (par->hsd_cgain > 0 && t_iter_prev > 0 && tc_est > 0)
                                         ? 1.0 + par->hsd_cgain * tc_est / t_iter_prev : 0.0;
                     double mut = par->hsd_ctarget ? sigma * mu : 0.0;
-                    const double tc0 = wtime(), am_b = best_am;
+                    const double tc0 = wtime();
                     const int acc = hsd_corrector(P, par, S, Sc, Zv, hp, pk, tau, kap, &dt, &dk, dyd, v, hc, denom,
                                                   &best_am, mut, dX0, dZ0, rhs, u1, ndim1, R, &FV, vf, accf, &shc);
-                    if (kfix == 0 && c < 4 && acc) {   /* (the progress in mu, -log(1 - alpha (1 - sigma)), after against before) */
-                        const double om = 1.0 - sigma, p0 = -log(fmax(1e-300, 1.0 - fmin(am_b, 1.0) * om)), p1 = -log(fmax(1e-300, 1.0 - fmin(best_am, 1.0) * om));
-                        if (p0 > 0) kg_gain[c] += p1 / p0 - 1.0;
-                    }
                     tcorr += wtime() - tc0;
                     g_ph[9] += wtime() - tc0;
                     ntry_c++;
@@ -11534,12 +10165,11 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     if (!acc) break;
                     nacc++;
                 }
-                if (ENV_ON("BRISK_HSDDBG")) printf("     [correctors: %d accepted, %.4fs (factor+assembly %.4fs)]\n", nacc, tcorr, t_fact_it);
                 /* freeze the corrector count after three iterations from the measured cost
                  * ratio (decisions on timings every iteration made the run irreproducible:
                  * 28 to 33 iterations on the same input) */
                 if (kfix == 0 && ntry_c > 0) {
-                    kf_fact += t_fact_it; kf_n++;
+                    kf_n++;
                     if (kf_n >= 3) {
                         /* 4.25: the ratio from a deterministic work model, not from timings: the
                          * measured ratio made the corrector count - and the whole run - depend on
@@ -11560,33 +10190,11 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                         }
                         const double w_fact = (Sc->allow_float ? 7.0e-12 : 2.0e-11) * f_chol + 9.2e-11 * f_asm + 3.9e-8 * f_nnz + 1.6e-6 * nb + 6.0e-5;
                         const double w_corr = 9.9e-10 * f_dense + 7.8e-9 * f_small + 3.6e-9 * f_nnz + 2.7e-9 * f_aop + 1.05e-6 * nb + 3.4e-7 * m + 6.9e-5;
-                        const double rho_t = par->hsd_cfrac * (kf_fact / kf_n) / fmax(tc_avg, 1e-12);
                         const double rho_m = par->hsd_cfrac * w_fact / w_corr;
-                        const int timed = ENV_ON("BRISK_KFTIME");      /* the 4.20-4.24 rule */
-                        const double rho = timed ? rho_t : rho_m;
-                        if (timed) kfix = (int)fmin((double)par->hsd_corr, rho >= 1.2 ? 3.0 : rho >= 0.6 ? 2.0 : rho >= g_kfix0 ? 1.0 : -1.0);
-                        else kfix = (int)fmin((double)par->hsd_corr, rho >= 0.9 ? 3.0 : rho >= 0.45 ? 2.0 : rho >= 0.2 ? 1.0 : -1.0);
+                        const double rho = rho_m;
+                        kfix = (int)fmin((double)par->hsd_corr, rho >= 0.9 ? 3.0 : rho >= 0.45 ? 2.0 : rho >= 0.2 ? 1.0 : -1.0);
                         /* tiny problems: correctors are cheap in absolute terms (and their timings noise) */
-                        if (timed ? kf_fact / kf_n < 2e-3 : w_fact < 2e-3) kfix = par->hsd_corr;
-                        {   /* (test, 8-9 November 2026, BRISK_KGAIN=1) the count from the correctors' gain as well as their cost:
-                             * corrector j is kept when its mean marginal gain in progress over the first iterations exceeds its share
-                             * of an iteration's work, w_corr / (w_fact + w_corr) (BRISK_KGFIT=1: the costs refitted on this host's
-                             * measurements, bench/sdp_1107/kf_scan.txt) */
-                            static int kg = -1, kgf = -1; if (kg < 0) { kg = ENV_ON("BRISK_KGAIN"); kgf = ENV_ON("BRISK_KGFIT"); }
-                            if (kg && !timed) {
-                                double wf = w_fact, wc = w_corr;
-                                if (kgf) { wf = 1.52e-13 * (Sc->allow_float ? 0.35 : 1.0) * f_chol + 8.57e-12 * f_asm + 1.95e-8 * f_nnz + 1.54e-6 * nb + 2.45e-5;
-                                           wc = 2.63e-10 * f_dense + 8.24e-10 * f_small + 1.07e-9 * f_nnz + 7.83e-9 * f_aop + 3.56e-7 * m + 3.37e-5; }
-                                const double share = wc / (wf + wc);
-                                int kc = 0; while (kc < par->hsd_corr && kc < 4 && kg_gain[kc] / kf_n > share) kc++;
-                                kfix = kc > 0 ? kc : -1;
-                                if (ENV_ON("BRISK_KFDBG")) printf("   KGAIN gains %.3f %.3f %.3f share %.3f -> %d\n", kg_gain[0] / kf_n, kg_gain[1] / kf_n, kg_gain[2] / kf_n, share, kfix);
-                            }
-                        }
-                        if (ENV_ON("BRISK_KFDBG"))
-                            printf("   KFDBG rho_time %.4f fact %.4e corr %.4e model %.4f (%.3e / %.3e) chol %.4e nnz %.4e asm %.4e dense %.4e small %.4e aop %.4e m %d nb %d float %d kfix %d\n",
-                                   rho_t / par->hsd_cfrac, kf_fact / kf_n, tc_avg, rho_m / par->hsd_cfrac, w_fact, w_corr, f_chol, f_nnz, f_asm, f_dense, f_small, f_aop, m, nb, Sc->allow_float, kfix);
-                        { const char *e = getenv("BRISK_KFIX"); if (e) kfix = atoi(e); }   /* rounded: the AC-OPF ratios sit near 2 */
+                        if (w_fact < 2e-3) kfix = par->hsd_corr;
                         if (par->verbose > 1) printf("   HSD: corrector count fixed at %d (factor/corrector cost %.2f)\n", kfix, rho / par->hsd_cfrac);
                     }
                 }
@@ -11615,19 +10223,16 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 /* the direction misses the primal residual reduction by more than it asks:
                  * M has lost the accuracy (split-pair weights), bordered from the next
                  * factorization on (the M path is faster while it is accurate) */
-                if (getenv("BRISK_BORDDBG") && pass == 0 && bord && !bord_on) printf("     [bord check it %d: miss %.2e of %.2e, M shifted %.1e, M shifts so far %d]\n", it, ne, (1.0 - sigma) * nrp, Sc->reg, Sc->nreg);
                 /* (7 November 2026) not when M's factorization of this iteration needed a shift: M = M_K + A_f D A_f' with D >= 0,
                  * so lambda_min(M_K) <= lambda_min(M), and the bordered system, quasi-definite only when M_K is definite, needs a
                  * shift too (ISSUES 761: a user's unsteady cavity, SDP, the bordered solves then stall at 1e-9..1e-4) */
-                static int bmk = -1; if (bmk < 0) { const char *e = getenv("BRISK_BORDMK"); bmk = !(e && atoi(e) == 0); }
-                if (pass == 0 && bord && !bord_on && it >= g_bord_minit && ne > 0.3 * (1.0 - sigma) * nrp && ne > 0 && !(bmk && Sc->reg > 0)) {
+                if (pass == 0 && bord && !bord_on && it >= g_bord_minit && ne > 0.3 * (1.0 - sigma) * nrp && ne > 0 && !(Sc->reg > 0)) {
                     bord_next = 1;
                     if (par->verbose > 1) printf("   HSD: bordered Schur factorization from iteration %d (direction misses %.1e of %.1e)\n", it + 1, ne, (1.0 - sigma) * nrp);
                 }
                 if (!(ne > 1e-2 * (1.0 - sigma) * nrp && ne > 0)) break;
                 /* 4.27: the miss is at the level where the last correction solve could not
                  * resolve it (M w = e met less than half of e): a new solve would not either */
-                if (refskip_on == 2 && !nf && ref_floor > 0 && ne <= 2.0 * ref_floor) { nref_skip++; break; }
                 tc = wtime();
                 if (nf) {
                     /* free rows too: (1 - sigma) r_f + c_f dtau - Af' dy */
@@ -11636,17 +10241,15 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     free_solve(P, Sc, &FV, e, qf, u1, dxfd);
                 } else {
                     const double rel_e = schur_solve(Sc, e, u1, 0);
-                    { static int dumped = 0; const char *df = getenv("BRISK_HSDDUMP"); if (df && !dumped && rel_e > 0.5) { dumped = 1; hsd_dump_floor(df, P, S, m, e, u1, it); } }
                     /* 4.27: the correction resolves at most (1 - rel_e) of the miss, and the pass
                      * is kept only if it halves it: past rel_e 0.5 it would be rejected anyway
                      * (the image-form endgames: |e| ~1e-9 below the absolute accuracy of the
                      * Schur solve, rel_e 0.1-1, a solve and two block products per iteration) */
-                    if (refskip_on && rel_e > 0.5) { ref_floor = rel_e * ne; R->t_chol += wtime() - tc; nref_fail++; break; }
-                    if (refskip_on) ref_floor = 0;
+                    if (rel_e > 0.5) { R->t_chol += wtime() - tc; nref_fail++; break; }
                 }
                 R->t_chol += wtime() - tc;
                 td = wtime();
-                const double dte = -shc.tauf * ((shc.on ? ddot_n(m, bmh, u1) : ddot_n(m, P->b, u1) - ddot_n(m, hc, u1))
+                const double dte = -((shc.on ? ddot_n(m, bmh, u1) : ddot_n(m, P->b, u1) - ddot_n(m, hc, u1))
                                      - (nf ? ddot_n(nf, FV.c, dxfd) : 0.0)) / denom;
                 for (int i = 0; i < m; i++) u1[i] += dte * v[i];
                 for (int i = 0; i < m; i++) qv[i] = (1.0 - sigma) * rp[i] + P->b[i] * (dt + dte);
@@ -11668,7 +10271,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                         symmetrize(n, s->G);
                         PAR_LEN_FOR(len, s->G[i] = -s->G[i];);
                     }
-                    if (shc.on) shift_post(&shc, s, len, dte, -1.0, s->G, s->F);   /* G = -H(dZ_e) */
                     PAR_LEN_FOR(len, dX0[k][i] = s->dX[i] + s->G[i];);
                 });
                 if (nf) {
@@ -11681,9 +10283,7 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 aop_end();
                 double ne2 = sqrt(ddot_n(m, qv, qv));
                 R->t_dense += wtime() - td;
-                if (ENV_ON("BRISK_HSDDBG"))
-                    printf("     [refine %d: |e| %.2e -> %.2e (|rp| %.2e)]\n", pass, ne, ne2, nrp);
-                if (!(ne2 < 0.5 * ne)) { if (refskip_on && !nf) { ref_floor = ne2; nref_fail++; } break; }
+                if (!(ne2 < 0.5 * ne)) { if (!nf) { nref_fail++; } break; }
                 HBLK_FOR(k, nb, {
                     const size_t len = bsz(&P->blk[k]);
                     memcpy(S[k].dX, dX0[k], sizeof(double) * len);
@@ -11693,34 +10293,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 dt += dte;
                 dk -= kap * dte / tau;
                 nrefine++;
-            }
-            if (rp0 && !nf && rg0 != 0) {
-                /* the normalization row's value at the direction and its slope in dtau (dZ_v = C^ - A'v, dX_v = -H(dZ_v)) */
-                double f0 = -rg0 * dt, fs = -rg0;
-                for (int i = 0; i < m; i++) { const double dyi = dyd[i] + (shc.on ? dt * y[i] / tau : 0.0), vi = v[i] + (shc.on ? y[i] / tau : 0.0); f0 -= rp0[i] * dyi; fs -= rp0[i] * vi; }
-                double *p2 = hred(nb, 2);
-                HBLK_FOR(k, nb, {
-                    const Block *B = &P->blk[k]; BS *s = &S[k]; const int n = B->n; const size_t len = bsz(B);
-                    double *dZv = malloc(sizeof(double) * len), *dXv = malloc(sizeof(double) * len);
-                    blk_ATy(B, s, v, dZv); PAR_LEN_FOR(len, dZv[i] = -dZv[i];);
-                    if (shc.on) shift_addC(&shc, s, k, len, 1.0, dZv); else sp_add(B, &B->C, 1.0, dZv);
-                    const double *RX = Zv[k] ? s->Zi : s->X;
-                    if (B->type == BLK_LP) for (int i = 0; i < n; i++) dXv[i] = -s->Zi[i] * dZv[i] * s->X[i];
-                    else if (B->type == BLK_SOC) { soc_H(s, n, dZv, dXv, s->stmp); PAR_LEN_FOR(len, dXv[i] = -dXv[i];); }
-                    else if (pk[k]) { prod_pat(&hp[k], n, s, dZv, RX, dXv); symmetrize(n, dXv); PAR_LEN_FOR(len, dXv[i] = -dXv[i];); }
-                    else { prod_zi(n, s, dZv, RX, dXv); symmetrize(n, dXv); PAR_LEN_FOR(len, dXv[i] = -dXv[i];); }
-                    p2[2 * (size_t)k] = dot_R0(s, len, s->dX); p2[2 * (size_t)k + 1] = dot_R0(s, len, dXv);
-                    memcpy(s->F, dZv, sizeof(double) * len); memcpy(s->G, dXv, sizeof(double) * len);   /* kept for the update */
-                    free(dZv); free(dXv);
-                });
-                for (int k = 0; k < nb; k++) { f0 += p2[2 * (size_t)k]; fs += p2[2 * (size_t)k + 1]; }
-                if (fs != 0 && isfinite(f0 / fs)) {
-                    const double delta = -f0 / fs;
-                    if (ENV_ON("BRISK_HSDDBG")) printf("     [ytm it %d: dtau %.4e -> %.4e (row value %.2e, slope %.2e)]\n", it, dt, dt + delta, f0, fs);
-                    for (int i = 0; i < m; i++) dyd[i] += delta * v[i];
-                    HBLK_FOR(k, nb, { const size_t len = bsz(&P->blk[k]); PAR_LEN_FOR(len, S[k].dZ[i] += delta * S[k].F[i]; S[k].dX[i] += delta * S[k].G[i];); });
-                    dt += delta; dk -= kap * delta / tau; n_ytm++;
-                }
             }
             /* back from the shifted variable: dy = dy' + (dtau / tau) y */
             if (shc.on) for (int i = 0; i < m; i++) dyd[i] += dt * y[i] / tau;
@@ -11735,108 +10307,23 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 HBLK_FOR(k, nb, blk_Aop(&P->blk[k], &S[k], S[k].dX, e, -1.0););
                 aop_end();
                 const double err1 = fabs(ddot_n(m, y, e)) / tau, err0 = DBL_EPSILON * hcC0 * fabs(dt);
-                if (ENV_ON("BRISK_HSDDBG")) { double ne_ = sqrt(ddot_n(m, e, e)), nt_ = 0; for (int i = 0; i < m; i++) nt_ += rp[i] * rp[i];
-                    printf("     [final direction it %d: primal miss %.2e of the target %.2e (sigma %.3f)]\n", it, ne_, (1.0 - sigma) * sqrt(nt_), sigma); }
                 shift_next = !shift_off && err1 < err0;
-                if (ENV_ON("BRISK_SHIFTDBG")) printf("     [tau column it %d: %s; next %s (original %.2e, shifted %.2e)]\n", it,
-                                                    shc.on ? "shifted" : "original", shift_next ? "shifted" : "original", err0, err1);
             }
-            inex_have = 0;
-            if (inex_beta > 0 && !nf) {
-                /* the final direction's primal miss e = (1 - sigma) rp + b dtau - A(dX): after a step alpha the primal residual
-                 * is (1 - alpha (1 - sigma)) rp + alpha e, whatever form or solve produced the direction */
-                double *e = bmh + m;            /* (the second half of the bmh buffer: free after the form's choice) */
-                for (int i = 0; i < m; i++) e[i] = (1.0 - sigma) * rp[i] + P->b[i] * dt;
-                aop_begin(e, NULL, NULL, NULL);
-                HBLK_FOR(k, nb, blk_Aop(&P->blk[k], &S[k], S[k].dX, e, -1.0););
-                aop_end();
-                static int proj_on = -1; if (proj_on < 0) { const char *pe = getenv("BRISK_HSDPROJ"); proj_on = pe ? atoi(pe) : 0; }
-                if (proj_on) {
-                    /* experiment (BRISK_HSDPROJ=1): the primal rows restored exactly by the least-norm correction
-                     * dX += A'(w), (A A') w = e. The Gram matrix is constant and well conditioned, so the correction does
-                     * not depend on the Schur solve's accuracy; the complementarity row absorbs the change (that is
-                     * where an inexact direction's error belongs, Bellavia 1998) */
-                    double ne0 = sqrt(ddot_n(m, e, e));
-                    if (ne0 > 0) {
-                        double *w = malloc(sizeof(double) * (m + 1));
-                        gram_cg(P, S, e, w, 1000, 1e-14, Sc->r, Sc->p, Sc->q);
-                        HBLK_FOR(k, nb, { const Block *B = &P->blk[k]; BS *s = &S[k]; const size_t len = bsz(B);
-                            blk_ATy(B, s, w, s->F); PAR_LEN_FOR(len, s->dX[i] += s->F[i];); });
-                        for (int i = 0; i < m; i++) e[i] = (1.0 - sigma) * rp[i] + P->b[i] * dt;
-                        aop_begin(e, NULL, NULL, NULL);
-                        HBLK_FOR(k, nb, blk_Aop(&P->blk[k], &S[k], S[k].dX, e, -1.0););
-                        aop_end();
-                        if (ENV_ON("BRISK_HSDDBG")) printf("     [projection it %d: primal miss %.2e -> %.2e]\n", it, ne0, sqrt(ddot_n(m, e, e)));
-                        free(w); n_proj++;
-                    }
-                }
-                static int gal_on = -1; if (gal_on < 0) { const char *ge = getenv("BRISK_HSDGAL"); gal_on = ge ? atoi(ge) : 0; }
-                if (gal_on) {
-                    /* experiment (BRISK_HSDGAL=1): the primal miss e enters the gap as y'e (b'y - <C,X> = y'r_p - <X,Z> + <Rd,X>),
-                     * and y'e is what the ill-posed files cannot close (|y| up to 1e7 against e at the solve floor). One
-                     * Galerkin step in the direction the multipliers weight: dX += t H(A'y) with t = y'e / y'(M y), so that
-                     * y'A(dX) meets its target exactly; the step lies in the scaling's metric like the direction itself,
-                     * and y'My is the dominant quadratic form of M, no small pivot is touched. One block product. */
-                    double ye = ddot_n(m, y, e);
-                    if (ye != 0) {
-                        double *g = malloc(sizeof(double) * (m + 1)); memset(g, 0, sizeof(double) * m);
-                        aop_begin(g, NULL, NULL, NULL);
-                        const double ne_before = sqrt(ddot_n(m, e, e));
-                        HBLK_FOR(k, nb, { const Block *B = &P->blk[k]; BS *s = &S[k]; const int n = B->n;
-                            blk_ATy(B, s, y, s->F);
-                            const double *RX = Zv[k] ? s->Zi : s->X;
-                            if (B->type == BLK_LP) for (int i = 0; i < n; i++) s->G[i] = s->Zi[i] * s->F[i] * s->X[i];
-                            else if (B->type == BLK_SOC) soc_H(s, n, s->F, s->G, s->stmp);
-                            else if (pk[k]) { prod_pat(&hp[k], n, s, s->F, RX, s->G); symmetrize(n, s->G); }
-                            else { prod_zi(n, s, s->F, RX, s->G); symmetrize(n, s->G); }
-                            blk_Aop(B, s, s->G, g, 1.0); });
-                        aop_end();
-                        const double yg = ddot_n(m, y, g), t = yg != 0 ? ye / yg : 0.0;
-                        if (t != 0 && isfinite(t)) {
-                            HBLK_FOR(k, nb, { const size_t len = bsz(&P->blk[k]); PAR_LEN_FOR(len, S[k].dX[i] += t * S[k].G[i];); });
-                            for (int i = 0; i < m; i++) e[i] -= t * g[i];
-                            if (ENV_ON("BRISK_HSDDBG")) printf("     [galerkin it %d: y'e %.2e -> %.2e, t %.2e, |e| %.2e -> %.2e]\n", it, ye, ddot_n(m, y, e), t, ne_before, sqrt(ddot_n(m, e, e)));
-                            n_gal++;
-                        }
-                        free(g);
-                    }
-                }
-                inex_R2 = inex_RE = inex_E2 = 0;
-                for (int i = 0; i < m; i++) { const double r_ = rp[i] * P->du[i], e_ = e[i] * P->du[i]; inex_R2 += r_ * r_; inex_RE += r_ * e_; inex_E2 += e_ * e_; }
-                inex_sig = sigma; inex_have = 1;
-                /* experiment (BRISK_HSDMISSSTOP=f): the direction misses its primal target by more than f times in two
-                 * consecutive iterations near the end: the Schur solve has reached its floor and no form of the direction
-                 * is a Newton direction any more; stop at the best iterate (the double-double endgame follows) */
-                static double mstop = -1; if (mstop < 0) { const char *me = getenv("BRISK_HSDMISSSTOP"); mstop = me ? atof(me) : 0.0; }
-                if (mstop > 0) {
-                    const double tgt = (1.0 - sigma) * sqrt(inex_R2), ms = sqrt(inex_E2);
-                    n_miss = (ms > mstop * tgt && ms > 0.1 * par->tol * tau * (1 + P->normb2)) ? n_miss + 1 : 0;
-                    static int mcount = -1; if (mcount < 0) { const char *mc = getenv("BRISK_HSDMISSN"); mcount = mc ? atoi(mc) : 1; }
-                    if (n_miss >= mcount && *best_score < 1e-5) { status = 4; g_hsd_why = "the directions miss the primal rows at the solve floor"; if (par->verbose > 1) printf("   HSD: the direction misses its primal target by %.1e (%.1e of %.1e), stopping\n", ms / fmax(tgt, 1e-300), ms, tgt); break; }
-                }
-            }
-            {   /* experimental: a longer step when the new point stays in the neighbourhood */
-                static double nb_beta = -2, nb_g = 0; static int nb_always = 0;
-                static int nb_mode = 1;      /* 1 (default): only in iterations whose passes were kept; 0: whenever the passes are allowed */
-                if (nb_beta < -1) { nb_always = getenv("BRISK_HSDNBALL") != NULL; const char *em = getenv("BRISK_HSDNBMODE"); if (em) nb_mode = atoi(em); }
-                static double nb_env = -2, nb_amin = 0.9;
-                if (nb_env < -1.5) { const char *e3 = getenv("BRISK_HSDNBAMIN"); if (e3) nb_amin = atof(e3); }
-                if (nb_env < -1.5) { const char *e1 = getenv("BRISK_HSDNB"); nb_env = e1 ? atof(e1) : -1; const char *e2 = getenv("BRISK_HSDNBG"); nb_g = e2 ? atof(e2) : 0.9995; }
-                nb_beta = nb_env >= 0 ? nb_env : par->hsd_nb;
-                if (nb_beta > 0 && best_am >= nb_amin && ((nb_mode == 0 && hoc_on) || (nb_mode == 1 && hoc_kept > 0) || nb_always)) {
+            {   /* a longer step when the new point stays in the neighbourhood (-hsdnb), in iterations whose passes were kept */
+                static const double nb_amin = 0.9, nb_g = 0.9995;   /* the least step to the boundary for which it is tried; the first fraction of that step */
+                const double nb_beta = par->hsd_nb;
+                if (nb_beta > 0 && best_am >= nb_amin && hoc_kept > 0) {
                     const double gs[4] = { nb_g, 1.0 - 4.0 * (1.0 - nb_g), 1.0 - 16.0 * (1.0 - nb_g), 0 };
                     /* 2 November 2026: the shortest candidate first; when it is outside, the longer ones are not tried (a test
                      * costs two factorizations and two triangular products of every block: 3.6 s at n = 5,477 on diamond_patch,
                      * where all three were refused at every attempt). Then the longest down as before. */
-                    static int nb_short = -1; if (nb_short < 0) nb_short = !ENV_ON("BRISK_HSDNBLONG");
                     int short_ok = 1, short_tested = 0;
-                    if (nb_short) {
+                    {
                         const double al = fmin(1.0, gs[2] * best_am);
                         if (al > alpha && (tau + al * dt) > 0 && (kap + al * dk) > 0) {
                             const double mun = mu * (1.0 - al * (1.0 - sigma));
                             short_ok = (tau + al * dt) * (kap + al * dk) >= nb_beta * mun && sdp_nb_ok(P, S, al, nb_beta * mun);
                             short_tested = 1;
-                            if (ENV_ON("BRISK_HSDDBG")) printf("     [neighbourhood: alpha %.5f (default %.5f): %s, tried first]\n", al, alpha, short_ok ? "inside" : "outside");
                         }
                     }
                     for (int c = 0; c < 3 && short_ok; c++) {
@@ -11846,7 +10333,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                         if ((tau + al * dt) <= 0 || (kap + al * dk) <= 0) continue;
                         const double mun = mu * (1.0 - al * (1.0 - sigma));
                         const int okn = (tau + al * dt) * (kap + al * dk) >= nb_beta * mun && sdp_nb_ok(P, S, al, nb_beta * mun);
-                        if (ENV_ON("BRISK_HSDDBG")) printf("     [neighbourhood: alpha %.5f (default %.5f): %s]\n", al, alpha, okn ? "inside" : "outside");
                         if (okn) { alpha = al; break; }
                     }
                 }
@@ -11883,23 +10369,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 alpha *= 0.7;
                 nsafe++;
             }
-            if (getenv("BRISK_HSDCHK")) {
-                /* residuals of the embedded Newton system at the chosen sigma */
-                double *t1 = malloc(sizeof(double) * m);
-                for (int i = 0; i < m; i++) t1[i] = -(1.0 - sigma) * rp[i] - P->b[i] * dt;
-                double cdX = 0;
-                for (int k = 0; k < nb; k++) {
-                    blk_Aop(&P->blk[k], &S[k], S[k].dX, t1, 1.0);
-                    cdX += sp_inner(&P->blk[k], &P->blk[k].C, S[k].dX);
-                }
-                double r1 = sqrt(ddot_n(m, t1, t1)), nrp = sqrt(ddot_n(m, rp, rp));
-                double ddy = 0;
-                for (int i = 0; i < m; i++) ddy += P->b[i] * dyd[i];
-                double r3 = ddy - cdX - dk - (1.0 - sigma) * rg;
-                printf("     [hsd check: |A(dX) - b dtau - eta rp| %.2e (|rp| %.2e), row3 %.2e (rg %.2e)]\n",
-                       r1, nrp, r3, rg);
-                free(t1);
-            }
             /* 5.12: the terminal step. Near the end the default step (gamma times the step to the
              * boundary) leaves the complementarity at about (1 - alpha) mu, which can stay just
              * above the tolerance; the run then paid for an X-metric polish (two Schur assemblies
@@ -11910,13 +10379,11 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
              * to the boundary, is predicted to meet tstep_t times the tolerance (0.9: the predicted
              * measures matched the computed ones to two digits), the shortest such step of
              * a few is taken; the residual check of the next iteration then stops the run (the
-             * point is less centred, which no later iteration sees). BRISK_TSTEP=0 off. */
+             * point is less centred, which no later iteration sees). */
             {
-                static int tstep_on = -1; static double tstep_g = 0.9999, tstep_t = 0.9;
-                if (tstep_on < 0) { const char *e = getenv("BRISK_TSTEP"); tstep_on = e ? atoi(e) : 1; const char *e2 = getenv("BRISK_TSTEPG"); if (e2) tstep_g = atof(e2);
-                                    const char *e3 = getenv("BRISK_TSTEPT"); if (e3) tstep_t = atof(e3); }
+                static const double tstep_g = 0.9999, tstep_t = 0.9;   /* the longest step tried (of the way to the boundary); the share of the tolerance predicted */
                 const double amax = fmin(1.0, tstep_g * best_am);
-                if (tstep_on && !nf && !npk && !bord && amax > alpha && score <= 1e3 * par->tol) {
+                if (!nf && !npk && !bord && amax > alpha && score <= 1e3 * par->tol) {
                     td = wtime();
                     double *q = rhs;                                    /* q = b dtau - A(dX) */
                     for (int i = 0; i < m; i++) q[i] = P->b[i] * dt;
@@ -11946,14 +10413,12 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                     pm[3] = fabs(sc * (xz + a_ * x01 + a_ * a_ * x11)) / (ta_ * ta_) / den_;                           \
                     fmax(fmax(pm[0], pm[1]), fmax(pm[2], pm[3])); })
                     const double s_def = (tau + alpha * dt > 0) ? TSTEP_PRED(alpha) : INFINITY;
-                    if (ENV_ON("BRISK_TSTEPDBG")) printf("     [terminal step: default %.5f predicted %.2e (pinf %.1e dinf %.1e gap %.1e comp %.1e), boundary %.5f]\n", alpha, s_def, pm[0], pm[1], pm[2], pm[3], best_am);
                     if (s_def > tstep_t * par->tol) {
                         const double fr[4] = { 0.25, 0.5, 0.75, 1.0 };
                         for (int c = 0; c < 4; c++) {
                             const double a = alpha + fr[c] * (amax - alpha);
                             if (!(tau + a * dt > 0) || !(kap + a * dk > 0)) continue;
                             const double s_a = TSTEP_PRED(a);
-                            if (ENV_ON("BRISK_TSTEPDBG")) printf("     [terminal step: %.5f predicted %.2e (pinf %.1e dinf %.1e gap %.1e comp %.1e)]\n", a, s_a, pm[0], pm[1], pm[2], pm[3]);
                             if (s_a <= tstep_t * par->tol) { alpha = a; n_tstep++; break; }
                         }
                     }
@@ -11962,33 +10427,11 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
                 }
             }
             { double _t = wtime(); g_ph[6] += _t - g_ph_last; g_ph_last = _t; }
-            /* experiment (BRISK_HSDINEX=beta): the inexact-Newton condition on the step. The primal residual after the step must
-             * stay within beta times its Newton prediction (1 - alpha (1 - sigma)) |rp| (plus a tenth of the tolerance); a
-             * direction that misses its primal target is followed only as far as that holds. With an exact direction the cap never
-             * binds; where the Schur solves have reached their accuracy the steps shrink and the floor stops end the iteration at
-             * the best iterate, in either form of the tau column */
-            if (inex_have && alpha > 0) {
-                const double nr = sqrt(inex_R2), fl = 0.1 * par->tol * tau * (1 + P->normb2);
-                #define INEX_G(A_) ({ const double a_ = (A_), q_ = 1.0 - a_ * (1.0 - inex_sig); \
-                    sqrt(fmax(0.0, q_ * q_ * inex_R2 + 2.0 * q_ * a_ * inex_RE + a_ * a_ * inex_E2)) - (inex_beta * q_ * nr + fl); })
-                if (INEX_G(alpha) > 0) {
-                    double lo = 0, hi = alpha;
-                    for (int t = 0; t < 50; t++) { const double mid = 0.5 * (lo + hi); if (INEX_G(mid) > 0) hi = mid; else lo = mid; }
-                    if (ENV_ON("BRISK_HSDDBG")) printf("     [inexact Newton: step %.4f -> %.4f (miss %.2e, |rp| %.2e)]\n", alpha, lo, sqrt(inex_E2), nr);
-                    alpha = lo; n_inex++;
-                }
-                #undef INEX_G
-            }
             /* ---- step: one alpha for X, Z, tau, kappa */
             tst = wtime();
             /* one step length for X, Z, tau and kappa (try_step works in place, so a
              * side that was stepped too far is undone before it is stepped again) */
             double ap = alpha, ad = alpha;
-            double *dbgA0 = NULL, *dbgAd = NULL;
-            if (getenv("BRISK_STEPDBG")) {
-                dbgA0 = calloc(m, sizeof(double)); dbgAd = calloc(m, sizeof(double));
-                for (int k = 0; k < nb; k++) { blk_Aop(&P->blk[k], &S[k], S[k].X, dbgA0, 1.0); blk_Aop(&P->blk[k], &S[k], S[k].dX, dbgAd, 1.0); }
-            }
             int okp = try_step(P, S, 1, &ap);
             int okd = try_step(P, S, 0, &ad);
             for (int rep = 0; rep < 8 && okp && okd && ap != ad; rep++) {
@@ -11999,16 +10442,8 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             double a = ap;
             /* the shift's level as a trust region: a short step from a regularized factorization raises the next start by
              * 100 (schur_reg_floor; 1 November 2026) */
-            if (regtr_on() && Sc->use_hint && Sc->reg_hint && Sc->reg > 0 && a < 0.3) {
+            if (Sc->use_hint && Sc->reg_hint && Sc->reg > 0 && a < 0.3) {
                 Sc->reg_ok = fmin(Sc->reg * 1e4, 1e-6);
-                if (regtr_on() > 1) printf("     [regularization: step %.3f after %.1e: next start %.1e]\n", a, Sc->reg, 0.01 * Sc->reg_ok);
-            }
-            if (dbgA0) {
-                double *A1 = calloc(m, sizeof(double)), e = 0, nd = 0;
-                for (int k = 0; k < nb; k++) blk_Aop(&P->blk[k], &S[k], S[k].X, A1, 1.0);
-                for (int i = 0; i < m; i++) { double t = A1[i] - dbgA0[i] - a * dbgAd[i]; e += t * t; nd += dbgAd[i] * dbgAd[i]; }
-                printf("     [step check: a %.3f |A(X1)-A(X0)-a A(dX)| %.2e |A(dX)| %.2e]\n", a, sqrt(e), sqrt(nd));
-                free(A1); free(dbgA0); free(dbgAd);
             }
             R->t_step += wtime() - tst;
             if (!okp || !okd) { status = 4; g_hsd_why = "no step keeps X and Z positive definite"; break; }
@@ -12017,21 +10452,6 @@ static int hsd_run(Problem *P, const Params *par, Result *R, BS *S, Schur *Sc, d
             kap += a * dk;
             theta *= 1.0 - a * (1.0 - sigma);
             pth *= 1.0 - a * (1.0 - sigma);
-            /* experiment (BRISK_HSDRAY=1): the scale of the iterate restored along the ray. Scaling (X, y, Z, tau, kappa) by c
-             * multiplies the residuals by c and mu by c^2, so the identity mu = theta mu0 of the ray form (Xu-Hung-Ye: the
-             * residuals are (mu/mu0) r0 along the path; the content of YTM's normalization row) fixes c = theta mu0 / mu.
-             * The direction's tau component drifts along the ray at the solve floor; the rescale undoes the drift
-             * without touching the direction (one n^2 pass per block) */
-            if (ray_on && it > 0 && mu0_ray > 0) {
-                double xzn = 0; for (int k = 0; k < nb; k++) xzn += ddot_n(bsz(&P->blk[k]), S[k].X, S[k].Z);
-                const double mun = (xzn + tau * kap) / ndim1, c = pth * mu0_ray / mun;
-                if (c > 0.5 && c < 2.0 && fabs(c - 1.0) > 1e-14) {
-                    for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); PAR_LEN_FOR(len, S[k].X[i] *= c; S[k].Z[i] *= c;); }
-                    for (int i = 0; i < m; i++) y[i] *= c;
-                    tau *= c; kap *= c; n_ray++;
-                    if (ENV_ON("BRISK_HSDDBG")) printf("     [ray it %d: scale %.6f (mu %.2e, theta mu0 %.2e)]\n", it, c, mun, pth * mu0_ray);
-                }
-            }
             rpo_pred = (1.0 - a * (1.0 - sigma)) * rpo_it; shift_prev = shc.on;
             alpha = a;
             if (npk && !nf) {
@@ -12099,7 +10519,7 @@ done:
     g_drift_held = drift_first >= 0;
     if (fbX) {
         /* a probe candidate of an earlier iteration does not replace the objective candidate */
-        if (fb_drift ? (status != 0 && !g_epol_stop && !g_dstop && !oc_used) : (fb_score < *best_score && !g_epol_stop && !oc_used)) {
+        if (fb_score < *best_score && !g_epol_stop && !oc_used) {
             for (int k = 0; k < nb; k++) {
                 const size_t len = bsz(&P->blk[k]);
                 memcpy(S[k].G, fbX[k], sizeof(double) * len); memcpy(S[k].Q, fbZ[k], sizeof(double) * len);
@@ -12120,14 +10540,6 @@ done:
     g_hsd_fxe = 0;
     for (int k = 0; k < nb; k++) g_hsd_fxe += ddot_n(bsz(&P->blk[k]), S[k].X, S[k].X);
     g_hsd_fxe = sqrt(g_hsd_fxe);
-    if (ENV_ON("BRISK_SCALEDBG")) {
-        double tx = 0, tz = 0;
-        for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; const int n = B->n;
-            if (B->type == BLK_LP) for (int i = 0; i < n; i++) { tx += S[k].X[i]; tz += S[k].Z[i]; }
-            else if (B->type == BLK_SOC) { tx += S[k].X[0]; tz += S[k].Z[0]; }
-            else for (int i = 0; i < n; i++) { tx += S[k].X[i + (size_t)i * n]; tz += S[k].Z[i + (size_t)i * n]; } }
-        printf("   SCALEDBG end trX %.3e trZ %.3e tau %.3e its %d\n", tx, tz, tau, it);
-    }
     if (nf) {
         /* back to split pairs: x+ = max(x,0) + s0, x- = max(-x,0) + s0 (the shift cancels in
          * A(X) and <C,X>), slacks at the complementarity level of the cone part */
@@ -12155,20 +10567,11 @@ done:
     for (int i = 0; i < m; i++) y[i] /= (tau > 0 ? tau : 1.0);
     if (par->verbose && nsafe) printf("   (HSD neighbourhood safeguard shortened %d steps)\n", nsafe);
     Sc->pivtol = pivtol_saved; Sc->use_hint = 0; Sc->reg_hint = 0; Sc->reg_ok = 0;
-    brisk_memtrace("end of the embedding's iterations");
     if (par->verbose && ncorr) printf("   (HSD: %d centrality correctors accepted)\n", ncorr);
-    if (getenv("BRISK_SOLDBG")) printf("   [HSD phases: residuals %.3f | schur+factor %.3f | pieces %.3f | predictor %.3f | sigma+correctors %.3f | refine %.3f | step %.3f | sigma-search %.3f correctors %.3f; corrector parts: pass1 %.3f pass2 %.3f Aop %.3f solve %.3f back %.3f maxstep %.3f; predictor: second-order %.3f in %.0f passes, endpoints %.3f]\n",
-        g_ph[0], g_ph[1], g_ph[2], g_ph[3], g_ph[5], g_ph[6], g_ph[7], g_ph[8], g_ph[9], g_ct[0], g_ct[1], g_ct[2], g_ct[3], g_ct[4], g_ct[5], g_pt[0], g_pt[5], g_pt[1]);
     if (par->verbose > 1 && n_tstep) printf("   (HSD: terminal step taken in %d iteration%s)\n", n_tstep, n_tstep > 1 ? "s" : "");
     if (par->verbose && nrefine) printf("   (HSD: %d refinement passes)\n", nrefine);
     if (par->verbose && (hoc_nkept || hoc_nfail)) printf("   (HSD: second-order passes kept in %d iterations, worse than the first direction in %d)\n", hoc_nkept, hoc_nfail);
     if (par->verbose > 1 && (nref_skip || nref_fail)) printf("   (HSD: refinement at the solve floor: %d stopped after the solve, %d skipped)\n", nref_fail, nref_skip);
-    if (par->verbose > 1 && n_inex) printf("   (HSD: %d step%s shortened by the inexact-Newton condition)\n", n_inex, n_inex > 1 ? "s" : "");
-    if (par->verbose > 1 && n_proj) printf("   (HSD: the primal rows restored by a least-norm correction in %d iterations)\n", n_proj);
-    if (par->verbose > 1 && n_ytm) printf("   (HSD: dtau from the normalization row in %d iterations)\n", n_ytm);
-    if (par->verbose > 1 && n_ray) printf("   (HSD: the scale restored along the ray in %d iterations)\n", n_ray);
-    if (par->verbose > 1 && n_gal) printf("   (HSD: the multipliers' component of the primal miss removed in %d iterations)\n", n_gal);
-    free(rp0);
     free(dyd);
     *it_out = it;
     for (int k = 0; k < nb; k++) { free(dX0[k]); free(dZ0[k]); free(dX1[k]); free(dZ1[k]); }
@@ -12182,7 +10585,7 @@ done:
     for (int k = 0; k < nb; k++) free(Zv[k]);
     free(Zv);
     if (par->verbose > 1 && nrebase) printf("   (HSD: residual re-based %d times)\n", nrebase);
-    free(pk_b); free(pk_p); free(pk_q); free(mp_b); free(mp_p); free(mp_q); free(shist); free(phist); free(ihist); free(mhist); free(ghist);
+    free(pk_b); free(pk_p); free(pk_q); free(shist); free(phist); free(ihist); free(mhist); free(ghist);
     if (bord) {
         Sc->bF = NULL; Sc->bP = NULL; free(Sc->bE); Sc->bE = NULL;
         free(bpf); free(bD);
@@ -12218,49 +10621,6 @@ int g_threads_forced = 0;
 static int g_nt_small = 0;   /* the small-problem rule chose one thread (the log's "(problem too small for multithreading)") */
 /* BRISK_TINYMT (deprecated: -threads k forces the count): on only for a positive number; empty, 0 or absent is off */
 static int tinymt_on(void) { const char *e = getenv("BRISK_TINYMT"); return e && atoi(e) > 0; }
-/* the runnable threads on the machine, this one included: the fourth field of /proc/loadavg
- * (Linux), else -1 */
-static int runnable_now(void) {
-#ifdef __linux__
-    char b[96];
-    const int fd = open("/proc/loadavg", O_RDONLY);
-    if (fd < 0) return -1;
-    const ssize_t n = read(fd, b, sizeof b - 1);
-    close(fd);
-    if (n <= 0) return -1;
-    b[n] = 0;
-    const char *p = b;
-    for (int sp = 0; *p && sp < 3; p++) if (*p == ' ') sp++;
-    return *p >= '0' && *p <= '9' ? atoi(p) : -1;
-#else
-    return -1;
-#endif
-}
-/* the runnable threads of this process (state R in /proc/self/task/<tid>/stat), the caller included, or -1 */
-static int runnable_own(void) {
-#ifdef __linux__
-    DIR *d = opendir("/proc/self/task");
-    if (!d) return -1;
-    int n = 0; struct dirent *e;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char path[300], b[512];   /* (a d_name holds up to 255 bytes) */
-        snprintf(path, sizeof path, "/proc/self/task/%s/stat", e->d_name);
-        const int fd = open(path, O_RDONLY);
-        if (fd < 0) continue;
-        const ssize_t k = read(fd, b, sizeof b - 1);
-        close(fd);
-        if (k <= 0) continue;
-        b[k] = 0;
-        const char *q = strrchr(b, ')');          /* the state follows the command name, which may hold spaces */
-        if (q && q[1] == ' ' && q[2] == 'R') n++;
-    }
-    closedir(d);
-    return n;
-#else
-    return -1;
-#endif
-}
 #ifdef __linux__
 static int allowed_cores(cpu_set_t *ms);
 #endif
@@ -12278,7 +10638,7 @@ static int g_threads_asked = 0;
 int brisk_user_threads(int k) {
     int t = k;
     const int a = brisk_avail_cpus();
-    if (k > 0 && a > 0 && k > a && !getenv("BRISK_NOTHREADCAP")) { t = a; g_threads_asked = k; } else g_threads_asked = 0;
+    if (k > 0 && a > 0 && k > a) { t = a; g_threads_asked = k; } else g_threads_asked = 0;
 #ifdef _OPENMP
     if (t > 0) omp_set_num_threads(t);
 #endif
@@ -12302,7 +10662,15 @@ void brisk_user_threads_clear(void) { g_threads_asked = 0; }
  * the snapshot as before */
 static double g_fc_t = -1, g_fc_busy = -1, g_fc_cpu = -1;
 static double fc_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec; }
-static double fc_cpu(void) { struct timespec ts; if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return -1; return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec; }
+/* (1 December 2026, the LP developer) with the CPU time of this process's children that have ended: a file whose name ends
+ * in .gz is read through a `gzip -dc` child (lpio.c), whose CPU time over the short stretch from the process's start to the
+ * solve's start was counted as another process's (0.4 of a core or more), and the solve started with one thread less on an
+ * idle machine. The LP interior-point method keeps the count of its start: parallel_rows-07 (LP, the factor full) 3 of 4
+ * threads, 3.76 s a factorization against 2.84 s from the plain file and 2.75 s with BRISK_NOBUSY=1 */
+static double fc_cpu(void) { struct timespec ts; if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return -1;
+    double c = (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+    struct rusage ru; if (getrusage(RUSAGE_CHILDREN, &ru) == 0) c += (double)ru.ru_utime.tv_sec + 1e-6 * (double)ru.ru_utime.tv_usec + (double)ru.ru_stime.tv_sec + 1e-6 * (double)ru.ru_stime.tv_usec;
+    return c; }
 static double fc_busy(void) {   /* the busy time of all cores so far (s), the first line of /proc/stat, or -1 */
 #ifdef __linux__
     char b[256];
@@ -12321,43 +10689,19 @@ static double fc_busy(void) {   /* the busy time of all cores so far (s), the fi
 }
 static void fc_mark(void) { g_fc_t = fc_now(); g_fc_busy = fc_busy(); g_fc_cpu = fc_cpu(); }
 __attribute__((constructor)) static void fc_init(void) { fc_mark(); }
-static int free_cores_snapshot(void);
 static int free_cores(void) {
 #ifdef __linux__
-    static int snap = -1; if (snap < 0) { const char *e = getenv("BRISK_BUSYSNAP"); snap = e && atoi(e) != 0; }
-    if (snap) return free_cores_snapshot();
     const long on = sysconf(_SC_NPROCESSORS_ONLN);
     { cpu_set_t ms; if (allowed_cores(&ms) < on) return -1; }
     const double t = fc_now(), bz = fc_busy(), cp = fc_cpu();
     const double dt = t - g_fc_t, dbz = bz - g_fc_busy, dcp = cp - g_fc_cpu;
     const int have = g_fc_t >= 0 && g_fc_busy >= 0 && g_fc_cpu >= 0 && bz >= 0 && cp >= 0 && dt >= 0.1;
     fc_mark();
-    if (!have) { if (getenv("BRISK_NTDBG")) printf("   [threads at the start: %.3f s of history, the limit]\n", dt); return -1; }
+    if (!have) return -1;
     double other = (dbz - dcp) / dt;   /* the cores' worth the other processes used */
     if (other < 0) other = 0;
     int fr = (int)((double)on - other + 0.4);
-    if (getenv("BRISK_NTDBG")) printf("   [threads at the start: the others used %.2f cores over %.2f s -> %d free]\n", other, dt, fr);
     return fr < 1 ? 1 : fr > on ? (int)on : fr;
-#else
-    return -1;
-#endif
-}
-static int free_cores_snapshot(void) {
-#ifdef __linux__
-    const long on = sysconf(_SC_NPROCESSORS_ONLN);
-    { cpu_set_t ms; if (allowed_cores(&ms) < on) return -1; }
-    int other = 1 << 30;
-    for (int s = 0; s < 3; s++) {
-        const int r = runnable_now(), own = runnable_own();
-        if (r < 0) return -1;
-        const int o = r - (own >= 1 ? own : 1);
-        if (o < other) other = o;
-        if (other <= 0) break;
-        struct timespec ts = { 0, 1000000 }; nanosleep(&ts, NULL);
-    }
-    if (other < 0) other = 0;
-    const int fr = (int)on - other;
-    return fr < 1 ? 1 : fr;
 #else
     return -1;
 #endif
@@ -12433,7 +10777,7 @@ static double mask_busy_s(void) {
     if (fd < 0) return -1;
     size_t n = 0;
     for (;;) {
-        if (cap - n < 4096) { char *nb = realloc(buf, cap ? 2 * cap : 1 << 16); if (!nb) { close(fd); return -1; } buf = nb; cap = cap ? 2 * cap : 1 << 16; }
+        if (cap - n < 4096) { char *nb = brisk_try_realloc(buf, cap ? 2 * cap : 1 << 16); if (!nb) { close(fd); return -1; } brisk_persist(nb); buf = nb; cap = cap ? 2 * cap : 1 << 16; }
         const ssize_t r = read(fd, buf + n, cap - n - 1);
         if (r <= 0) break;
         n += (size_t)r;
@@ -12503,7 +10847,6 @@ static int nt_decide(int cur, int cap) {
             g_up_t = now; g_up_busy = bz; g_up_cpu = cp;
         } else if (cur == cap) g_up_t = now;
         if (c < 0.3) g_dn_pend = 0;
-        if (getenv("BRISK_NTDBG")) printf("   [threads %d: waiting %.2f, free %.2f -> %d]\n", cur, c, f, want);
         if (want != cur) nt_window_up(now);
 #endif
     }
@@ -12609,7 +10952,6 @@ int brisk_team_begin(int nt) {
     }
     g_nt_cap = nt; g_nt_adapt = adapt;
     { const char *e = getenv("BRISK_THREADTEST"); g_nt_test = e && nt > 1 ? (unsigned)atoi(e) * 2654435761u + 1u : 0; if (g_nt_test) g_nt_adapt = 1; }
-    if (getenv("BRISK_NTDBG")) printf("   [team threads: start %d, rule %s]\n", nt, g_nt_adapt ? "on" : "off");
     return nt;
 #else
     return nt;
@@ -12642,7 +10984,6 @@ void spsym_finish(SpSym *S, int n, int is_lp);
 /* the hub of a block with arrow data, or -1 */
 static int arrow_hub(const Block *B) {
     const int n = B->n;
-    static int dbg = -1; if (dbg < 0) dbg = getenv("BRISK_ARROWDBG") != NULL;
     if (B->type != BLK_SDP || n < 2) return -1;      /* (whatever its Schur route: the cone block is rebuilt from the data) */
     int c1 = -1, c2 = -1, offd = 0;            /* the hub candidates: in every off-diagonal entry */
     for (int t = -1; t < B->ncon; t++) {
@@ -12653,7 +10994,7 @@ static int arrow_hub(const Block *B) {
             const double v = S->val[q];
             if (i == j) {
                 if (nd == 0) dv = v;
-                else if (!(fabs(v - dv) <= 1e-14 * fabs(dv))) { if (dbg) printf("   [arrow n %d: diagonal %.17g vs %.17g in matrix %d]\n", n, v, dv, t); return -1; }
+                else if (!(fabs(v - dv) <= 1e-14 * fabs(dv))) return -1;
                 nd++;
                 continue;
             }
@@ -12661,9 +11002,9 @@ static int arrow_hub(const Block *B) {
             if (c1 < 0 && c2 < 0) { c1 = i; c2 = j; continue; }
             if (c1 >= 0 && c1 != i && c1 != j) c1 = -1;
             if (c2 >= 0 && c2 != i && c2 != j) c2 = -1;
-            if (c1 < 0 && c2 < 0) { if (dbg) printf("   [arrow n %d: no hub, entry (%d,%d) %.3g in matrix %d]\n", n, i, j, v, t); return -1; }
+            if (c1 < 0 && c2 < 0) return -1;
         }
-        if (nd != 0 && nd != n) { if (dbg) printf("   [arrow n %d: %d diagonal entries in matrix %d]\n", n, nd, t); return -1; }
+        if (nd != 0 && nd != n) return -1;
     }
     if (!offd) return -1;
     return c1 >= 0 ? c1 : c2;
@@ -12735,10 +11076,9 @@ static void soc_problem(const Problem *P, Problem *Q, const int *hub, int **ordk
      * pairs of its coordinates (the pattern it then has, as an LP block) are under a quarter of the clique's (the SOCP
      * solver's rule for its large cones)
      * and it has at least 64 constraints; at most LR_MAXCONES cones, the rank of the correction twice that. The setup
-     * of the Schur complement clears the marks when it does not take the sparse factorization. BRISK_SOCLR=0: none */
-    static int lr_env = -1; if (lr_env < 0) { const char *e = getenv("BRISK_SOCLR"); lr_env = !(e && atoi(e) == 0); }
+     * of the Schur complement clears the marks when it does not take the sparse factorization */
     int nlr = 0;
-    for (int k = 0; k < P->nblk && lr_env; k++) {
+    for (int k = 0; k < P->nblk; k++) {
         Block *C = &Q->blk[k];
         if (hub[k] < 0 || C->ncon < 64 || nlr >= LR_MAXCONES) continue;
         double sp = 0;
@@ -12862,7 +11202,6 @@ static double aug_maxstep(const Block *B, const BS *s, const double *D, double *
 static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double **Zio, double *yio, const Params *par,
                        double Ntot, int maxit, double wbudget, double work_it, int verbose, Result *Rio, double bar) {
     const int m = P->m, nb = P->nblk;
-    brisk_memtrace("end phase on the augmented system start");
     for (int k = 0; k < nb; k++) if (P->blk[k].type != BLK_SDP && P->blk[k].type != BLK_LP) return 0;
     AugOp o = { P, S, Sc, malloc(sizeof(size_t) * (nb + 1)), 0, m, NULL, 0.0, wbudget, 0.0 };
     size_t maxlen = 1;
@@ -12887,14 +11226,13 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
          * run has none, the two copies of X and Z, eight work vectors of L and three of N, the MINRES vectors), only when
          * they fit in half of the memory left (the convention of the solver's other memory checks). diamond_patch
          * (Mittelmann, SDP, one block of order 5,477): the phase raised the peak from 6.4 to 10.7 GB, for nothing (the
-         * polished 1.9e-6 kept), where MOSEK's whole solve takes 5.3 GB. BRISK_AUGMEM=0: no check */
-        static int memchk = -1; if (memchk < 0) { const char *e = getenv("BRISK_AUGMEM"); memchk = !(e && atoi(e) == 0); }
+         * polished 1.9e-6 kept), where MOSEK's whole solve takes 5.3 GB */
         extern double brisk_mem_limit(void);
         const double lim = brisk_mem_limit(), need = 8.0 * (23.0 * (double)o.L + 4.0 * (double)m);
         double rss = 0;
         FILE *fs = fopen("/proc/self/statm", "r");
         if (fs) { long pages_total = 0, pages_res = 0; if (fscanf(fs, "%ld %ld", &pages_total, &pages_res) == 2) rss = (double)pages_res * (double)sysconf(_SC_PAGESIZE); fclose(fs); }
-        if (memchk && lim > 0 && need > 0.5 * (lim - rss)) {
+        if (lim > 0 && need > 0.5 * (lim - rss)) {
             if (verbose > 0) printf("   augmented-system end phase skipped: its arrays (%.1f GB) do not fit in half of the memory left (%.1f of %.1f GB)\n", need / 1e9, (lim - rss) / 1e9, lim / 1e9);
             free(o.off); return 0;
         }
@@ -12916,8 +11254,7 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
     double *Rd = malloc(sizeof(double) * o.L), *Rt = malloc(sizeof(double) * o.L), *dX = malloc(sizeof(double) * o.L), *dZ = malloc(sizeof(double) * o.L);
     double *wk = malloc(sizeof(double) * maxlen), *dXa = malloc(sizeof(double) * o.L), *dZa = malloc(sizeof(double) * o.L);
     double *up = malloc(sizeof(double) * N), *gp = malloc(sizeof(double) * o.L);     /* the predictor's solution and g */
-    /* the corrector's second-order term sym(dX~ dZ~) of the predictor's scaled steps, as in the loop (BRISK_AUGSOC=0: none) */
-    static int soc2 = -1; if (soc2 < 0) { const char *e = getenv("BRISK_AUGSOC"); soc2 = e ? atoi(e) != 0 : 1; }
+    /* the corrector's second-order term sym(dX~ dZ~) of the predictor's scaled steps, as in the loop */
     memcpy(yc, yio, sizeof(double) * m);
     Result Rb = *Rio; double best = res_score(Rio); int improved = 0, bad = 0;
     const double t0 = wtime(), s0 = best;
@@ -12969,7 +11306,7 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
             for (int k = 0; k < nb; k++) {
                 const Block *B = &P->blk[k]; BS *s = &S[k]; const size_t len = bsz(B); int n = B->n;
                 const double *H = NULL;
-                if (pass && soc2) {
+                if (pass) {
                     const double *xa = dXa + o.off[k], *za = dZa + o.off[k];
                     if (B->type == BLK_LP) for (int i = 0; i < n; i++) wk[i] = xa[i] * za[i];
                     else { pdgemm("N", "N", &n, &n, &n, &DONE, xa, &n, za, &n, &DZERO, wk, &n); symmetrize(n, wk); }
@@ -12993,7 +11330,7 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
             }
             if (pass) for (size_t i = 0; i < N; i++) u[i] += up[i];
             memcpy(bvec, g, sizeof(double) * o.L); memcpy(bvec + o.L, rp, sizeof(double) * m);
-            { static int mx = -1; static double rt = -1; if (mx < 0) { const char *e = getenv("BRISK_AUGMAXIT"); mx = e ? atoi(e) : 200; e = getenv("BRISK_AUGRTOL"); rt = e ? atof(e) : 1e-12; }
+            { static const int mx = 200; static const double rt = 1e-12;   /* MINRES's step limit and relative tolerance on the augmented system */
               /* the corrector's targets relative to the predictor's start, so that its smaller residual counts */
               const double tm = wtime();
               nit = aug_minres(&o, bvec, u, mx, rt, rtarget, pass ? eta_p : 0, pass ? NULL : &eta_p, &rel); ti_m += wtime() - tm;
@@ -13051,12 +11388,11 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
              * of its average rate and its last step's rate and at its time per step so far, do not fit in the budget
              * left (tiger_texture, Mittelmann, SDP: from 2.6e-3 to 4.5e-4 in 23 s, and the re-solve followed;
              * ni10fv_r4__d3, a user's frame relaxation, SDP: 5.4e-7 -> 1.3e-7 for 50 s of a 76 s solve).
-             * BRISK_AUGPROJ=0: no such stop */
-            static int proj = -1; if (proj < 0) { const char *e = getenv("BRISK_AUGPROJ"); proj = !(e && atoi(e) == 0); }
+             */
             const double wit = o.wused / (it + 1), left = o.wbudget - o.wused;     /* (work units: ISSUES 283) */
             const double rate = fmin(pow(best / s0, 1.0 / (it + 1)), best / prev);
             const double need = rate < 1 ? log(par->tol / best) / log(rate) : INFINITY;
-            if (proj && !(need * wit <= left)) {
+            if (!(need * wit <= left)) {
                 if (verbose > 1) printf("   augmented-system end phase: %.1f more steps of %.2e work units needed for the tolerance at the rate so far, %.2e left: stopped\n", need, wit, left);
                 break;
             }
@@ -13065,9 +11401,8 @@ static int aug_endgame(const Problem *P, BS *S, Schur *Sc, double **Xio, double 
              * polish gains up to about ten times (rose15: 4.05e-8 -> 3.57e-9); a step that does not improve while the phase's
              * best is still above ten times the bar ends it, where three such steps did before (pglib_opf_case13659_pegase,
              * SDP: from 5.8e-5 against a bar of 4.7e-8, three steps of 13-15 s that worsened the score to 30, 31.7 s for
-             * nothing). The phases that were kept improved at every step. BRISK_AUGBAR=0: three steps, as before */
-            static int ab = -1; if (ab < 0) { const char *e = getenv("BRISK_AUGBAR"); ab = !(e && atoi(e) == 0); }
-            if (++bad >= 3 || (ab && bar > 0 && best > 10.0 * bar)) {
+             * nothing). The phases that were kept improved at every step */
+            if (++bad >= 3 || (bar > 0 && best > 10.0 * bar)) {
                 if (verbose > 1 && bad < 3) printf("   augmented-system end phase: no improvement while %.2e is above ten times the polished point's %.2e: stopped\n", best, bar);
                 break;
             }
@@ -13135,10 +11470,10 @@ static void slot_store(AltSlot *a, const Problem *P, double *const *Xk, const do
     double need = 8.0 * m;
     for (int k = 0; k < nb; k++) need += 8.0 * bsz(&P->blk[k]);
     if (!mem_fits(2.0 * need, NULL)) return;
-    a->X = calloc((size_t)nb + 1, sizeof(double *)); a->y = malloc(sizeof(double) * (m + 1)); a->nb = nb;
+    a->X = brisk_try_calloc((size_t)nb + 1, sizeof(double *)); a->y = brisk_try_malloc(sizeof(double) * (m + 1)); a->nb = nb;
     if (!a->X || !a->y) { alt_free(a); return; }
     for (int k = 0; k < nb; k++) {
-        a->X[k] = malloc(sizeof(double) * (bsz(&P->blk[k]) + 1));
+        a->X[k] = brisk_try_malloc(sizeof(double) * (bsz(&P->blk[k]) + 1));
         if (!a->X[k]) { alt_free(a); return; }
         blk_out(P, k, Xk[k], a->X[k]);
     }
@@ -13188,7 +11523,7 @@ int brisk_solve(Problem *P, const Params *par_user, Result *R, double *yout, dou
         if (par_user->xcone[k] < 0) continue;
         if (cone_route && P->blk[k].n >= par_user->soc_minn && arrow_hub(&P->blk[k]) == par_user->xcone[k]) continue;
         const size_t n = P->blk[k].n;
-        Xs[k] = calloc(n * n + 1, sizeof(double));
+        Xs[k] = brisk_try_calloc(n * n + 1, sizeof(double));
         if (!Xs[k]) { for (int q = 0; q < k; q++) if (Xs[q] != Xout[q]) free(Xs[q]); free(Xs); return -1; }
         dense = 1;
     }
@@ -13199,13 +11534,13 @@ int brisk_solve(Problem *P, const Params *par_user, Result *R, double *yout, dou
         dense_to_cone(n, h, Xs[k], Xout[k]);
         free(Xs[k]);
         if (g_alt.have) {                                    /* the earlier point, mapped the same way */
-            double *v = malloc(sizeof(double) * ((size_t)n + 1));
+            double *v = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
             if (!v) { alt_free(&g_alt); continue; }
             dense_to_cone(n, h, g_alt.X[k], v);
             free(g_alt.X[k]); g_alt.X[k] = v;
         }
         if (g_bpt.have) {                                    /* (the bound's point too) */
-            double *v = malloc(sizeof(double) * ((size_t)n + 1));
+            double *v = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
             if (!v) { alt_free(&g_bpt); continue; }
             dense_to_cone(n, h, g_bpt.X[k], v);
             free(g_bpt.X[k]); g_bpt.X[k] = v;
@@ -13222,10 +11557,9 @@ int brisk_solve(Problem *P, const Params *par_user, Result *R, double *yout, dou
  * goes to the SOCP solver, as a problem in SeDuMi format without semidefinite blocks does (sedumi.c): 200,000 blocks of
  * order 2 cost the semidefinite algebra's fixed cost per block several times over (the independent benchmark's tiny_lmi,
  * SDP: 13x MOSEK's time). Returns 1 when it solved P (R, yout, Xout filled as brisk_solve fills them; R->methods 4), 0
- * when P is not such a problem. -socpsolver 0 or BRISK_SDP2SOCP=0: never */
+ * when P is not such a problem. -socpsolver 0: never */
 static int socp_route_on(const Params *par) {
-    static int env = -1; if (env < 0) { const char *e = getenv("BRISK_SDP2SOCP"); env = !(e && atoi(e) == 0); }
-    return env && par->socpsolver && par->soc && !par->dual && !par->mfipm && !par->btrack && !par->bound_side && !par->warm_X && par->hsd != 0;
+    return par->socpsolver && par->soc && !par->dual && !par->mfipm && !par->btrack && !par->bound_side && !par->warm_X && par->hsd != 0;
 }
 /* whether brisk_solve will give P to the SOCP solver (problem_prepare then skips the semidefinite routes' analyses) */
 int brisk_problem_as_socp(const Params *par, const Problem *P) {
@@ -13328,6 +11662,7 @@ static int socp_route(Problem *P, const Params *par, const int *hub, Result *R, 
     SocpProb Q = { m, n, Ap, Ai, Ax, bq, c, 0, nl, nq, qd, 0, NULL };
     SocpOpts o; socp_default_opts(&o);
     o.tol = par->tol; o.verbose = par->verbose >= 2 ? par->verbose - 1 : 0;     /* (its log with -v; the run's own lines follow) */
+    o.ddrelax = 1.0;     /* (24 November 2026: the semidefinite pipeline judges the result on par->tol itself; no relaxation in double-double here) */
     if (par->maxit > 0) o.maxit = par->maxit;
     if (par->timelimit > 0) o.timelimit = fmax(1e-3, par->timelimit - (wtime() - par->t_start));
 #ifdef BRISK_LIBRARY
@@ -13336,14 +11671,6 @@ static int socp_route(Problem *P, const Params *par, const int *hub, Result *R, 
     SocpRes S; memset(&S, 0, sizeof S);
     if (par->verbose > 0) brisk_log_method("the SOCP solver (each semidefinite block is equivalent to a second-order cone)");   /* (ISSUES 725) */
     const int st = socp_solve(&Q, &o, &S);
-    if (getenv("BRISK_SOCPRDBG") && S.x && S.y) {
-        double cx = 0, by = 0, r2 = 0, d2 = 0; double *r = calloc((size_t)m + 1, sizeof(double));
-        for (int j = 0; j < n; j++) { cx += c[j] * S.x[j]; for (int p = Ap[j]; p < Ap[j + 1]; p++) r[Ai[p]] += Ax[p] * S.x[j]; }
-        for (int i = 0; i < m; i++) { by += bq[i] * S.y[i]; r2 += (r[i] - bq[i]) * (r[i] - bq[i]); }
-        for (int j = 0; j < n; j++) { double z = c[j]; for (int p = Ap[j]; p < Ap[j + 1]; p++) z -= Ax[p] * S.y[Ai[p]]; if (S.z) d2 += (z - S.z[j]) * (z - S.z[j]); }
-        printf("   [socp_route: c'x %.10e b'y %.10e |Ax-b| %.2e |c-A'y-z| %.2e]\n", cx, by, sqrt(r2), sqrt(d2));
-        free(r);
-    }
     free(Ap); free(Ai); free(Ax); free(c); free(qd); free(bq);
     if (st == SOCP_INPUT || !S.x || !S.y) { socp_result_free(&S); free(c0); return 0; }
     memset(R, 0, sizeof(*R));
@@ -13395,7 +11722,7 @@ static int brisk_solve_cones(Problem *P, const Params *par_user, Result *R, doub
             xc_complete(P->blk[k].n, hub[k], Xq[k], Xout[k]); free(Xq[k]);
             if (g_alt.have) {                                /* the earlier point, mapped the same way */
                 const size_t n = P->blk[k].n;
-                double *D = malloc(sizeof(double) * (n * n + 1));
+                double *D = brisk_try_malloc(sizeof(double) * (n * n + 1));
                 if (!D) { alt_free(&g_alt); continue; }
                 xc_complete((int)n, hub[k], g_alt.X[k], D);
                 free(g_alt.X[k]); g_alt.X[k] = D;
@@ -13459,7 +11786,6 @@ static int brisk_solve_thr(Problem *P, const Params *par_user, Result *R, double
         const int cap_prev = g_nt_cap, adapt_prev = g_nt_adapt;
         const unsigned test_prev = g_nt_test;
         g_nt_cap = cap; g_nt_adapt = adapt;
-        if (getenv("BRISK_NTDBG")) printf("   [threads: start %d, limit %d, rule %s]\n", nt, cap, adapt ? "on" : "off");
         { const char *e = getenv("BRISK_THREADTEST"); g_nt_test = e && cap > 1 ? (unsigned)atoi(e) * 2654435761u + 1u : 0; if (g_nt_test) g_nt_adapt = 1; }
         if (cap > g_nt_lim) g_nt_lim = cap;
         nt_used(nt);
@@ -13505,7 +11831,6 @@ static int lp_row_copies(Block *B, int row, double v, double *sv, int restore) {
     return c;
 }
 static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, double *yout, double **Xout) {
-    g_solve_t0 = wtime(); g_end_t0 = 0; g_end_last_half = g_end_last_full = 0;   /* (the end phase's budget: a new solve) */
     double t0 = wtime();
     g_drift_held = 0;             /* (set by this solve's embedding run only) */
     /* direction: -1 = automatic. NT costs about 15 n^3 more dense work per SDP block per
@@ -13551,7 +11876,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             double asm_fl = 0;
             for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) asm_fl += P->blk[k].asm_cost;
             const double dense = par_local.hsd_first_c * n3;
-            if (ENV_ON("BRISK_HSDASMDBG")) printf("   [embedding-first rule: dense %.2e, factor %.2e, assembly %.2e]\n", dense, fac, asm_fl);
             /* ... and on tiny problems (below 1e7 flops per iteration either way), where the
              * robustness of the embedding costs nothing (hinf11) */
             if (dense <= fac || dense <= par_local.hsd_first_asm * (fac + asm_fl) || fac + dense < 1e7) {
@@ -13566,22 +11890,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         }
     }
     if (par_local.hsd == 1) par_local.direction = par_local.hsd_dir == 1 ? 1 : 0;   /* HKM or NT in the embedding */
-    if (par_local.hsd == 1 && par_local.hsd_dir < 0) {
-        /* 15 November 2026 (experiment, BRISK_HSDNTAUTO=1): NT in the embedding where its saving on the Schur assembly
-         * (the symmetric product W A W: half of HKM's row products, d6271e98) outweighs its extra dense work. Per
-         * iteration NT - HKM ~ a (12 sum n^3) - b (assembly), fitted on the RDM family (SDP; bench/nt_1115/rdm.txt):
-         * a = 9.2e-11 s a flop (the scaling and its products on blocks of order 300-1500), b = 5.1e-12 (half the
-         * assembly at about 2e11 flops/s on 4 threads): NT when the assembly is at least a/b = 18 times the dense
-         * estimate (BRISK_HSDNTW sets the ratio) */
-        static int ntauto = -1; if (ntauto < 0) { const char *e = getenv("BRISK_HSDNTAUTO"); ntauto = e ? atoi(e) : 0; }
-        static double ntw = -1; if (ntw < 0) { const char *e = getenv("BRISK_HSDNTW"); ntw = e ? atof(e) : 18.0; }
-        double n3 = 0, asm_fl = 0;
-        for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) { const double nk = P->blk[k].n; n3 += nk * nk * nk; asm_fl += P->blk[k].asm_cost; }
-        const int nt = n3 > 0 && asm_fl >= ntw * 12.0 * n3;
-        if (par->verbose > 0 && (ntauto || ENV_ON("BRISK_HSDNTSCAN")))
-            printf("   [direction rule in the embedding: assembly %.2e, dense %.2e (ratio %.1f): %s%s]\n", asm_fl, 12.0 * n3, n3 > 0 ? asm_fl / (12.0 * n3) : 0.0, nt ? "NT" : "HKM", ntauto ? "" : " (not applied)");
-        if (ntauto && nt) par_local.direction = 1;
-    }
     if (par_local.direction < 0) {
         double n3 = 0, mm = P->m;
         for (int k = 0; k < P->nblk; k++)
@@ -13680,8 +11988,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
      * with the final X and Z (ni35 order 3, m = 30,305: y of iteration 46 with X of iteration 56
      * gave a gap of 4.4e-3; iteration 45 had 1.3e-8). At or below 512 MB nothing changes. */
     double polish_cap = par->polish_mem;
-    const char *bce = getenv("BRISK_BESTCAP");                         /* (BRISK_BESTCAP=0: the fixed cap, as until 1.5.3) */
-    if (polish_bytes > polish_cap && !(bce && atoi(bce) == 0)) {
+    if (polish_bytes > polish_cap) {
         double avail = 0, reserve = 1.5 * 8.0 * (double)m * m;
         for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) reserve += 12.0 * 8.0 * (double)bsz(&P->blk[k]);
         mem_fits(0, &avail);
@@ -13708,10 +12015,9 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             if (g_blas_T > 1) BL(openblas_set_num_threads)(1);
         }
         if (par->verbose > 1 && g_par_blk) printf("   parallel over %d blocks\n", nb);
-        g_aop_std = g_par_blk && nb >= 16 && nthreads_cap() > 1 && !getenv("BRISK_AOPSTD0");
+        g_aop_std = g_par_blk && nb >= 16 && nthreads_cap() > 1;
         if (g_aop_std) aop_map_build(P);
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: blocks allocated at %.3fs]\n", wtime() - t0);
     if (keep_best)
         for (int k = 0; k < nb; k++) {
             size_t len = bsz(&P->blk[k]) * sizeof(double);
@@ -13748,9 +12054,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
     }
     Schur Sc = { 0 };
     Sc.m = m;
-    double tsb0 = wtime();
     Sc.SC = sparse_build(P, par, par->verbose);
-    if (getenv("BRISK_SETUPT")) printf("   [setup: %.3fs before sparse_build, sparse_build %.3fs]\n", tsb0 - t0, wtime() - tsb0);
     {   /* 26 October 2026 (ISSUES 292): the long cones' low-rank correction, on the sparse factorization; without it the
          * cones' marks are cleared and their whole term goes into M (the dense matrix and the envelope have no use for it) */
         int nlr = 0, rr = 0;
@@ -13787,13 +12091,10 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             if (par->verbose > 0 && nlp) printf("   %d dense column(s) of the LP variables kept out of the factorization (rank %d)\n", nlp, nlp);
         }
     }
-    double tps0 = wtime();
     schur_asm_setup(&Sc);
     schur_pos_setup(&Sc, P);
-    if (getenv("BRISK_SETUPT")) printf("   [setup: schur_pos_setup %.3fs]\n", wtime() - tps0);
     Sc.E = Sc.SC ? NULL : envelope_build(P, par, par->verbose);
     g_gpc_dense = !Sc.SC && !Sc.E;   /* (the projection's factored A A' only where the solve's own Schur matrix is dense) */
-    if (getenv("BRISK_SETUPT")) printf("   [setup: envelope analysed at %.3fs]\n", wtime() - t0);
     if (Sc.E || Sc.SC) {
         Sc.e1 = malloc(sizeof(double) * m); Sc.e2 = malloc(sizeof(double) * m); Sc.e3 = malloc(sizeof(double) * m);
     } else {
@@ -13828,10 +12129,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         const double w_chol = 2.0e-11 * (double)m * m * m / 3.0;
         const double w_rest = 9.2e-11 * f_asm + 3.9e-8 * 0.5 * (double)m * m + 3.0 * (9.9e-10 * f_dense + 7.8e-9 * f_small + 2.7e-9 * f_aop);
         Sc.allow_float = w_chol >= par->mixed_frac * (w_chol + w_rest);
-        if (ENV_ON("BRISK_KFDBG")) printf("   MIXDBG m %d chol %.3e rest %.3e -> float %d\n", m, w_chol, w_rest, Sc.allow_float);
     }
-    { const char *e = getenv("BRISK_FLMAXPCG"); if (e) g_fl_maxpcg = atoi(e); }
-    { const char *e = getenv("BRISK_LPZSKIP"); g_lpzskip = !(e && atoi(e) == 0); }
     /* deterministic work estimate of one iteration (flop-equivalents): Schur
      * factorization, Schur assembly, dense block algebra. Used to budget the
      * double-double endgame without looking at the clock.                        */
@@ -13853,7 +12151,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         }
     }
     Sc.pivtol = par->pivtol;
-    Sc.reg_ill = par->reg_ill; g_gpc_regill = par->reg_ill; g_last_asmfac = 0; g_lit_relgap = 0; g_lit_relcomp = 0; g_lit_pinf = 1; g_lit_dinf = 1;
+    Sc.reg_ill = par->reg_ill; g_gpc_regill = par->reg_ill; g_lit_relgap = 0; g_lit_relcomp = 0; g_lit_pinf = 1; g_lit_dinf = 1;
     const int ntmode = par->direction == 1;
     R->direction = par->direction;
     /* NT split: factor the (constant) Gram matrix A A' once */
@@ -13909,8 +12207,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         for (int i = 0; i < m; i++) if (P->b0[i] == P->tbR) { tb_row0 = i; break; }
         if (tb_row0 >= 0) {
             tb_sav = calloc(2 * nb + 2, sizeof(double *));
-            { static int fx = -1; if (fx < 0) { const char *e = getenv("BRISK_TBCOPIES"); fx = e ? atoi(e) : 1; }   /* 0: A[t] alone, as before */
-              if (fx) tb_lpc = calloc(nb + 1, sizeof(double *)); }
+            tb_lpc = brisk_try_calloc(nb + 1, sizeof(double *));
             for (int k = 0; k < nb; k++) {
                 Block *B = &P->blk[k];
                 for (int t = 0; t < B->ncon; t++) if (B->con[t] == tb_row0) {
@@ -13931,13 +12228,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             }
         }
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: before start at %.3fs]\n", wtime() - t0);
     start_sdpt3(P, S, y);
-    if (getenv("BRISK_SETUPT")) printf("   [setup: after start at %.3fs]\n", wtime() - t0);
     /* 5.12: not for the centred start of moment relaxations (init 3), which replaces the whole least-
      * squares point below (its two Gram CG solves took 1-2.8 s on the user's (5,7) relaxations) */
     g_probe_cgcap = 0;     /* 23 October 2026: the polish probes' CG cap, set with the least-squares start below (none without it) */
-    if (par->init > 0 && m > 0 && (par->init != 3 || ENV_ON("BRISK_INITLS"))) {
+    if (par->init > 0 && m > 0 && par->init != 3) {
         /* Least-norm primal / least-squares dual on the Gram matrix A A'
          * (= Schur complement at X = Zi = I), then shift into the cone. */
         for (int k = 0; k < nb; k++) {
@@ -13960,16 +12255,15 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             blk_Aop(B, s, s->W, rhs, 1.0);
         }
         /* matrix-free CG first; the starting point needs only modest accuracy */
-    if (getenv("BRISK_SETUPT")) printf("   [setup: before init CG at %.3fs]\n", wtime() - t0);
         double tcg = wtime();
         /* 17 October 2026: the CG solves A A* dy = b, the system the direct start factors (the Schur complement at
          * X = Zi = I), so its work is capped at that of the direct start: the assembly (the routes' cost model) and
          * one factorization (the sparse factor's flops, or m^3/3), against two passes over the constraint data a CG
          * step; CG is skipped when that buys fewer than 20 steps. Counted work, not time: the same start on every
          * machine. mater-5 (2,440 blocks, a factor of 1.6e8 flops): 2 x 200 steps that missed 1e-3 (1.1 s) before
-         * the direct start ran anyway. BRISK_INITCGFULL=1: 200 steps as before. */
+         * the direct start ran anyway. */
         int cg_it = 200;
-        if (!getenv("BRISK_INITCGFULL")) {
+        {
             double wdir = Sc.SC ? schol_flops(Sc.SC) : (double)m * m * m / 3.0, wcg = 0;
             for (int k = 0; k < nb; k++) {
                 const Block *B = &P->blk[k];
@@ -13981,11 +12275,9 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
              * routes at the BLAS-3 rate (c_blas), an entry of a CG step at the scattered rate (c_sparse); counted one to
              * one, a CG step was taken as 20 times cheaper than it is (eopt_60_2000, SDP: 185 steps, 3.5 s, that missed
              * the tolerance before the direct start ran anyway; polylyap_n50_K20: 1.7 s where the direct start takes 0.1) */
-            static int units = -1; if (units < 0) { const char *e = getenv("BRISK_INITUNITS"); units = e ? atoi(e) : 1; }   /* 0: counted one to one, as before */
-            const double steps = wcg > 0 ? (units ? par->c_blas * wdir / (par->c_sparse * wcg) : wdir / wcg) : 1e9;
-            { static int pc = -1; if (pc < 0) { const char *e = getenv("BRISK_PROBECAP"); pc = e ? atoi(e) : 1; }
-              const double ps = wcg > 0 ? par->c_blas * wdir / (par->c_sparse * wcg) : 1e9;
-              g_probe_cgcap = pc ? (int)fmin(1e9, fmax(20.0, ps)) : 0; }
+            const double steps = wcg > 0 ? par->c_blas * wdir / (par->c_sparse * wcg) : 1e9;
+            { const double ps = wcg > 0 ? par->c_blas * wdir / (par->c_sparse * wcg) : 1e9;
+              g_probe_cgcap = (int)fmin(1e9, fmax(20.0, ps)); }
             /* (only where the CG's full budget is work that counts, 1e9 flops or more: below, the two starts cost
              * little either way and the CG's, the more accurate, is kept; on small ill-posed problems the start
              * steers the path: hinf4 13 -> 18 iterations, gpp124-1 OPTIMAL -> reduced accuracy with the direct one) */
@@ -14037,8 +12329,8 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     /* 8 November 2026: iterative refinement against A A' itself, up to the CG's target (1e-10): the factor
                      * of an ill-conditioned A A' leaves 6e-8 on nn_n10_m100_K (an occupation measure, SDP), where the CG's
                      * start has 5e-11. A round: one product with A A', one solve with the factor; kept while it falls.
-                     * BRISK_INITREF=0: none */
-                    { static int nref = -1; if (nref < 0) { const char *e = getenv("BRISK_INITREF"); nref = e ? atoi(e) : 3; }
+                     * At most nref rounds */
+                    { static const int nref = 3;   /* the rounds of refinement of the start's solve with A A' */
                       if (nref > 0 && rf > 1e-10 && rf < 1.0) {
                           double *rr = malloc(sizeof(double) * (m + 1)), *ee = malloc(sizeof(double) * (m + 1)), *x0 = malloc(sizeof(double) * (m + 1));
                           for (int round = 0; round < nref && rf > 1e-10; round++) {
@@ -14095,8 +12387,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     az = fmax(az, -lz);
                 }
             }
-            static double x0sx = -1, x0sz = -1;
-            if (x0sx < 0) { const char *e1 = getenv("BRISK_X0SX"), *e2 = getenv("BRISK_X0SZ"); x0sx = e1 ? atof(e1) : 1.0; x0sz = e2 ? atof(e2) : 1.0; }   /* (test) the constants of the shifts */
+            static const double x0sx = 1.0, x0sz = 1.0;   /* the constants of the shifts of the least-norm X and the least-squares Z */
             double shx = ax >= -1e-8 ? x0sx + ax : 0.0;
             double shz = az >= -1e-8 ? x0sz + az : 0.0;
             /* 5.12: on the dual side the shift is continuous in lambda_min: Z0 gets lambda_min >= 1
@@ -14107,35 +12398,8 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
              * No file of the 188 of the regression list has a positive definite least-squares Z (the
              * same results). The primal side keeps its rule: a positive definite least-norm X is a
              * multiple of the identity on the max-cut and partitioning problems, and the shift cost
-             * them iterations (mcp 300 -> 328, gpp 346 -> 360). BRISK_X0CONT (bits: 1 primal, 2 dual;
-             * default 2, 0 the rule before) */
-            { static int x0c = -1; if (x0c < 0) x0c = getenv("BRISK_X0CONT") ? atoi(getenv("BRISK_X0CONT")) : 2;
-              if (x0c & 1) shx = fmax(0.0, x0sx + ax);
-              if (x0c & 2) shz = fmax(0.0, x0sz + az); }
-            static int x0df = -1; if (x0df < 0) x0df = getenv("BRISK_X0DFEAS") ? atoi(getenv("BRISK_X0DFEAS")) : 0;
-            const int dfeas = x0df && az < -1e-8;     /* (test) the least-squares Z is strictly dual feasible: kept, X0 = mu Z0^-1 */
-            if (dfeas) shz = 0.0;
-            static int x0rule = -1; if (x0rule < 0) { const char *e = getenv("BRISK_X0RULE"); x0rule = e ? atoi(e) : 0; }
-            if (ENV_ON("BRISK_SCALEDBG") || x0rule) {
-                double tx0 = 0, tz0 = 0, nx0 = 0, nz0 = 0, nd0 = 0;
-                for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; const int n = B->n; const size_t len = bsz(B);
-                    for (int i = 0; i < (B->type == BLK_SOC ? 1 : n); i++) { const size_t d = B->type != BLK_SDP ? (size_t)i : (size_t)i * n + i; tx0 += S[k].X[d]; tz0 += S[k].Z[d]; }
-                    nx0 += ddot_n(len, S[k].X, S[k].X); nz0 += ddot_n(len, S[k].Z, S[k].Z); nd0 += B->type == BLK_SOC ? 1 : n; }
-                if (ENV_ON("BRISK_SCALEDBG"))
-                    printf("   SCALEDBG least-norm X: tr %.3e |X|F %.3e lmin %.3e; least-squares Z: tr %.3e |Z|F %.3e lmin %.3e; ndim %.0f -> shifts %.3e %.3e\n",
-                           tx0, sqrt(nx0), -ax, tz0, sqrt(nz0), -az, nd0, shx, shz);
-                /* (test) relative shifts: |lambda_min| plus the root mean square size of the least-norm
-                 * point per dimension (factor BRISK_X0C, default 1) instead of 1 */
-                if (x0rule == 2) {
-                    const char *e = getenv("BRISK_X0C"); const double c = e ? atof(e) : 1.0;
-                    const double rx = c * sqrt(nx0 / fmax(nd0, 1.0)), rz = c * sqrt(nz0 / fmax(nd0, 1.0));
-                    shx = ax >= -1e-8 ? ax + fmax(rx, 1e-8) : 0.0;
-                    shz = az >= -1e-8 ? az + fmax(rz, 1e-8) : 0.0;
-                }
-                /* (test) Mehrotra's rule without absolute constants: 1.5 |lambda_min| where negative,
-                 * then the balancing of the second pass (both sides raised by 1/2 <X,Z>/tr) */
-                if (x0rule == 3) { shx = ax > 0 ? 1.5 * ax : 0.0; shz = az > 0 ? 1.5 * az : 0.0; }
-            }
+             * them iterations (mcp 300 -> 328, gpp 346 -> 360) */
+            shz = fmax(0.0, x0sz + az);
             for (int pass = 0; pass < 2; pass++) {
                 trX = trZ = xz = 0;
                 for (int k = 0; k < nb; k++) {
@@ -14149,31 +12413,10 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     }
                     xz += ddot_n(bsz(B), s->X, s->Z);
                 }
-                if ((par->init < 2 && x0rule != 3) || pass == 1) break;
+                if (par->init < 2 || pass == 1) break;
                 /* Mehrotra balancing: raise both sides until complementarity is centred */
                 shx = 0.5 * xz / trZ;
                 shz = 0.5 * xz / trX;
-            }
-            if (dfeas) {
-                /* X0 = mu Z0^-1 with the trace of the shifted least-norm X: X0 Z0 = mu I exactly */
-                double tri = 0;
-                for (int k = 0; k < nb; k++) {
-                    const Block *B = &P->blk[k]; BS *s = &S[k]; const int n = B->n; const size_t len = bsz(B);
-                    if (B->type == BLK_LP) { for (int i = 0; i < n; i++) { s->W[i] = 1.0 / s->Z[i]; tri += s->W[i]; } continue; }
-                    if (B->type == BLK_SOC) { soc_inv(n, s->Z, s->W); tri += s->W[0]; continue; }
-                    memcpy(s->W, s->Z, sizeof(double) * len);
-                    int info = chol_lower(n, s->W);
-                    if (info == 0) { BL(dpotri_)("L", &n, s->W, &n, &info); }
-                    for (int j = 0; j < n; j++) for (int i = 0; i < j; i++) s->W[i + (size_t)j * n] = s->W[j + (size_t)i * n];
-                    for (int i = 0; i < n; i++) tri += s->W[i + (size_t)i * n];
-                }
-                const double mu0 = trX / fmax(tri, 1e-300);
-                for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); for (size_t i = 0; i < len; i++) S[k].X[i] = mu0 * S[k].W[i]; }
-                if (ENV_ON("BRISK_SCALEDBG")) printf("   SCALEDBG dual-feasible start: X0 = %.3e Z0^-1 (tr Z0^-1 %.3e)\n", mu0, tri);
-            }
-            if (x0rule == 1 && trX > 0 && trZ > 0) {   /* (test) equal traces, the product kept */
-                const double fx = sqrt(trZ / trX), fz = 1.0 / fx;
-                for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); for (size_t i = 0; i < len; i++) { S[k].X[i] *= fx; S[k].Z[i] *= fz; } }
             }
             for (int k = 0; k < nb; k++) {
                 const Block *B = &P->blk[k];
@@ -14202,12 +12445,9 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         else start_sdpt3(P, S, y);          /* Gram matrix unusable: fall back */
         Sc.nreg = 0; Sc.pcg_iters = 0; Sc.want_double = 0; Sc.nfloat = 0;
     }
-    {   /* (test) BRISK_X0RULE=4: the centred start X0 = xi I, Z0 = eta I, y0 = 0 of the scaled
-         * problem (BRISK_X0XI, BRISK_X0ETA, default 1: MOSEK's start) */
-        const char *e = getenv("BRISK_X0RULE");
-        if ((e && atoi(e) == 4) || par->init == 3) {
-            const char *ex = getenv("BRISK_X0XI"), *ez = getenv("BRISK_X0ETA");
-            const double xi = ex ? atof(ex) : par->init == 3 ? 0.3 : 1.0, eta = ez ? atof(ez) : 1.0;
+    {   /* the centred start X0 = xi I, Z0 = eta I, y0 = 0 of the scaled problem (-init 3) */
+        if (par->init == 3) {
+            const double xi = par->init == 3 ? 0.3 : 1.0, eta = 1.0;
             memset(y, 0, sizeof(double) * m);
             for (int k = 0; k < nb; k++) {
                 const Block *B = &P->blk[k]; BS *s = &S[k]; const int n = B->n; const size_t len = bsz(B);
@@ -14221,30 +12461,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             }
         }
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: init point done at %.3fs]\n", wtime() - t0);
     if (par->warm_X && par->warm_lam > 0) {
         /* 4.29 warm start: X0 = lam Xw + (1 - lam) X0 (and Z, y); positive definite as long
          * as Xw is positive semidefinite; checked, the cold start is kept otherwise     */
         const double lam = par->warm_lam;
         int ok = 1;
-        if (ENV_ON("BRISK_WARMSCALE")) {
-            /* scale-only variant: the cold start rescaled to the traces of the first point */
-            double tw = 0, ts = 0, uw = 0, us = 0;
-            for (int k = 0; k < nb; k++) {
-                const Block *B = &P->blk[k]; const int n = B->n;
-                for (int i = 0; i < n; i++) {
-                    size_t d = B->type == BLK_LP ? (size_t)i : (size_t)i * n + i;
-                    tw += par->warm_X[k][d]; ts += S[k].X[d]; uw += par->warm_Z[k][d]; us += S[k].Z[d];
-                }
-            }
-            const double fx = pow(fmax(tw, 1e-300) / ts, lam), fz = pow(fmax(uw, 1e-300) / us, lam);
-            for (int k = 0; k < nb; k++) {
-                const size_t len = bsz(&P->blk[k]);
-                for (size_t i = 0; i < len; i++) { S[k].X[i] *= fx; S[k].Z[i] *= fz; }
-            }
-            if (par->verbose) printf("   scaled start: X x %.3g, Z x %.3g\n", fx, fz);
-            ok = -1;
-        }
         for (int k = 0; k < nb && ok == 1; k++) {
             const Block *B = &P->blk[k];
             BS *s = &S[k];
@@ -14312,7 +12533,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             if (par->verbose > 1) printf("   trace bound row %d: slack %.3g of %.3g (tr X0 %.3g)\n", tb_row0, s0, Rs, trX0);
         }
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: before R0 at %.3fs]\n", wtime() - t0);
     /* initial dual residual: its pattern is invariant, Rd_k = theta_k * R0 */
     double theta = 1.0, r0norm = 0;
     for (int k = 0; k < nb; k++) {
@@ -14327,7 +12547,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
     }
     r0norm = sqrt(r0norm);
     int nrebase = 0;
-    if (getenv("BRISK_SETUPT")) printf("   [setup: before zsp_setup at %.3fs]\n", wtime() - t0);
     /* 5.12: dense X, sparse Z (the standard HKM loop; the correctors use the dense factor) */
     int nzsp = 0;
     if (!nt && par->max_correctors <= 0)
@@ -14358,22 +12577,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
     int status = 3, stall = 0, it;
     double alp = 0, ald = 0, sigma = 0;
     EndRules ER_std; endrules_init(&ER_std, dd_small_problem(P, par), (par_user->hsd < 0 && !par->no_retry) ? par->retry_acc : 0.0);
-    if (par->tol < 1e-8 && !getenv("BRISK_NOFLOOR")) ER_std.floor_at = fmin(1e-8, 100.0 * par->tol);
+    if (par->tol < 1e-8) ER_std.floor_at = fmin(1e-8, 100.0 * par->tol);
     double best_score = 1e300;
     int it_best = 0;
     Result best = *R;
     double *ybest = calloc(m, sizeof(double));
-    /* 2 November 2026 (the owner: "try passing a well centered iterate"; ISSUES 737): the infeasible-start method's last
-     * well-centred iterate (both steps at least 0.5), kept for the self-dual embedding's start when this attempt fails.
-     * Experiment: BRISK_WARMC = lambda (the blend lambda X_w + (1 - lambda) X_0 of the embedding's start) */
-    static double wc_lam = -1; if (wc_lam < 0) { const char *e = getenv("BRISK_WARMC"); wc_lam = e ? atof(e) : 0.0; }
-    const int wc_on = wc_lam > 0 && par->hsd != 1 && par_user->hsd < 0 && !par->no_retry;
-    double **wcX = NULL, **wcZ = NULL, *wcy = NULL; int wc_it = -1;
-    /* the ladder (the owner: "what about passing an earlier point"): a well-centred snapshot each time mu has fallen a
-     * hundredfold since the last one; two slots, the latest level (A) and the one before (B); BRISK_WARMD = 1 hands
-     * over A, 2 hands over B (default 1); BRISK_WARMC = lambda as above (1: the snapshot itself) */
-    static int wc_depth = -1; if (wc_depth < 0) { const char *e = getenv("BRISK_WARMD"); wc_depth = e ? atoi(e) : 1; }
-    double **wbX = NULL, **wbZ = NULL, *wby = NULL; int wb_it = -1; double wc_mu = -1;
     double *slowh = (par->std_slow > 0 && par_user->hsd < 0 && !par->no_retry && par->hsd != 1)
                     ? calloc(par->maxit + 2, sizeof(double)) : NULL;
     R->methods |= par->hsd == 1 ? 2 : 1;
@@ -14396,6 +12604,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         double td = wtime();
         /* inverse of Z (HKM) or the NT scaling point W (stored in Zi) */
         int nt_fail = 0;
+        const int pmb_ = brisk_par_mark();
         PBLK_FOR(k, nb, {
             const Block *B = &P->blk[k];
             BS *s = &S[k];
@@ -14408,21 +12617,16 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             }
             else if (B->type == BLK_LP) { for (int i = 0; i < n; i++) s->Zi[i] = 1.0 / s->Z[i]; }
             else if (s->zon) {                                  /* 5.12: Z^{-1} from the sparse factor */
-                if (getenv("BRISK_ZINVOLD")) {
-                    memset(s->Zi, 0, sizeof(double) * bsz(B));
-                    for (int i = 0; i < n; i++) s->Zi[i + (size_t)i * n] = 1.0;
-                    schol_solve_rows(s->zf, s->Zi, n, n);
-                    symmetrize(n, s->Zi);
-                } else schol_inverse(s->zf, s->Zi, n);
+                schol_inverse(s->zf, s->Zi, n);
             } else {
                 memcpy(s->Zi, s->LZ, sizeof(double) * bsz(B));
                 (void)brisk_dpotri_full(n, s->Zi, n);           /* 5.12: in panels on the threads from n = 768 */
             }
         });
+        brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+          * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
         if (nt_fail) { status = 4; break; }
         /* residuals and objectives */
-        double zph = wtime(), zsc0 = R->t_schur + R->t_chol;
-        if (ZT_ON()) g_zt[0] += zph - td;
         memcpy(rp, P->b, sizeof(double) * m);
         double pobj = 0, xz = 0, rdn2 = 0, nCR2 = 0, dev2 = 0;
         for (int k = 0; k < nb; k++) blk_Aop(&P->blk[k], &S[k], S[k].X, rp, -1.0);
@@ -14491,29 +12695,26 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         else if (par->verbose)
             printf("%3d %+.8e %+.8e %.2e %.2e %.2e %.2e %.3f %.3f %.3f %6.2f\n", it, -po, -dob,
                    R->pinf, R->dinf, R->relgap, sc * mu, alp, ald, sigma, wtime() - t0);
-        {   /* 1 November 2026 (ISSUES 737), a measurement only (BRISK_EARLYDBG=1): where two rules that would end the
-             * infeasible-start method early would fire. A: the primal error risen a thousandfold from its lowest value
-             * (below 1e-8) while the gap is still open; C: from iteration 10, ten iterations in a row with primal steps
-             * below 0.25 and the primal error down less than tenfold over them */
-            static int edbg = -1; if (edbg < 0) edbg = ENV_ON("BRISK_EARLYDBG");
-            /* Rule A is on by default since 1 November 2026 (BRISK_EARLYA=0 turns it off). It fires only when the
+        {   /* 1 November 2026 (ISSUES 737): two rules that would end the infeasible-start method early. A: the primal
+             * error risen a thousandfold from its lowest value (below 1e-8) while the gap is still open; C (printed only):
+             * from iteration 10, ten iterations in a row with primal steps below 0.25 and the primal error down less than
+             * tenfold over them */
+            /* Rule A is on by default since 1 November 2026. It fires only when the
              * primal error, once below the tolerance, has risen above it again (a thousandfold from its lowest value)
              * while the gap is still ten times the tolerance: the attempt has lost the feasibility it had and cannot
              * meet the tolerance without regaining it. On the mezo set it fired on exactly the five solves that ended
              * in the self-dual re-solve (buck5, vibra4, vibra5, trto4, trto5) and on none that succeeded; the first
              * form (a rise from below 1e-8, any level) also fired on exactly feasible starts (max-cut, a rise from 0 to
              * 1e-16) and on shmup3 (6.6e-10, harmless) */
-            static int earlya = -1; if (earlya < 0) { const char *e = getenv("BRISK_EARLYA"); earlya = !e || atoi(e) != 0; }
             static double pmin, ph[11]; static int fa, fc, nsh;
-            if (edbg || earlya) {
+            {
                 if (it == 0) { pmin = 1e300; fa = fc = 0; nsh = 0; g_early_a_ended = 0; }
                 if (R->pinf < pmin) pmin = R->pinf;
                 if (!fa && pmin < par->tol && R->pinf > par->tol && R->pinf > 1e3 * pmin && R->relgap > 10 * par->tol) {
                     fa = 1;
-                    if (edbg) printf("   [early rule A would fire at iteration %d: primal error %.1e, lowest %.1e, gap %.1e, %.2f s]\n", it, R->pinf, pmin, R->relgap, wtime() - t0);
-                    /* (under test, BRISK_EARLYA=1: the attempt ends here; its best iterate is the one kept before the rise,
-                     * so the outcome is that of the stall rules below, ten or so iterations sooner) */
-                    if (earlya) { if (par->verbose > 0) printf("   the primal error has risen a thousandfold from its lowest value with the gap open: the attempt ends\n"); g_early_a = 1; }
+                    /* the attempt ends here; its best iterate is the one kept before the rise, so the outcome is that of
+                     * the stall rules below, ten or so iterations sooner */
+                    { if (par->verbose > 0) printf("   the primal error has risen a thousandfold from its lowest value with the gap open: the attempt ends\n"); g_early_a = 1; }
                 }
                 nsh = alp < 0.25 && it > 0 ? nsh + 1 : 0;
                 for (int q = 0; q < 10; q++) ph[q] = ph[q + 1];
@@ -14522,11 +12723,9 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     fc = 1; printf("   [early rule C would fire at iteration %d: ten steps below 0.25, primal error %.1e from %.1e, %.2f s]\n", it, R->pinf, ph[0], wtime() - t0); }
             }
         }
-        dump_xz(P, S, y, it, 1.0);
         if (!isfinite(po) || !isfinite(dob)) { status = 4; break; }
         if (g_early_a) { g_early_a = 0; g_early_a_ended = 1; status = 4; break; }   /* (ISSUES 737, rule A) */
         double score = res_score(R);
-        if (ENV_ON("BRISK_SCOREDBG")) printf("   SCORE it %d score %.3e comp %.3e best %.3e itbest %d t %.4f\n", it, score, R->relcomp, fmin(score, best_score), score < best_score ? it : it_best, wtime() - par->t_start);
         btrack_offer(par, P, S, y, 1.0, sc * mu, R, it);
         rcand_offer(&rc, P, S, y, 1.0, R, it);
         const int improved_er = score < best_score;
@@ -14541,33 +12740,10 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     else { pcopy(len, S[k].Zb, S[k].Z); S[k].zbc = 1; }
                 }
         }
-        if (wc_on && it > 0 && alp >= 0.5 && ald >= 0.5 && (wc_mu < 0 || sc * mu <= 0.01 * wc_mu)) {
-            if (!wcX) {
-                double need = 2.0 * 8.0 * m;
-                for (int k = 0; k < nb; k++) need += 2.0 * 16.0 * bsz(&P->blk[k]);
-                double avail = 0;
-                if (mem_fits(need, &avail)) {
-                    wcX = calloc(nb, sizeof(double *)); wcZ = calloc(nb, sizeof(double *)); wcy = malloc(sizeof(double) * (m + 1));
-                    wbX = calloc(nb, sizeof(double *)); wbZ = calloc(nb, sizeof(double *)); wby = malloc(sizeof(double) * (m + 1));
-                    for (int k = 0; k < nb; k++) {
-                        wcX[k] = malloc(sizeof(double) * (bsz(&P->blk[k]) + 1)); wcZ[k] = malloc(sizeof(double) * (bsz(&P->blk[k]) + 1));
-                        wbX[k] = malloc(sizeof(double) * (bsz(&P->blk[k]) + 1)); wbZ[k] = malloc(sizeof(double) * (bsz(&P->blk[k]) + 1));
-                    }
-                }
-            }
-            if (wcX) {
-                if (wc_it >= 0) {   /* the latest level moves to the slot before it */
-                    double **t1 = wbX; wbX = wcX; wcX = t1; double **t2 = wbZ; wbZ = wcZ; wcZ = t2; double *t3 = wby; wby = wcy; wcy = t3; wb_it = wc_it;
-                }
-                for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]); pcopy(len, wcX[k], S[k].X); pcopy(len, wcZ[k], S[k].Z); }
-                memcpy(wcy, y, sizeof(double) * m);
-                wc_it = it; wc_mu = sc * mu;
-            }
-        }
         if (res_score(R) < par->tol) { status = 0; break; }
         /* 5.12: as in the embedding (hsd_run): a best iterate that meets the tolerance in the
          * DIMACS measures, not improved on by this iteration, is returned */
-        if (dstop_on() && keep_best && it > it_best && dimacs_score(&best) <= 0.5 * par->tol) {
+        if (keep_best && it > it_best && dimacs_score(&best) <= 0.5 * par->tol) {
             if (par->verbose > 1) printf("   the best iterate (%d) meets the tolerance in the DIMACS measures (%.1e), stopping\n", it_best, dimacs_score(&best));
             g_dstop = 1; status = 4; break;
         }
@@ -14600,7 +12776,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         /* slow progress with the embedding still to come: the best score has not halved in
          * std_slow iterations near the end; the retry (from scratch) is cheaper than the
          * tail (buck3: 60 iterations at 1e-6 .. 5e-7)                                   */
-        if (getenv("BRISK_YDBG")) { double ym = 0; for (int i = 0; i < m; i++) ym = fmax(ym, fabs(y[i])); printf("   [it %d: max |y| %.3e, best score %.2e]\n", it, ym, best_score); }
         if (slowh) {
             slowh[it] = best_score;
             if (it >= 2 * par->std_slow && best_score < par->slow_gate && best_score > par->retry_acc &&
@@ -14633,20 +12808,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                 }
             }
             if (theta * r0norm <= 1e-13) theta = 0.0;
-        }
-
-        if (getenv("BRISK_CENTRALITY")) {
-            /* centrality of the LP part: spread of x_i z_i / mu (1 = perfectly centred) */
-            double lo = 1e300, hi = 0;
-            for (int k = 0; k < nb; k++) {
-                if (P->blk[k].type != BLK_LP) continue;
-                for (int i = 0; i < P->blk[k].n; i++) {
-                    double v = S[k].X[i] * S[k].Z[i] / mu;
-                    if (v < lo) lo = v;
-                    if (v > hi) hi = v;
-                }
-            }
-            if (hi > 0) printf("     [centrality: min x_i z_i / mu = %.2e, max = %.2e]\n", lo, hi);
         }
 
         /* ---- Schur complement ---- */
@@ -14736,7 +12897,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         R->t_dense += wtime() - td;
 
         /* ---- predictor ---- */
-        if (ZT_ON()) { const double t_ = wtime(); g_zt[1] += t_ - zph - (R->t_schur + R->t_chol - zsc0); zph = t_; zsc0 = R->t_schur + R->t_chol; }
         if (nt) {
             td = wtime();
             memset(rhs, 0, sizeof(double) * m);
@@ -14818,18 +12978,14 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         R->t_dense += wtime() - td;
         }
         double tst = wtime();
-        if (ZT_ON()) g_zt[2] += tst - zph - (R->t_schur + R->t_chol - zsc0);
         /* Predictor step lengths only feed the centering heuristic. A looser Lanczos
          * pays off only when step lengths are a noticeable part of the work (large
          * dense blocks); otherwise the more accurate sigma saves iterations. */
         int loose = loose_pred;
         lz_tol = loose ? 0.1 : 0.02;
         int kp = loose ? (par->lanczos_k < 12 ? par->lanczos_k : 12) : par->lanczos_k;
-        double zt0 = wtime();
         double ap = fmin(1.0, maxstep(P, S, 1, kp));
-        double zt1 = wtime();
         double ad = fmin(1.0, maxstep(P, S, 0, kp));
-        if (ZT_ON()) { g_zt[3] += zt1 - zt0; g_zt[4] += wtime() - zt1; }
         lz_tol = 0.02;
         R->t_step += wtime() - tst;
         double xdz = 0, dxz = 0, dxdz = 0;
@@ -14996,13 +13152,12 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             R->t_dense += wtime() - td;
         } else {
         td = wtime();
-        zph = td;
         memset(qv, 0, sizeof(double) * m);
         PBLK_FOR(k, nb, {
             const Block *B = &P->blk[k];
             BS *s = &S[k];
             if (B->type == BLK_LP) for (int i = 0; i < B->n; i++) s->Q[i] = s->Zi[i] * s->dZ[i] * s->dX[i];
-            else if (s->zon && zmerge_on()) {
+            else if (s->zon) {
                 /* 5.12: A(Zi dZp dXp) from the dense Zi; the product goes into the corrector's */
                 zsp_compact(B->n, s, s->dZ, s->zdp);
                 aop_zifr(B->n, s, s->zdp, s->dX, s->Q);
@@ -15015,7 +13170,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         for (int i = 0; i < m; i++) rhs[i] = P->b[i] - smu * a0[i] + qv[i] + h[i];
         R->t_dense += wtime() - td;
         tc = wtime();
-        if (ZT_ON()) g_zt[5] += tc - zph;
         relc = schur_solve(&Sc, rhs, dy, 0);
         if (ENV_ON("BRISK_DEBUG"))
             printf("     [corrector solve rel res %.1e, reg %.1e, min pivot %.1e, pcg total %d, |rhs| %.2e, |dy| %.2e]\n",
@@ -15035,7 +13189,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             if (B->type == BLK_LP) {
                 for (int i = 0; i < B->n; i++)
                     s->dX[i] = smu * s->Zi[i] - s->Zi[i] * s->dZ[i] * s->X[i] - s->Q[i] - s->X[i];
-            } else if (s->zon && zmerge_on()) {                     /* Zi (dZc X + dZp dXp) */
+            } else if (s->zon) {                     /* Zi (dZc X + dZp dXp) */
                 if (CNT_ON()) {
                     _Pragma("omp atomic")
                     cnt_zfr++;
@@ -15054,7 +13208,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         R->t_dense += wtime() - td;
         }
 
-        if (ZT_ON()) { const double t_ = wtime(); g_zt[6] += t_ - td; zph = t_; zsc0 = R->t_schur + R->t_chol; }
         /* ---- refinement of the full Newton system: enforce A(dX) = rp ----
          * Near a degenerate optimum the rhs is a sum of O(1/mu) terms that
          * cancel, so A(dX) can miss rp by far more than the Schur residual.  */
@@ -15103,14 +13256,10 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             }
             nrefine++;
         }
-        if (ZT_ON()) g_zt[7] += wtime() - zph - (R->t_schur + R->t_chol - zsc0);
         /* ---- multiple centrality correctors (only when factorization dominates) ---- */
         tst = wtime();
-        zt0 = wtime();
         double apr = fmin(1.0, maxstep(P, S, 1, par->lanczos_k));
-        zt1 = wtime();
         double adr = fmin(1.0, maxstep(P, S, 0, par->lanczos_k));
-        if (ZT_ON()) { g_zt[8] += zt1 - zt0; g_zt[9] += wtime() - zt1; }
         R->t_step += wtime() - tst;
         double it_fact = (R->t_schur + R->t_chol) - fact_before;
         double it_dense = (R->t_dense + R->t_step) - dense_before;
@@ -15175,11 +13324,8 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             }
         }
 
-        zt0 = wtime();
         int okp = try_step(P, S, 1, &ap);
-        zt1 = wtime();
         int okd = try_step(P, S, 0, &ad);
-        if (ZT_ON()) { g_zt[10] += zt1 - zt0; g_zt[11] += wtime() - zt1; }
         R->t_step += wtime() - tst;
         if (!okp || !okd) { status = 4; break; }
         for (int i = 0; i < m; i++) y[i] += ad * dy[i];
@@ -15208,7 +13354,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * user's cut SDP, ni10fv order 3: lambda_min -4e-4, an eigenvalue term of 9e-5 against <C,X> 2.8e-5; the
          * bound 1.18e-4 -> 2.80e-5). Stored before a fallback candidate overwrites S.Xb below, and kept then */
         if (Xout && (par->bound_side & 1)) {
-            double **Xi = malloc(sizeof(double *) * (nb + 1));
+            double **Xi = brisk_try_malloc(sizeof(double *) * (nb + 1));
             if (Xi) { for (int k = 0; k < nb; k++) Xi[k] = S[k].Xb; slot_store(&g_bpt, P, Xi, ybest, &best, "the method's iterate before the polishes"); free(Xi); }
             bpt_kept = 1;
         }
@@ -15240,8 +13386,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             memcpy(y, ybest, sizeof(double) * m);
             if (keep_best) xsrc = 1;
             else mixed = 1;       /* X and Z of the best iterate were not stored */
-            g_end_t0 = wtime(); g_end_budget = end_share() * (g_end_t0 - g_solve_t0);   /* (the end phase's budget, end_allow) */
-            if (getenv("BRISK_ENDDBG")) printf("   [end phase: budget %.3f s (solve start %.3f, now %.3f)]\n", g_end_budget, g_solve_t0, g_end_t0);
             if (par->verbose) printf("   returning best iterate (iteration %d)%s\n", it_best,
                                      mixed ? " (y only: X, Z of the final iterate)" : "");
         }
@@ -15256,13 +13400,10 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         const int timeout = status == ST_TIME || brisk_time_up(par);
         /* 20 October 2026: not after the drift guard held a stop back (BRISK_DRIFT=1): the continuation's iterate has the
          * value the guard waited for, and the endgame on it cost the most of the guard's time (qap9 0.75 -> 3.1 s, control8
-         * 1.3 -> 2.3 s; the values the same or near). BRISK_DRIFTDD=1: the endgame as before */
-        static int drift_dd = -1; if (drift_dd < 0) { const char *e = getenv("BRISK_DRIFTDD"); drift_dd = e ? atoi(e) != 0 : 0; }
-        const int skip_dd_drift = g_drift_held && !drift_dd;
-        g_pol_s0 = res_score(R); g_pol_t0 = wtime();     /* (BRISK_POLDBG: the score and the clock before the end steps) */
+         * 1.3 -> 2.3 s; the values the same or near) */
+        const int skip_dd_drift = g_drift_held;
         g_polseg_tol = par->tol;                          /* (the polish's segment step: the tolerance it aims at) */
         g_polseg_tend = par->timelimit > 0 ? par->t_start + par->timelimit : 0;
-        g_polseg_t0 = par->t_start > 0 ? par->t_start : g_solve_t0;   /* (10 November 2026: t_start is 0 when the caller sets none) */
         g_polseg_red = par->red_acc;
         /* 1 November 2026 (a user's report on diamond_patch, Mittelmann, SDP: 314 s of polishes and of the end phase on the
          * infeasible-start method's result at 8e-2, which the re-solve with the self-dual embedding then replaced): the end
@@ -15270,8 +13411,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * re-solve below is certain whatever they do: every condition of the re-solve holds and the score is more than 1,000
          * times its gate. Measured on the files whose first solve is thrown away, the end steps gained at most 125 times
          * (mvu_200: 3.4e-4 -> 2.7e-6). Saved: tiger_texture 31 s, truss_20x10_4 5 s (the re-solve identical, iteration by
-         * iteration). BRISK_POLGATE=0: the end steps always */
-        static int pol_gate = -1; if (pol_gate < 0) { const char *e = getenv("BRISK_POLGATE"); pol_gate = !(e && atoi(e) == 0); }
+         * iteration) */
         const double gate_r = par_local.hsd_first_on ? 10.0 * par->retry_hsd1 : par->retry_acc;
         /* 9 November 2026: the gap is not complementarity. When the relative gap is above the tolerance while X.Z is a
          * thousandth of it and both residuals are within the tolerance, the objectives differ through the residuals'
@@ -15280,15 +13420,14 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * gap 3.0e-6, X.Z 2.6e-13, multipliers of 3.5e8 at the optimum, 4.8 s of end steps for 3.03e-6 -> 2.69e-6, then the
          * self-dual embedding's 1.3 s; buck3, Mittelmann, SDP, at the same stop: gap 5.5e-7, X.Z of the same size, and the
          * end phase on the augmented system brings it to 7.8e-9). Only when the re-solve follows (the conditions below).
-         * BRISK_GAPSKIP=0: as before */
-        static int gapskip = -1; if (gapskip < 0) { const char *e = getenv("BRISK_GAPSKIP"); gapskip = !(e && atoi(e) == 0); }
+         */
         /* (also on the last iterate when the point returned is an earlier, best one: dependent_measurements 135 returns its
          * iteration 12, gap 1.7e-5 with X.Z near 3e-6, while iterations 13-20 drove X.Z to 1e-17 at a gap of 2.0e-5; the end
          * phase on the augmented system then spent 18 s for 1.7e-5 -> 1.2e-5 before the re-solve) */
-        const int gap_not_compl = gapskip && ((R->relgap > par->tol && R->relgap > 1e3 * fabs(R->relcomp) && R->pinf <= par->tol && R->dinf <= par->tol)
+        const int gap_not_compl = ((R->relgap > par->tol && R->relgap > 1e3 * fabs(R->relcomp) && R->pinf <= par->tol && R->dinf <= par->tol)
                                   || (g_lit_relgap > par->tol && g_lit_relgap > 1e3 * fabs(g_lit_relcomp) && g_lit_pinf <= par->tol && g_lit_dinf <= par->tol));
         if (gap_not_compl && par->verbose > 1) printf("   the gap is not complementarity: relative gap %.2e, X.Z %.2e, residuals %.1e %.1e (last iterate: %.2e, %.2e)\n", R->relgap, R->relcomp, R->pinf, R->dinf, g_lit_relgap, g_lit_relcomp);
-        const int skip_end = pol_gate && !has_soc && par_user->hsd < 0 && (!par_local.hsd || par_local.hsd_first_on) && status != 0 && status != 1
+        const int skip_end = !has_soc && par_user->hsd < 0 && (!par_local.hsd || par_local.hsd_first_on) && status != 0 && status != 1
                              && status != 2 && !par_local.no_retry && !brisk_time_up(par) && retry_room(par, t0, R->iters) && !(status == 3 && params_maxit_is_budget(par_user))
                              && !g_dstop && (res_score(R) > 1e3 * gate_r || (g_early_a_ended && res_score(R) > gate_r) || gap_not_compl);
         /* (2 November 2026: only when the re-solve does follow, i.e. above its gate. buck4, Mittelmann, SDP: rule A ended the
@@ -15305,6 +13444,14 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         if (skip_end) ran_dd = 1;
         if (skip_dd_drift && par->verbose > 1 && res_score(R) >= par->tol) printf("   double-double endgame skipped: the drift guard held the stop back\n");
         int dd_gated = 0;             /* the double-double endgame skipped by its gates (constraints, memory, budget) */
+        /* 26 November 2026 (the owner's rule, for the SDP and SOCP solvers alike): once the solve's last iterations are in
+         * double-double arithmetic, the default tolerance is met at dd_relax times its value (1e-7 for the default 1e-8); a
+         * tolerance the user gives (-tol, -acc, an interface's tol) sets dd_relax to 1. The end steps after the endgame and
+         * the status below judge the point by tol_e; the result carries the factor (R->tolf) for the judgements of the
+         * pipeline (main.c), so that a point the endgame stopped at 1e-7 is neither re-solved nor reported at reduced
+         * accuracy. The double-double iterations cost about three double ones, and on degenerate problems most of them only
+         * push one error down by its last digit. */
+        double tol_e = par->tol;
         if (par->dd_end && !par->dd_done && !mixed && !timeout && status != 3 && res_score(R) >= par->tol && !g_dstop && !has_soc && !skip_dd_drift && !skip_end) {
             double n2 = 0;
             for (int k = 0; k < nb; k++) n2 += (double)bsz(&P->blk[k]);
@@ -15333,7 +13480,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
              * column products and the transposed gather; measured on nine files, 14 October: the assembly runs
              * at 1.4-5 s per 1e9 of its units, the block algebra at 2 s, against a solve counted at ~1e10 flops/s) */
             const double dd_it = 20.0 * (assem + chol_fl + n3);
-            if (getenv("BRISK_DDTIME")) printf("   [endgame cost terms: assembly %.3e, factor %.3e, blocks %.3e]\n", assem, chol_fl, n3);
             const double budget = fmax(par->dd_minwork, par->dd_factor * (par->work_done + work_run));
             int dd_maxit = (int)fmin((double)par->dd_iters, floor(budget / dd_it));
             if (par->verbose > 1)
@@ -15348,6 +13494,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                        m, n2, dd_maxit, par->dd_maxm, n2cap, par->dd_factor);
             if (!(m <= par->dd_maxm && n2 <= n2cap && dd_maxit >= 3)) dd_gated = 1;
             if (m <= par->dd_maxm && n2 <= n2cap && dd_maxit >= 3) {
+                if (par->dd_relax > 1) tol_e = par->tol * par->dd_relax;   /* (the endgame is entered: its iterations end the solve) */
                 int use_best = keep_best && best_score <= res_score(R) * (1 + 1e-12);
                 double **Xs = malloc(sizeof(double *) * nb), **Zs = malloc(sizeof(double *) * nb);
                 double *yc = malloc(sizeof(double) * (m + 1));
@@ -15368,37 +13515,24 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                  * endgame from the iterate crept from 5e-5 to 2.6e-5 in its seven iterations and was rejected
                  * against the polish). A polished point can sit outside the cone by rounding: the endgame's
                  * shift takes care of that. */
-                /* (off: the polished point is a worse start for the dd iteration — the projection takes its
-                 * centrality — hinf15 ended at 2.7e-6 from it against 5.4e-7 from the iterate; BRISK_DDPOLSTART=1) */
-                static int polstart = -1; if (polstart < 0) polstart = ENV_ON("BRISK_DDPOLSTART");
-                int from_polish = 0; double pol_score = 1e300;
-                if (polstart && par->polish) {
-                    Result Rb0 = *R;
-                    if (polish_solution(P, S, Xpre, Zpre, ypre, &Rb0, cur2, &Sc, dy, 0) && res_score(&Rb0) < cur2) {
-                        for (int k = 0; k < nb; k++) { const size_t len = bsz(&P->blk[k]) * sizeof(double); memcpy(Xs[k], S[k].G, len); memcpy(Zs[k], S[k].Q, len); }
-                        if (par->verbose > 0) printf("   endgame from the polished iterate (%.2e against %.2e)\n", res_score(&Rb0), cur2);
-                        from_polish = 1; pol_score = res_score(&Rb0);
-                    }
-                }
-                (void)from_polish; (void)pol_score;
+                /* (not from the polished point, which is a worse start for the dd iteration — the projection takes its
+                 * centrality — hinf15 ended at 2.7e-6 from it against 5.4e-7 from the iterate) */
                 ran_dd = 1;
                 DdMeasCtx mctx = { P, S, *R, Sc.t };
                 /* 23 October 2026: the score the endgame's result must beat, the polished iterate's (the comparison below),
                  * computed first so that the endgame can stop when its progress cannot reach it (ddend.c); the polish is a
                  * function of the point alone (its solve starts from zero), so the comparison below is unchanged */
-                static int noproj = -1; if (noproj < 0) noproj = ENV_ON("BRISK_DDNOPROJ");
                 double ddbar = 0;
                 /* 8 November 2026: that polish kept (S.G, S.Q, its result), for the comparison of the candidates below, which
                  * polished the same point again (roa_vdp_inner_d14_K, an occupation measure, SDP: two Gram solves of 0.94 s
                  * each, the same residual). The endgame runs on small problems only: the copies are two of the blocks' sizes.
-                 * BRISK_DDPOLKEEP=0: the polish made twice, as before */
-                static int polkeep = -1; if (polkeep < 0) { const char *e = getenv("BRISK_DDPOLKEEP"); polkeep = !(e && atoi(e) == 0); }
+                 */
                 double **pk_G = NULL, **pk_Q = NULL; Result pk_R = *R; int pk_ok = -1;
-                if (!noproj && par->polish) {
+                if (par->polish) {
                     Result Rq = *R;
                     const int okq = polish_solution(P, S, Xpre, Zpre, ypre, &Rq, cur2, &Sc, dy, 0);
                     ddbar = okq ? fmin(cur2, res_score(&Rq)) : cur2;
-                    if (polkeep) {
+                    {
                         pk_G = malloc(sizeof(double *) * nb); pk_Q = malloc(sizeof(double *) * nb);
                         for (int k = 0; k < nb; k++) {
                             const size_t len = bsz(&P->blk[k]) * sizeof(double);
@@ -15413,14 +13547,16 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                  * October, handed over a point at 1.87e-8 whose full polish is at 8.76e-9; the endgame ran 9 iterations,
                  * 0.9 s, and its result lost to that polish). The polishes after it make the same point (the polish is a
                  * function of the point) */
-                const double tdd0 = wtime(); int dd_ok = 0;
-                if (!noproj && par->polish && ddbar <= par->tol) {
-                    if (par->verbose > 0) printf("   double-double endgame not needed: the polished point is at %.2e\n", ddbar);
+                int dd_ok = 0;
+                /* (the point in hand already within tol_e: no double-double iteration is needed. Without the polish ddbar is
+                 * the iterate's score) */
+                const double dpre = par->polish ? ddbar : cur2;
+                if (dpre <= tol_e) {
+                    if (par->verbose > 0) printf("   double-double endgame not needed: the %s point is at %.2e\n", par->polish ? "polished" : "current", dpre);
                     /* 8 November 2026: and that polished point is the point in hand, as when the endgame loses to it below: the
                      * polishes after it started again from the raw iterate (sat_roa_n32, SDP: a square-root-metric polish and
-                     * another Euclidean one, 0.5 s, for the same score). BRISK_DDKEEPBAR=0: as before */
-                    static int keepbar = -1; if (keepbar < 0) { const char *e = getenv("BRISK_DDKEEPBAR"); keepbar = !(e && atoi(e) == 0); }
-                    if (keepbar && pk_ok > 0 && res_score(&pk_R) < cur2) {
+                     * another Euclidean one, 0.5 s, for the same score) */
+                    if (pk_ok > 0 && res_score(&pk_R) < cur2) {
                         *R = pk_R;
                         best_score = res_score(&pk_R);
                         if (!use_best) memcpy(ybest, y, sizeof(double) * m);
@@ -15432,8 +13568,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                         if (par->verbose > 0) printf("   the polished iterate is kept as the point in hand (%.2e)\n", best_score);
                     }
                 }
-                else dd_ok = dd_endgame(P, Xs, Zs, yc, par, dd_maxit, par->tol, par->verbose, dd_meas_cb, &mctx, ddbar);
-                if (getenv("BRISK_DDTIME")) printf("   [endgame: %.3f s, estimate %.2e flop units per iteration, %d allowed; the solve counted %.2e in %.2f s]\n", wtime() - tdd0, dd_it, dd_maxit, par->work_done + work_run, wtime() - par->t_start);
+                else { const double te0 = endph_begin(); dd_ok = dd_endgame(P, Xs, Zs, yc, par, dd_maxit, tol_e, par->verbose, dd_meas_cb, &mctx, ddbar); endph_end(te0); }
                 if (dd_ok > 0) {
                     Result Rp = *R;
                     double sp = measure_candidate(P, S, Xs, Zs, yc, &Rp, Sc.t);
@@ -15441,8 +13576,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                      * on roa_vdp_inner_d12_K the endgame's point scored 2.3e-5 against the iterate's 5.0e-5
                      * and, polished, 2.2e-6 against 2.1e-6, and the run ended worse on the problem as read):
                      * the endgame's result is accepted only if its polished score is the lower one */
-                    static int polcmp = -1; if (polcmp < 0) polcmp = !ENV_ON("BRISK_DDNOPOLCMP");
-                    if (polcmp && sp < cur2 && par->polish) {
+                    if (sp < cur2 && par->polish) {
                         Result Re = Rp, Rb = *R;
                         extern int g_log_step_off; g_log_step_off++;   /* (two polishes that only compare the candidates: not steps of the log) */
                         const int ae = polish_solution(P, S, Xs, Zs, yc, &Re, sp, &Sc, dy, par->verbose > 1 ? par->verbose : 0);
@@ -15510,9 +13644,8 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * projection alone, its point replaced the one from which the square-root-metric restoration reached 1.1e-6, and
          * the chain then ended at 6.5e-5: beamSelfWeight_10_nmt_ad__d4, a user's frame relaxation, SDP, 1.1e-6 in 270 s
          * in 1.5.5, 4.3e-5 in 446 s after two re-solves) */
-        static int augend = -1; if (augend < 0) { const char *e = getenv("BRISK_AUGEND"); augend = e ? atoi(e) : 1; }   /* (BRISK_AUGEND=0: off) */
         double **augX = NULL, **augZ = NULL, *augy = NULL; Result augR0; memset(&augR0, 0, sizeof(augR0));
-        if (augend > 0 && dd_gated && !mixed && !timeout && status != 3 && res_score(R) >= par->tol && !g_dstop && !has_soc && !g_free_hsd && !skip_end) {
+        if (dd_gated && !mixed && !timeout && status != 3 && res_score(R) >= par->tol && !g_dstop && !has_soc && !g_free_hsd && !skip_end) {
             const int use_best = keep_best && best_score <= res_score(R) * (1 + 1e-12);
             augX = malloc(sizeof(double *) * nb); augZ = malloc(sizeof(double *) * nb); augy = malloc(sizeof(double) * (m + 1));
             for (int k = 0; k < nb; k++) {
@@ -15530,8 +13663,8 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * on its primal residual can finish (the D-optimal designs, SDP with SOCP: the best iterate at a primal error
          * of 2e-8 with the gap at 1e-13). On 101 files with cones: three better (dopt_n8_p400 and dopt_n32_p8000 REDUCED -> OPTIMAL,
          * filter48_socp 1.5e-7 -> 1.0e-8), none worse, the same time; under 16 perturbations each the two D-optimal files 24 -> 32
-         * of 32 runs OPTIMAL. BRISK_SOCPOLISH=0: none, as before */
-        if (par->polish && status != 3 && !mixed && !timeout && !g_dstop && has_soc && res_score(R) > par->tol && !(getenv("BRISK_SOCPOLISH") && atoi(getenv("BRISK_SOCPOLISH")) == 0)) {
+         * of 32 runs OPTIMAL */
+        if (par->polish && status != 3 && !mixed && !timeout && !g_dstop && has_soc && res_score(R) > par->tol) {
             const int use_best = keep_best && best_score <= res_score(R) * (1 + 1e-12);
             double **Xb = malloc(sizeof(double *) * nb), **Zb = malloc(sizeof(double *) * nb);
             for (int k = 0; k < nb; k++) { Xb[k] = use_best ? S[k].Xb : S[k].X; Zb[k] = use_best ? S[k].Zb : S[k].Z; }
@@ -15595,29 +13728,43 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                      * candidate is taken that is an early iterate with the worse objective (ni35 order 2
                      * with the completed cut: iteration 20 restored, <C,X> 1949.26, instead of iteration
                      * 40, 1942.44) */
-                    if (objcand && rc.have && rc.it != it_ret && rc.score < sc0 && par->verbose > 1)
+                    /* 10 December 2026 (test switch BRISK_EUCFIRST=1, off): when the primal residual is the only error above
+                     * the tolerance, the Euclidean projection onto A(X) = b first: it removes exactly that error, with one
+                     * conjugate-gradient solve on A A' (no Schur factorization), and the metric polishes after it run only if
+                     * it is rejected or leaves the point above the tolerance. The logs of the control LMIs and occupation
+                     * measures (SDP): 77 metric polishes, 14 accepted (0.3 s), 38 s rejected or failed; 38 projections, 30
+                     * accepted, 4.3 s; sat_roa_n96 21 s of metric polishes rejected before the projection was accepted */
+                    int euc_done = 0;
+                    {   static int ef = -1; if (ef < 0) { const char *e_ = getenv("BRISK_EUCFIRST"); ef = e_ ? atoi(e_) : 0; }
+                        const double other = fmax(fmax(nan_inf(R->dinf), fabs(nan_inf(R->relcomp))), fmax(nan_inf(R->relgap), fmax(nan_inf(R->err[2]), nan_inf(R->err[4]))));
+                        if (ef && !objcand && sc0 > tol_e && nan_inf(R->pinf) >= sc0 && other <= tol_e) {
+                            if (par->verbose > 0) printf("   the primal residual alone above the tolerance (%.1e; the rest %.1e): the Euclidean projection first\n", R->pinf, other);
+                            if (polish_solution(P, S, Xb, Zb, y_ret, R, res_score(R), &Sc, dy, par->verbose) && res_score(R) <= tol_e) { ph = 1; y_cand = y_ret; euc_done = 1; }
+                        }
+                    }
+                    if (!euc_done && objcand && rc.have && rc.it != it_ret && rc.score < sc0 && par->verbose > 1)
                         printf("   not restoring iteration %d: the returned iterate %d was chosen by its objective\n", rc.it, it_ret);
-                    if (rc.have && rc.it != it_ret && rc.score < sc0 && !objcand) {
+                    if (!euc_done && rc.have && rc.it != it_ret && rc.score < sc0 && !objcand) {
                         double **Xr = malloc(sizeof(double *) * nb), **Zr = malloc(sizeof(double *) * nb);
                         for (int k = 0; k < nb; k++) { Xr[k] = S[k].Xr; Zr[k] = S[k].Zr; }
                         if (par->verbose > 1) printf("   restoring the primal feasibility of iteration %d (dual residual and complementarity %.1e)\n", rc.it, rc.score);
                         if (polish_xmetric(P, S, Xr, Zr, rc.y, R, res_score(R), &Sc, dy, par->verbose, 1)) { ph = 1; y_cand = rc.y; }
                         free(Xr); free(Zr);
                     }
-                    if ((!ph || res_score(R) > par->tol) && pr0 >= 0.25 * sc0) {
+                    if ((!ph || res_score(R) > tol_e) && pr0 >= 0.25 * sc0) {
                         if (ph) CAND_SAVE();
                         if (polish_xmetric(P, S, Xb, Zb, y_ret, R, res_score(R), &Sc, dy, par->verbose, 1)) { ph = 1; y_cand = y_ret; }
                         else if (ph) CAND_BACK();
                     }
                     /* a restoration that was cut short (halved steps) leaves a primal residual: the
                      * Euclidean projection of its result, kept if better */
-                    if (ph && res_score(R) > par->tol && R->pinf > 0.5 * res_score(R)) {
+                    if (ph && res_score(R) > tol_e && R->pinf > 0.5 * res_score(R)) {
                         CAND_SAVE();
                         if (!polish_solution(P, S, Gs, Gs + nb, y_cand, R, res_score(R), &Sc, dy, par->verbose)) CAND_BACK();
                     }
                     /* still above the tolerance: the Euclidean projection of the unpolished point as
                      * well, the better one kept (it may trade a small indefiniteness of X for the gap) */
-                    if (ph && res_score(R) > par->tol) {
+                    if (ph && res_score(R) > tol_e) {
                         CAND_SAVE();
                         if (polish_solution(P, S, Xb, Zb, y_ret, R, res_score(R), &Sc, dy, par->verbose)) y_cand = y_ret;
                         else CAND_BACK();
@@ -15635,7 +13782,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                     if (use_best) memcpy(y, ybest, sizeof(double) * m);
                     /* 4.22: still above the tolerance: the Euclidean projection of the
                      * X-metric result as well (dense case6468: X-metric 1.1e-5 -> 7.4e-6) */
-                    if (res_score(R) > par->tol && !getenv("BRISK_NOPOLISH2")) {
+                    if (res_score(R) > tol_e) {
                         double **Xc = malloc(sizeof(double *) * nb), **Zc = malloc(sizeof(double *) * nb);
                         for (int k = 0; k < nb; k++) {
                             const size_t len = bsz(&P->blk[k]);
@@ -15650,7 +13797,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                         /* 4.24: still above the tolerance: the Euclidean projection of the unpolished
                          * point as well, the better one kept (TSSOS case6468: the X-metric chain
                          * 6.6e-6 -> 2.5e-6 and a second solve, the plain projection 4e-8) */
-                        if (res_score(R) > par->tol && !getenv("BRISK_NOPOLISH3")) {
+                        if (res_score(R) > tol_e) {
                             for (int k = 0; k < nb; k++) {
                                 const size_t len = bsz(&P->blk[k]);
                                 memcpy(Xc[k], S[k].G, sizeof(double) * len); memcpy(Zc[k], S[k].Q, sizeof(double) * len);
@@ -15681,7 +13828,13 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * polish writes G and Q, where the point in hand lies when the polishes were accepted (xsrc 2): saved and restored */
         if (augX) {
             const double bar = res_score(R);
-            const int run = bar > par->tol && !(par->timelimit > 0 && wtime() - par->t_start >= par->timelimit) && !brisk_stop_flag;
+            /* 10 December 2026: the phase stands in for the double-double endgame (armed only when that one's gates keep it
+             * out), so it follows the same tolerance rule: at the default tolerance a polished point within dd_relax times
+             * the tolerance (1e-7) needs no more work, as the endgame would not be entered for it either; a tolerance the
+             * user gives (dd_relax 1) keeps the strict level. (beamSelfWeight_8_nmt_ad__282, a user's structural SDP: the
+             * polishes reached 4.8e-8 and the phase spent 11 s to reach 1.3e-9.) */
+            const double tol_aug = par->dd_relax > 1 ? par->tol * par->dd_relax : par->tol;
+            const int run = bar > tol_aug && !(par->timelimit > 0 && wtime() - par->t_start >= par->timelimit) && !brisk_stop_flag;
             int take = 0; double pe_out = bar;
             if (!run && par->verbose > 1) printf("   augmented-system end phase not needed: the polished point is at %.2e\n", bar);
             if (run) {
@@ -15704,11 +13857,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                  * from such a start (pglib_opf_case13659_pegase 11.1 s, exp_v4_r4__158 3.6 s, roa_acrobot_d6_I 3.6 s for nothing),
                  * while its wins started from a gap or complementarity of the point's size (buck4, equalG51, frame24_nmt__111,
                  * beamSelfWeight_8_nmt_ad__282) */
-                static int augpinf = -1; if (augpinf < 0) { const char *e = getenv("BRISK_AUGPINF"); augpinf = e && atoi(e) != 0; }
-                const int pinf_dom = augpinf && augR0.pinf > 10.0 * fmax(augR0.relgap, augR0.relcomp);
-                if (pinf_dom && par->verbose > 0) printf("   augmented-system end phase skipped: its start is dominated by the primal infeasibility (%.1e against gap %.1e, complementarity %.1e)\n", augR0.pinf, augR0.relgap, augR0.relcomp);
-                if (!pinf_dom && end_allow(fmax(g_end_last_half, g_end_last_full), "augmented-system end phase", par->verbose) &&
-                    aug_endgame(P, S, &Sc, augX, augZ, augy, par, Ntot, augend > 1 ? augend : 15, wbud, work_it, par->verbose, &augR, bar)) {
+                if (aug_endgame(P, S, &Sc, augX, augZ, augy, par, Ntot, 15, wbud, work_it, par->verbose, &augR, bar)) {
                     double pe = res_score(&augR);
                     Result Re = augR;
                     /* its point gets the chain's main tools as the method's point did: the restoration in the square-root
@@ -15772,10 +13921,15 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
             free(augX); free(augZ); free(augy);
         }
         double acc = fmax(res_score(R), fmax(R->err[2], R->err[4]));
+        /* 10 December 2026 (the owner: "the same thing as with the double-double endgame ... when the [error] is between
+         * 1e-7 and 1e-8, no re-solve is triggered, and the solve ends at optimal"): the default tolerance is met at dd_relax
+         * times its value whether or not the endgame ran; the end steps above still aim at the tolerance itself (tol_e) */
+        const double tol_s = fmax(tol_e, par->dd_relax > 1 ? par->tol * par->dd_relax : par->tol);
         if (status != ST_TIME) {
-            if (acc < par->tol) status = 0;
+            if (acc < tol_s) status = 0;
             else if (acc < par->red_acc) status = 5;
         }
+        R->tolf = tol_s > par->tol ? tol_s / par->tol : 1.0;   /* (the factor of the rule, for the pipeline) */
     }
     R->iters = it;
     R->status = status;
@@ -15797,13 +13951,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
     /* 23 October 2026: after the embedding, the infeasible-start method only when the embedding failed, above ten times
      * retry_hsd1, not when it ended at reduced accuracy (the band the creep rule also treats as near): of the full
      * benchmark's retries, all 10 from (1e-6, 1e-5] ended where the embedding had (hinf_sf_n96 41 s, sat_roa_n96 157 s,
-     * p3_w25 17 s), the 4 kept came from above 1e-5. BRISK_RETRYBAND=0: from retry_hsd1 as before */
-    static int rband = -1; if (rband < 0) { const char *e = getenv("BRISK_RETRYBAND"); rband = !(e && atoi(e) == 0); }
-    const double rgate = par_local.hsd_first_on ? (rband ? 10.0 : 1.0) * par->retry_hsd1 : par->retry_acc;
+     * p3_w25 17 s), the 4 kept came from above 1e-5 */
+    const double rgate = par_local.hsd_first_on ? 10.0 * par->retry_hsd1 : par->retry_acc;
     const int do_retry = !has_soc && par_user->hsd < 0 && (!par_local.hsd || par_local.hsd_first_on) && status != 0 && status != 1 && status != 2 &&
                          !par_local.no_retry && time_left && !(s1 <= rgate) && !(status == 3 && params_maxit_is_budget(par_user)) &&
                          !g_dstop;      /* 5.12: the returned best iterate meets the tolerance in the DIMACS measures */
-    if (getenv("BRISK_POLDBG")) printf("   [end steps: score %.2e -> %.2e in %.2f s; re-solve gate %.1e; re-solve %s; status %d]\n", g_pol_s0, s1, g_pol_t0 > 0 ? wtime() - g_pol_t0 : -1.0, rgate, do_retry ? "follows" : "no", status);
     if (par->verbose && (Sc.nreg || nrefine || Sc.pcg_iters))
         printf("   (Schur regularized in %d its; %d Newton refinements; %d PCG steps)\n",
                Sc.nreg, nrefine, Sc.pcg_iters);
@@ -15814,27 +13966,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
                                       cnt_prod3, cnt_zfr, cnt_refine_try, nrebase);
     if (par->verbose && Sc.nfloat) printf("   (%d Schur factorizations in single precision)\n", Sc.nfloat);
     if (par->verbose) printf("   (Schur factor %.3fs, solves %.3fs in %d calls)\n", Sc.t_fact, Sc.t_solve, Sc.nsolve);
-    if (g_p3chk > 0) printf("   [prod3 symmetry check: max relative asymmetry %.2e]\n", g_p3asym);
-    if (getenv("BRISK_SOLDBG")) printf("   [parallel assembly: blocks %.2f flush %.2f serial blocks %.2f (%.0f chunks)]\n", g_asmp[0], g_asmp[1], g_asmp[2], g_asmp[3]);
-    if (getenv("BRISK_SOLDBG")) printf("   [assembly: LP %.2f lowrank %.2f dict %.2f other SDP %.2f (id %.2f, flush %.2f of %.3g entries; routes 0/1/3: %.2f %.2f %.2f s, %.3g %.3g %.3g pairs)]\n", g_asm[0], g_asm[1], g_asm[2], g_asm[3], g_asmf[1], g_asmf[0], g_asmf[2], g_asmr[0], g_asmr[1], g_asmr[2], g_asmr[3], g_asmr[4], g_asmr[5]);
-    if (getenv("BRISK_SOLDBG")) printf("   [corrector parts: pass1 %.2f pass2 %.2f Aop %.2f solve %.2f back %.2f maxstep %.2f; eig_outside %.2f s in %.0f calls | pieces loop %.2f, affine recovery loop %.2f]\n", g_ct[0], g_ct[1], g_ct[2], g_ct[3], g_ct[4], g_ct[5], g_ct[6], g_ct[7], g_ct[8], g_ct[9]);
-    if (getenv("BRISK_SOLDBG")) printf("   [phases: residuals %.2f | schur+factor %.2f | pieces %.2f | predictor %.2f | sigma+correctors %.2f | refine %.2f | step %.2f | (unused %.2f) sigma-search %.2f correctors %.2f]\n",
-        g_ph[0], g_ph[1], g_ph[2], g_ph[3], g_ph[5], g_ph[6], g_ph[7], g_ph[4], g_ph[8], g_ph[9]);
-    if (getenv("BRISK_SOLDBG")) printf("   [predictor parts: second-order term %.2f in %.0f passes, endpoint directions %.2f, sigma search of the passes %.2f]\n", g_pt[0], g_pt[5], g_pt[1], g_pt[2]);
-    if (getenv("BRISK_SOLDBG")) printf("   [bord factor: %ld calls, %.3fs total, %.3fs in schol_factor]\n", g_bf_n, g_bf_all, g_bf_fact);
-    if (getenv("BRISK_SOLDBG")) { extern long g_pcgh[12]; printf("   [single PCG runs by steps 0..10+:"); for (int q = 0; q <= 10; q++) printf(" %ld", g_pcgh[q]); printf("; ended above tol %ld]\n", g_pcgh[11]); }
-    if (getenv("BRISK_SOLDBG")) { extern double g_tmv[2], g_tmvg; extern long g_nmv[2], g_nmvg; printf("   [schol_mv %ld calls %.3fs (the value copies %ld, %.3fs); sparse solves %ld rhs %.3fs]\n", g_nmv[0], g_tmv[0], g_nmvg, g_tmvg, g_nmv[1], g_tmv[1]); }
-    if (getenv("BRISK_SOLDBG")) printf("   [bord: from (1e-13, 1e-11] one pass reached 1e-13 %ld times, not %ld (worst %.1e)]\n", g_b1ok, g_b1bad, g_b1worst);
-    if (getenv("BRISK_SOLDBG")) printf("   [bord: first-pass rel <=1e-13 %ld, <=1e-11 %ld, <=1e-9 %ld, <=1e-7 %ld, worse %ld; stop after pass 0:%ld 1:%ld 2:%ld 3:%ld 4:%ld 5+:%ld]\n",
-        g_bh0[0], g_bh0[1], g_bh0[2], g_bh0[3], g_bh0[4], g_bhp[0], g_bhp[1], g_bhp[2], g_bhp[3], g_bhp[4], g_bhp[5]);
-    if (getenv("BRISK_SOLDBG")) printf("   [multi column-check skips %ld] [solves: single trusted %ld ok %ld pcg %ld | multi trusted %ld ok %ld pcg %ld | bord %ld | mv %ld]\n",
-        g_multiskip, g_sc_cnt[0], g_sc_cnt[1], g_sc_cnt[2], g_sc_cnt[3], g_sc_cnt[4], g_sc_cnt[5], g_sc_cnt[6], g_sc_cnt[7]);
     { extern void schol_fstat_print(void); schol_fstat_print(); }
     { extern void schol_ftime_print(void); schol_ftime_print(); }
     if (par->verbose && cnt_feas) printf("   (primal step capped by the feasibility guard %d times)\n", cnt_feas);
     if (par->verbose && nt) printf("   (NT direction: Gram split used in %d iterations, unavailable in %d; least-squares refinement accepted %d/%d)\n",
                                    nsplit, nsplit_fail, nls_acc, nls_try);
-    brisk_memtrace("end of the infeasible-start iterations");
     if (par->verbose && ncorr_total) printf("   (%d centrality correctors accepted)\n", ncorr_total);
 
     /* 4.29: the re-solve starts from a blend of this run's returned point and its own
@@ -15876,7 +14012,7 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
     endrules_free(&ER_std);
     free(S); free(y); free(dy); free(rhs); free(rp); free(a0); free(h); free(qv);
     free(Gs.M); free(Gs.Md); free(Gs.Mf); free(Gs.ya); free(Gs.e3m); envelope_free(Gs.E); free(Gs.e1); free(Gs.e2); free(Gs.e3);
-    gram_pc_free(); g_gpc_R = NULL;
+    gram_pc_free();
     free(Gs.D); free(Gs.r); free(Gs.t); free(Gs.p); free(Gs.q); free(Gs.xb); free(Gs.fw);
     free(lsz); free(lsp); free(lss); free(lsy); free(lst); free(lsn); free(lsr); free(lsq);
     if (g_blas_T > 1 && blas_T_prev == 0) BL(openblas_set_num_threads)(g_blas_T);
@@ -15916,18 +14052,11 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
          * understates (mvu_400, SDP: the trace ratio 6.7, the Frobenius ratio 130). On the 16 benchmark files where 1.5.5's
          * embedding ends above 1e-5 it fires on seven: nishioka 2.6e-5 -> 2.5e-7, mvu_400, mvu_800 and mvu_1200 1e-4 ->
          * 2.2e-7 to 2.8e-7 (MOSEK fails all three), hinfsyn_48 6.5e-4 -> 6.1e-5, hinfsyn_64/80 and p3_w11 unchanged (the
-         * trace ratio from 1e3 caught only nishioka). BRISK_HSDRESCALE=0: the infeasible-start method as before */
-        static int rescale_on = -1; if (rescale_on < 0) { const char *e = getenv("BRISK_HSDRESCALE"); rescale_on = !(e && atoi(e) == 0); }
+         * trace ratio from 1e3 caught only nishioka) */
         const double fmis = g_hsd_fx0 > 0 ? g_hsd_fxe / g_hsd_fx0 : 0;
-        const int rescale = par_local.hsd_first_on && rescale_on && !(par_user->hsd_x0 > 0) && fmis >= 10;
+        const int rescale = par_local.hsd_first_on && !(par_user->hsd_x0 > 0) && fmis >= 10;
         const double xfac = fmis;
         if (rescale) { p2.hsd = 1; p2.hsd_x0 = xfac; p2.warm_X = NULL; p2.warm_Z = NULL; p2.warm_y = NULL; }
-        if (wcX && wc_it >= 0 && p2.hsd == 1 && !rescale) {
-            const int useb = wc_depth >= 2 && wb_it >= 0;
-            p2.warm_X = useb ? wbX : wcX; p2.warm_Z = useb ? wbZ : wcZ; p2.warm_y = useb ? wby : wcy; p2.warm_lam = wc_lam;
-            if (par_user->verbose) printf("   the embedding starts from the well-centred iterate %d (a level of mu %s), blended with its own start (lambda %.2g)\n",
-                                          useb ? wb_it : wc_it, useb ? "two levels back" : "the latest", wc_lam);
-        }
         if (par_user->verbose && rescale) printf("   retrying with the self-dual embedding, its primal start scaled by %.1e (the first one's X/tau ended at that many times its start's Frobenius norm)\n", xfac);
         else if (par_user->verbose) printf("   retrying with the %s (status %d, accuracy %.1e%s%s)\n", p2.hsd ? "self-dual embedding" : "infeasible-start method", status, s1,
                                       (!p2.hsd && status == 4 && g_hsd_why) ? "; the embedding stopped: " : "", (!p2.hsd && status == 4 && g_hsd_why) ? g_hsd_why : "");
@@ -15967,8 +14096,6 @@ static int brisk_solve_body(Problem *P, const Params *par_user, Result *R, doubl
         free(y2);
     }
     if (wX) { for (int k = 0; k < nb; k++) { free(wX[k]); free(wZ[k]); } free(wX); free(wZ); free(wy); }
-    if (wcX) { for (int k = 0; k < nb; k++) { free(wcX[k]); free(wcZ[k]); } free(wcX); free(wcZ); free(wcy); }
-    if (wbX) { for (int k = 0; k < nb; k++) { free(wbX[k]); free(wbZ[k]); } free(wbX); free(wbZ); free(wby); }
     return status;
 }
 
@@ -16047,6 +14174,7 @@ static int ds_schol(SChol *F, const double *Zd, double *logdet) {
 }
 static int ds_factor_all(const Problem *P, BS *S, const double *y, double r, double *logdet) {
     int ok = 1;
+    const int pmb_ = brisk_par_mark();
     PBLK_FOR(k, P->nblk, {
         const Block *B = &P->blk[k];
         BS *s = &S[k];
@@ -16064,6 +14192,8 @@ static int ds_factor_all(const Problem *P, BS *S, const double *y, double r, dou
             ok = 0;
         }
     });
+    brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+      * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
     if (!ok) return 0;
     double ld = 0;
     for (int k = 0; k < P->nblk; k++) ld += S[k].part[0];
@@ -16073,6 +14203,7 @@ static int ds_factor_all(const Problem *P, BS *S, const double *y, double r, dou
 /* PSD test of C - A'(yt) + r I using the scratch buffer G (does not touch LZ) */
 static int ds_test(const Problem *P, BS *S, const double *yt, double r, double *logdet) {
     int ok = 1;
+    const int pmb_ = brisk_par_mark();
     PBLK_FOR(k, P->nblk, {
         if (!ok) continue;
         const Block *B = &P->blk[k];
@@ -16085,11 +14216,14 @@ static int ds_test(const Problem *P, BS *S, const double *yt, double r, double *
             ok = 0;
         }
     });
+    brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+      * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
     if (!ok) return 0;
     if (logdet) { double ld = 0; for (int k = 0; k < P->nblk; k++) ld += S[k].part[1]; *logdet = ld; }
     return 1;
 }
 static void ds_inverse(const Problem *P, BS *S, int need_lx) {
+    const int pmb_ = brisk_par_mark();
     PBLK_FOR(k, P->nblk, {
         const Block *B = &P->blk[k];
         BS *s = &S[k];
@@ -16116,6 +14250,8 @@ static void ds_inverse(const Problem *P, BS *S, int need_lx) {
             }
         }
     });
+    brisk_par_raise(pmb_);     /* (8 December 2026, ISSUES 978) an allocation that failed on a thread of the blocks' region (the sparse factorization's or
+      * inverse's, recorded: brisk.h) is raised here, by the thread that started it */
 }
 
 /* largest a with Z + a dZ > 0 (capped at 2): Lanczos with the dense factor, or, for a
@@ -17034,4 +15170,20 @@ int dsdp_solve(Problem *P, const Params *par, Result *R, double *yout, double **
     free(Sc.D); free(Sc.r); free(Sc.t); free(Sc.p); free(Sc.q); free(Sc.xb); free(Sc.fw);
     free(y); free(ybest); free(yt); free(a0); free(d1); free(d2); free(dy); free(dycert); free(u); free(w); free(zero); free(ax); free(rq);
     return status;
+}
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the caches of the
+ * solver kept between its calls freed (the sparse analysis of the routing check, the Gram preconditioner, the dense LP
+ * columns' marks, the points kept for the end phase), and the views of the Schur assembly and of the bordered system
+ * cleared: each is set again by the next solve before it is used, but a flag left on would have read them */
+void solver_abort_reset(void) {
+    schol_free(g_sb_cache); g_sb_cache = NULL; g_sb_cache_P = NULL;
+    gram_pc_free();
+    lpd_clear();
+    brisk_alt_clear(); alt_free(&g_rej);
+    g_env = NULL; g_schol = NULL; g_bpos = NULL; g_pos = NULL; g_bsoff = NULL; g_lbuf_all = NULL;
+    g_bpf = NULL; g_bpB = NULL; g_bD = NULL; g_aop_on = 0; g_rej_on = 0; g_probe_atstop = 0;
+#ifdef _OPENMP
+    if (g_team_depth > 0) { g_team_depth = 1; brisk_team_end(); }     /* (the thread rule of the solve given back: left nested, the busy-machine rule was off in every later solve) */
+#endif
 }

@@ -1,7 +1,12 @@
 /* qp.c - the QP solver's common parts (the SOCP developer, 22 October 2026): options, results, the objective and the
  * errors on the problem as given, the choice of the method, and the solver object for warm starts (qp.h). */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE          /* sched_getaffinity, CPU_COUNT (cpus.h) */
+#endif
 #include "qp.h"
+#include "qpstage.h"
 #include <unistd.h>
+#include <sys/resource.h>
 #include "brisk.h"
 #include <time.h>
 #include <stdio.h>
@@ -18,10 +23,11 @@
 void QP_CAT(BLAS_PREFIX, dpotrf_)(const char *, const int *, double *, const int *, int *);
 #ifdef _OPENMP
 #include <omp.h>
+#include "cpus.h"
 #endif
 static double qp_clock(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + 1e-9 * t.tv_nsec; }
 
-void qp_default_opts(QpOpts *o) { o->tol = 1e-8; o->maxit = 0; o->verbose = 1; o->timelimit = 0; o->method = QP_METHOD_AUTO; o->threads = 0; }
+void qp_default_opts(QpOpts *o) { o->tol = 1e-8; o->maxit = 0; o->verbose = 1; o->timelimit = 0; o->method = QP_METHOD_AUTO; o->threads = 0; o->modelpresolve = 1; }
 
 void qp_prob_free(QpProb *P) {
     if (!P) return;
@@ -72,6 +78,31 @@ double qp_objective(const QpProb *P, const double *x) {
 
 static int fin(double v) { return fabs(v) < QP_INF; }
 
+/* (8 December 2026, ISSUES 978: the C library's QP results gave the objective as the dual objective) qp.h */
+double qp_dual_value(const QpProb *P, const double *x, const double *y, const double *z) {
+    const int n = P->n, m = P->m;
+    double *hx = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
+    if (!hx) return NAN;
+    qp_hmul(P, x, hx);
+    double d = P->c0;
+    for (int j = 0; j < n; j++) d -= 0.5 * x[j] * hx[j];
+    free(hx);
+    for (int k = 0; k < P->nqc; k++) {          /* 1/2 y_k x'Q_k x (Q_k's lower triangle) */
+        double xq = 0;
+        for (int e = P->qs[k]; e < P->qs[k + 1]; e++) { const int a = P->qi[e], b = P->qj[e]; xq += (a == b ? 0.5 : 1.0) * P->qv[e] * x[a] * x[b]; }
+        d += y[P->qrow[k]] * xq;
+    }
+    for (int i = 0; i < m; i++) {
+        if (y[i] > 0) d += y[i] * (fin(P->rl[i]) ? P->rl[i] : fin(P->ru[i]) ? P->ru[i] : 0.0);
+        else if (y[i] < 0) d += y[i] * (fin(P->ru[i]) ? P->ru[i] : fin(P->rl[i]) ? P->rl[i] : 0.0);
+    }
+    for (int j = 0; j < n; j++) {
+        if (z[j] > 0) d += z[j] * (fin(P->xl[j]) ? P->xl[j] : fin(P->xu[j]) ? P->xu[j] : 0.0);
+        else if (z[j] < 0) d += z[j] * (fin(P->xu[j]) ? P->xu[j] : fin(P->xl[j]) ? P->xl[j] : 0.0);
+    }
+    return d;
+}
+
 /* the errors of (x, y, z) on P (the internal minimization):
  *   primal: max over rows and bounds of the violation / (1 + |bound|)
  *   dual:   || H x + c - A'y - z ||_inf / (1 + ||c||_inf), with y, z of the right sign at the bounds they belong to
@@ -90,10 +121,14 @@ void qp_errors_core(const QpProb *P, const double *x, const double *y, const dou
     double ep = 0;
     const double uu = 1.1102230246251565e-16;      /* (the unit roundoff of double precision, 2^-53) */
     for (int i = 0; i < m; i++) {
-        if (nt) {          /* (the violation beyond the rounding floor of the row's sum, against 1 + |b|) */
-            const double ku = (nt[i] + 1) * uu, fl = (ku < 1 ? ku / (1 - ku) : 1.0) * at[i];
-            if (fin(P->rl[i]) && ax[i] < P->rl[i]) ep = fmax(ep, fmax(0.0, P->rl[i] - ax[i] - fl) / (1 + fabs(P->rl[i])));
-            if (fin(P->ru[i]) && ax[i] > P->ru[i]) ep = fmax(ep, fmax(0.0, ax[i] - P->ru[i] - fl) / (1 + fabs(P->ru[i])));
+        if (nt) {          /* (the violation beyond the rounding floor of the row's sum, against 1 + |b|; the floor, a division,
+                              made only at a violated row: 9 December 2026, the same bits) */
+            const int lo = fin(P->rl[i]) && ax[i] < P->rl[i], hi = fin(P->ru[i]) && ax[i] > P->ru[i];
+            if (lo || hi) {
+                const double ku = (nt[i] + 1) * uu, fl = (ku < 1 ? ku / (1 - ku) : 1.0) * at[i];
+                if (lo) ep = fmax(ep, fmax(0.0, P->rl[i] - ax[i] - fl) / (1 + fabs(P->rl[i])));
+                if (hi) ep = fmax(ep, fmax(0.0, ax[i] - P->ru[i] - fl) / (1 + fabs(P->ru[i])));
+            }
             continue;
         }
         const double ts = at ? at[i] : 0;
@@ -111,39 +146,41 @@ void qp_errors_core(const QpProb *P, const double *x, const double *y, const dou
             if (v > eb) { eb = v; jb = j; } }
         if (ir >= 0 && qp_errdbg() == 2) for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (P->Ai[p] == ir) fprintf(stderr, "        [column %d: a %g, x %.6e, bounds %.3e %.3e]\n", j, P->Ax[p], x[j], P->xl[j], P->xu[j]);
         fprintf(stderr, "     [primal: row %d %.1e (activity %.6e, bounds %.6e %.6e, terms %.3e); column %d %.1e (x %.9e, bounds %.9e %.9e)]\n", ir, er, ir >= 0 ? ax[ir] : 0, ir >= 0 ? P->rl[ir] : 0, ir >= 0 ? P->ru[ir] : 0, ir >= 0 && at ? at[ir] : 0, jb, eb, jb >= 0 ? x[jb] : 0, jb >= 0 ? P->xl[jb] : 0, jb >= 0 ? P->xu[jb] : 0); }
+    double xhx = 0, cn = 0;
     for (int j = 0; j < n; j++) {
         if (fin(P->xl[j]) && x[j] < P->xl[j]) ep = fmax(ep, (P->xl[j] - x[j]) / (1 + fabs(P->xl[j])));
         if (fin(P->xu[j]) && x[j] > P->xu[j]) ep = fmax(ep, (x[j] - P->xu[j]) / (1 + fabs(P->xu[j])));
+        xhx += x[j] * r[j]; cn = fmax(cn, fabs(P->c[j]));
     }
-    double xhx = 0, cn = 0; for (int j = 0; j < n; j++) { xhx += x[j] * r[j]; cn = fmax(cn, fabs(P->c[j])); }
     /* the dual residual relative to the size of its terms, |Hx + c - A'y - z| / (1 + max(|Hx|, |c|, |A'y|, |z|)), the
      * definition of MOSEK, Gurobi, OSQP and PIQP: where the optimal multipliers are unbounded (a variable forced to its
-     * bound by the constraints) the iterates' multipliers grow, 1e9 on QSCFXM2, and their rounding alone is 1e-7 */
-    double tn = cn;
-    for (int j = 0; j < n; j++) { tn = fmax(tn, fabs(r[j])); tn = fmax(tn, fabs(z[j])); r[j] += P->c[j]; }
-    for (int j = 0; j < n; j++) { const double a = aty[j]; r[j] -= a; tn = fmax(tn, fabs(a)); }
-    double dsum = P->c0 - 0.5 * xhx + dq, dviol = 0;
+     * bound by the constraints) the iterates' multipliers grow, 1e9 on QSCFXM2, and their rounding alone is 1e-7.
+     * (28 November 2026) The passes over the columns in one and those over the rows in one: each sum takes its terms in
+     * the same order as before and the maxima do not depend on the order, so the same bits (9 passes -> 2) */
+    double tn = cn, dsum = P->c0 - 0.5 * xhx + dq, dviol = 0, ed = 0, f = P->c0 + 0.5 * xhx; int jed = -1, bad = 0;
     for (int j = 0; j < n; j++) {
-        r[j] -= z[j];
-        if (z[j] > 0) { if (fin(P->xl[j])) dsum += z[j] * P->xl[j]; else dviol = fmax(dviol, z[j]); }
-        if (z[j] < 0) { if (fin(P->xu[j])) dsum += z[j] * P->xu[j]; else dviol = fmax(dviol, -z[j]); }
+        const double r0 = r[j], zj = z[j], a = aty[j];
+        tn = fmax(tn, fabs(r0)); tn = fmax(tn, fabs(zj));
+        double rj = r0 + P->c[j]; rj -= a; tn = fmax(tn, fabs(a)); rj -= zj; r[j] = rj;
+        if (zj > 0) { if (fin(P->xl[j])) dsum += zj * P->xl[j]; else dviol = fmax(dviol, zj); }
+        if (zj < 0) { if (fin(P->xu[j])) dsum += zj * P->xu[j]; else dviol = fmax(dviol, -zj); }
+        if (fabs(rj) > ed) { ed = fabs(rj); jed = j; }
+        f += P->c[j] * x[j];
+        bad |= !isfinite(x[j]) || !isfinite(zj) || !isfinite(rj);
     }
     for (int i = 0; i < m; i++) {
         if (y[i] > 0) { if (fin(P->rl[i])) dsum += y[i] * P->rl[i]; else dviol = fmax(dviol, y[i]); }
         if (y[i] < 0) { if (fin(P->ru[i])) dsum += y[i] * P->ru[i]; else dviol = fmax(dviol, -y[i]); }
+        bad |= !isfinite(y[i]) || !isfinite(ax[i]);
     }
-    double ed = 0; int jed = -1; for (int j = 0; j < n; j++) if (fabs(r[j]) > ed) { ed = fabs(r[j]); jed = j; }
     if (qp_errdbg() && jed >= 0) qp_printf("     [errors] the largest dual residual %.3e at column %d (z %.3e)\n", ed, jed, z[jed]);
     ed = fmax(ed, dviol) / (1 + tn);
-    double f = P->c0 + 0.5 * xhx; for (int j = 0; j < n; j++) f += P->c[j] * x[j];
     *epri = ep; *edual = ed; *egap = fabs(f - dsum) / (1 + fabs(f));
     if (fobj) *fobj = f;
     /* (1 November 2026, the SOCP developer; the owner's QP benchmark, audit A1) a point or a product that is not finite has
      * infinite errors here, in the one definition every method uses: the maxima above take fmax, which drops a NaN, and
      * the active-set method, which calls this core with its own products, returned OPTIMAL with a NaN x for a NaN cost */
-    {   int bad = !isfinite(f) || !isfinite(dsum) || isnan(ep) || isnan(ed);
-        for (int j = 0; j < n && !bad; j++) bad = !isfinite(x[j]) || !isfinite(z[j]) || !isfinite(r[j]);
-        for (int i = 0; i < m && !bad; i++) bad = !isfinite(y[i]) || !isfinite(ax[i]);
+    {   bad = bad || !isfinite(f) || !isfinite(dsum) || isnan(ep) || isnan(ed);
         if (bad) { *epri = *edual = *egap = INFINITY; } }
     if (qp_errdbg()) {
         double zb = 0, yb = 0, zfree = 0;
@@ -192,6 +229,51 @@ void qp_errors(const QpProb *P, const double *x, const double *y, const double *
     free(ax); free(at); free(nt); free(r); free(qx); free(aty);
 }
 
+/* (9 December 2026, the QP developer) qp_errors and qp_objective in one call for a QP without quadratic rows, from H x given
+ * (hx, as qp_hmul makes it) and the caller's work (w: 2 n + 2 m + 2 doubles, iw: m + 1 ints): the same sums in the same order,
+ * so the same bits, without the two products with H and the eight allocations of the two calls (a warm re-solve of a
+ * sparse MPC QP through the elimination of its equality rows: a third of its time in them). With A by rows (Rp, Ri, Rx: each
+ * row's entries in the order of the columns, as a pass over A's columns meets them), A x by rows (each sum's terms in the
+ * same order), the rows' numbers of terms from Rp, and the sums |a_ij x_j| only at the violated rows (the only ones the
+ * measure reads); a point that is not finite is found by the core (its errors infinite, as qp_errors gives them) */
+void qp_errors_hx(const QpProb *P, const double *x, const double *y, const double *z, const double *hx, const int *Rp, const int *Ri,
+                  const double *Rx, double *w, int *iw, double *epri, double *edual, double *egap, double *obj) {
+    const int n = P->n, m = P->m;
+    if (P->nqc) { qp_errors(P, x, y, z, epri, edual, egap); *obj = qp_objective(P, x); return; }
+    {   double f = P->c0;
+        for (int j = 0; j < n; j++) f += x[j] * (0.5 * hx[j] + P->c[j]);
+        *obj = P->maxim ? -f : f; }
+    const int pabs = qp_errors_pabs();
+    double *ax = w, *at = pabs == 1 ? NULL : ax + m, *r = ax + 2 * (size_t)m, *aty = r + n;
+    int *nt = pabs == 0 ? iw : NULL;
+    if (Rp) {
+        for (int i = 0; i < m; i++) {
+            double sum = 0; for (int p = Rp[i]; p < Rp[i + 1]; p++) sum += Rx[p] * x[Ri[p]];
+            ax[i] = sum;
+            if (nt) nt[i] = Rp[i + 1] - Rp[i];
+            if (at) { double t = 0;
+                if ((fin(P->rl[i]) && sum < P->rl[i]) || (fin(P->ru[i]) && sum > P->ru[i])) for (int p = Rp[i]; p < Rp[i + 1]; p++) t += fabs(Rx[p] * x[Ri[p]]);
+                at[i] = t; }
+        }
+    } else {
+        {   int bad = 0;
+            for (int j = 0; j < n && !bad; j++) bad = !isfinite(x[j]) || !isfinite(z[j]);
+            for (int i = 0; i < m && !bad; i++) bad = !isfinite(y[i]);
+            if (bad) { *epri = *edual = *egap = INFINITY; return; } }
+        memset(ax, 0, sizeof(double) * (size_t)m); if (at) memset(at, 0, sizeof(double) * (size_t)m); if (nt) memset(nt, 0, sizeof(int) * (size_t)m);
+        /* (10 December 2026) A x, the rows' sums and A'y in one pass over A's columns: the same sums in the same order (a row's
+         * terms in the order of the columns, as by rows), A read once (the route of a QP in MPC form through the MPC model:
+         * 1.0 -> 0.6 ms of a 6 ms step on the owner's vehicle QP of 6,400 variables and 312,000 entries) */
+        for (int j = 0; j < n; j++) { const double xj = x[j]; double a = 0;
+            for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) { const int i = P->Ai[p]; const double v = P->Ax[p];
+                ax[i] += v * xj; if (at) at[i] += fabs(v * xj); if (nt) nt[i]++; a += v * y[i]; }
+            aty[j] = a; }
+    }
+    memcpy(r, hx, sizeof(double) * (size_t)n);
+    if (Rp) for (int j = 0; j < n; j++) { double a = 0; for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) a += P->Ax[p] * y[P->Ai[p]]; aty[j] = a; }
+    qp_errors_core(P, x, y, z, ax, at, nt, r, aty, 0, epri, edual, egap, NULL);
+}
+
 /* (23 October 2026) the doubleton equations substituted out first (qpdbl.c), the reduced QP solved by the interior-point
  * method and its solution mapped back; the errors and the objective are those of the problem as given. When the reduced
  * solve is not optimal, or the errors of the mapped point miss the tolerance, the problem as given is solved instead
@@ -199,27 +281,69 @@ void qp_errors(const QpProb *P, const double *x, const double *y, const double *
 typedef struct QpDbl QpDbl;
 QpDbl *qpdbl_presolve(const QpProb *P, QpProb *P2, int *nelim);
 void qp_ipm_own(int on);
+int qp_ipm_memo_scan_skip(const QpProb *P, uint64_t *key, int mode); void qp_ipm_memo_scan_done(uint64_t key, int none); int qp_ipm_own_ok(const QpProb *P);
 void qpdbl_postsolve(const QpDbl *D, const QpProb *P, const double *x2, const double *y2, const double *z2, double *x, double *y, double *z);
 void qpdbl_free(QpDbl *D);
 /* (1 November 2026, the owner's QP benchmark, audit A14) also the persistent model's interior-point route (qpas.c), which
  * had called qp_solve_ipm directly and so solved a problem with doubleton rows differently from the one-shot call; the
  * time is the whole call's (it was the reduced problem's solve alone) */
+typedef struct QpPar QpPar;
+QpPar *qppar_presolve(const QpProb *P, QpProb *P3, int *nmerged, int memo);
+void qppar_postsolve(const QpPar *Q, int n, const double *x3, const double *y3, const double *z3, double *x, double *y, double *z);
+void qppar_free(QpPar *Q);
+int qppar_all(const QpPar *Q);
+/* (29 November 2026) then the columns of cost zero between two inequality rows eliminated (qpdbl.c, qpfm_presolve), and
+ * the parallel rows merged (qppar_presolve) on the problem the substitutions left */
+typedef struct QpFm QpFm;
+QpFm *qpfm_presolve(const QpProb *P, QpProb *P4, int *nelim, int *nbnd);
+void qpfm_postsolve(const QpFm *F, const QpProb *P, const double *x4, const double *y4, const double *z4, double *x, double *y, double *z);
+void qpfm_free(QpFm *F);
 int qp_solve_ipm_dbl(const QpProb *P, const QpOpts *o, QpRes *R) {
     const double t0d = qp_clock();
-    static int off = -1; if (off < 0) { const char *e = qp_getenv("BRISK_QPNODBL"); off = e && atoi(e) == 1; }
+    static int off0 = -1; if (off0 < 0) { const char *e = qp_getenv("BRISK_QPNODBL"); off0 = e && atoi(e) == 1; }
+    uint64_t skey = 0; const int off = off0 || qp_ipm_memo_scan_skip(P, &skey, o->modelpresolve);
     const double tdb_ = qp_clock();
     QpProb P2; int ne = 0; QpDbl *D = off ? NULL : qpdbl_presolve(P, &P2, &ne);
-    if (qp_getenv("BRISK_QPSTAMP")) fprintf(stderr, "[qp stamp: the doubleton presolve %.3f s]\n", qp_clock() - tdb_);
-    if (!D) { qp_ipm_own(1); const int st0 = qp_solve_ipm(P, o, R); qp_ipm_own(0); return st0; }      /* (the caller's own problem: a model's memory may keep its reduction) */
-    if (o->verbose) qp_printf("presolve: %d doubleton equality rows substituted out (columns %d -> %d, rows %d -> %d)\n", ne, P->n, P2.n, P->m, P2.m);
+    if (qp_getenv("BRISK_QPSTAMP")) fprintf(stderr, "[qp stamp: the doubleton presolve %.4f s]\n", qp_clock() - tdb_);
+    const QpProb *Pa = D ? &P2 : P;
+    const double tfm_ = qp_clock();
+    QpProb P4; int nfm = 0, nfb = 0; QpFm *Fm = off ? NULL : qpfm_presolve(Pa, &P4, &nfm, &nfb);
+    if (qp_getenv("BRISK_QPSTAMP")) fprintf(stderr, "[qp stamp: the columns between two rows %.4f s]\n", qp_clock() - tfm_);
+    const QpProb *Pf = Fm ? &P4 : Pa;
+    const double tpr_ = qp_clock();
+    QpProb P3; int npr = 0; QpPar *Q = off ? NULL : qppar_presolve(Pf, &P3, &npr, D == NULL && Fm == NULL);
+    if (qp_getenv("BRISK_QPSTAMP")) fprintf(stderr, "[qp stamp: the parallel rows %.4f s]\n", qp_clock() - tpr_);
+    if (!off) qp_ipm_memo_scan_done(skey, !D && !Fm && !Q);
+    if (!D && !Fm && !Q) { qp_ipm_own(qp_ipm_own_ok(P)); const int st0 = qp_solve_ipm(P, o, R); qp_ipm_own(0); return st0; }      /* (the caller's own problem: a model's memory may keep its reduction) */
+    if (o->verbose && D) qp_printf("presolve: %d doubleton equality rows substituted out (columns %d -> %d, rows %d -> %d)\n", ne, P->n, P2.n, P->m, P2.m);
+    if (o->verbose && Fm) qp_printf("presolve: %d columns of cost zero between two inequality rows eliminated by combining the rows (columns %d -> %d, rows %d -> %d; %d of the new rows are bounds)\n", nfm, Pa->n, P4.n, Pa->m, P4.m, nfb);
+    if (o->verbose && Q) qp_printf("presolve: %d parallel rows merged into others (rows %d -> %d)\n", npr, Pf->m, P3.m);
+    const QpProb *Pb = Q ? &P3 : Pf;
     QpRes R2; memset(&R2, 0, sizeof R2);
-    const int st = qp_solve_ipm(&P2, o, &R2);
+    /* (a model's reduced problem keeps the model's memory when its matrices are those the memory was built for: the
+     * reductions depend on the model's matrices, so they repeat from solve to solve; 9 December 2026, was: only when the
+     * parallel rows alone were merged, every set of them) */
+    static int ownred = -1; if (ownred < 0) { const char *e = qp_getenv("BRISK_QPOWNRED"); ownred = !(e && atoi(e) == 0); }
+    const int own3 = ownred ? qp_ipm_own_ok(Pb) : !D && !Fm && qppar_all(Q);
+    if (own3) qp_ipm_own(1);
+    const int st = qp_solve_ipm(Pb, o, &R2);
+    if (own3) qp_ipm_own(0);
     int ok = 0;
     memset(R, 0, sizeof *R);
     if (st == QP_OPTIMAL && R2.x && R2.y && R2.z) {
-        R->x = calloc((size_t)P->n + 1, sizeof(double)); R->y = calloc((size_t)P->m + 1, sizeof(double)); R->z = calloc((size_t)P->n + 1, sizeof(double));
-        if (R->x && R->y && R->z) {
-            qpdbl_postsolve(D, P, R2.x, R2.y, R2.z, R->x, R->y, R->z);
+        R->x = brisk_try_calloc((size_t)P->n + 1, sizeof(double)); R->y = brisk_try_calloc((size_t)P->m + 1, sizeof(double)); R->z = calloc((size_t)P->n + 1, sizeof(double));
+        /* the solution mapped back level by level: the parallel rows (to Pf), the columns between two rows (to Pa), the
+         * doubleton rows (to P); a level's buffers are the result's when it is the last */
+        double *fx = NULL, *fy = NULL, *fz = NULL, *ax = NULL, *ay = NULL, *az = NULL; int mem = R->x && R->y && R->z;
+        if (Q && (Fm || D)) { fx = brisk_try_malloc(sizeof(double) * ((size_t)Pf->n + 1)); fy = brisk_try_malloc(sizeof(double) * ((size_t)Pf->m + 1)); fz = malloc(sizeof(double) * ((size_t)Pf->n + 1)); mem = mem && fx && fy && fz; }
+        if (Fm && D) { ax = brisk_try_malloc(sizeof(double) * ((size_t)Pa->n + 1)); ay = brisk_try_malloc(sizeof(double) * ((size_t)Pa->m + 1)); az = malloc(sizeof(double) * ((size_t)Pa->n + 1)); mem = mem && ax && ay && az; }
+        if (mem) {
+            const double *cx = R2.x, *cy = R2.y, *cz = R2.z;
+            if (Q) { double *tx = (Fm || D) ? fx : R->x, *ty = (Fm || D) ? fy : R->y, *tz = (Fm || D) ? fz : R->z;
+                     qppar_postsolve(Q, Pf->n, cx, cy, cz, tx, ty, tz); cx = tx; cy = ty; cz = tz; }
+            if (Fm) { double *tx = D ? ax : R->x, *ty = D ? ay : R->y, *tz = D ? az : R->z;
+                      qpfm_postsolve(Fm, Pa, cx, cy, cz, tx, ty, tz); cx = tx; cy = ty; cz = tz; }
+            if (D) qpdbl_postsolve(D, P, cx, cy, cz, R->x, R->y, R->z);
             double e1, e2, e3; qp_errors(P, R->x, R->y, R->z, &e1, &e2, &e3);
             const double tol = o->tol > 0 ? o->tol : 1e-8;
             if (e1 <= tol && e2 <= tol && e3 <= tol) {
@@ -227,8 +351,12 @@ int qp_solve_ipm_dbl(const QpProb *P, const QpOpts *o, QpRes *R) {
                 R->iter = R2.iter; R->time = qp_clock() - t0d; R->resolves = R2.resolves; R->t_first = R2.t_first;
             } else if (o->verbose) qp_printf("presolve: the mapped point misses the tolerance on the problem as given (primal %.1e, dual %.1e, gap %.1e): solved as given\n", e1, e2, e3);
         }
+        free(fx); free(fy); free(fz); free(ax); free(ay); free(az);
     }
-    qp_res_free(&R2); qp_prob_free(&P2); qpdbl_free(D);
+    qp_res_free(&R2);
+    if (Q) { qp_prob_free(&P3); qppar_free(Q); }
+    if (Fm) { qp_prob_free(&P4); qpfm_free(Fm); }
+    if (D) { qp_prob_free(&P2); qpdbl_free(D); }
     if (!ok) { qp_res_free(R); return qp_solve_ipm(P, o, R); }
     return R->status;
 }
@@ -243,13 +371,39 @@ int qp_solve_ipm_dbl(const QpProb *P, const QpOpts *o, QpRes *R) {
  * stays with the interior-point method (the active-set method needs its proximal-point loop for it, with no bound on
  * its solves). When the active-set method does not end optimal, the interior-point method solves the problem (the
  * Summary says so). -qpipm or -qpas: that method */
-static int as_small(const QpProb *P, double *wipm_out);
+static int as_small(const QpProb *P, double *wipm_out, double *wel_out);
+/* (10 December 2026) 1 when dense arrays of this many bytes are within an eighth of the machine's memory: the bound of the
+ * active-set method's attempts (the one-shot choice's, as_small, and the model's elimination, qp_as_stream), a step the
+ * interior-point method can always take over, so that it never needs memory the solve may not have */
+/* The memory the process may use: the least of the machine's memory, the process's address-space limit (a benchmark
+ * harness's limit, ulimit -v) and, on Linux, its container's limit (cgroup v2 memory.max, v1 memory.limit_in_bytes), which
+ * the machine's count does not show */
+static double qp_mem_avail(void) {
+    static double mem = -1;
+    if (mem >= 0) return mem;
+    const long pg = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE); double m = pg > 0 && ps > 0 ? (double)pg * (double)ps : 8e9;
+    struct rlimit rl; if (!getrlimit(RLIMIT_AS, &rl) && rl.rlim_cur != RLIM_INFINITY && (double)rl.rlim_cur < m) m = (double)rl.rlim_cur;
+#ifdef __linux__
+    {   const char *fs[2] = { "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes" };
+        for (int i = 0; i < 2; i++) { FILE *f = fopen(fs[i], "r"); if (!f) continue; double v = 0; if (fscanf(f, "%lf", &v) == 1 && v > 0 && v < m) m = v; fclose(f); break; } }
+#endif
+    mem = m; return mem;
+}
+static int qp_dense_fits(double bytes) { return bytes <= qp_mem_avail() / 8.0; }
+int qp_dense_fits_bytes(double bytes) { return qp_dense_fits(bytes); }      /* (the MPC model's choice, mpc.c) */
 /* the default's size bound alone (the QP model's automatic choice, qpas.c, which has no work budget): within the bound, not
  * by the cost model's budgeted attempt */
-int qp_as_small(const QpProb *P) { double w = 0; return as_small(P, &w) && w == 0; }
-static int as_small(const QpProb *P, double *wipm_out) {
+/* (29 November 2026) 1 when the default choice tries the active-set method first, within the fixed bound or by the cost
+ * model (the test qp_solve_body makes): the command line's and the library's Method line. It answered for the fixed bound
+ * alone, so the header named the interior-point method above an active-set solve the cost model had chosen
+ * (B000_R_mpc_mass_spring of the owner's QP benchmark: "Method: QP interior-point method", then the active-set method's
+ * iterations and its Summary) */
+int qp_as_small(const QpProb *P) { double w = 0; return as_small(P, &w, NULL); }
+/* (*wel_out, when not NULL: qp_elim_setup_work(P) when it was evaluated, -1 when the elimination does not apply, else -2,
+ * so that qp_as_stream does not evaluate it twice) */
+static int as_small(const QpProb *P, double *wipm_out, double *wel_out) {
     const double n = P->n, w = 2 * n * n * n + 2 * n * ((double)P->Ap[P->n] + n + P->m);
-    *wipm_out = 0;
+    *wipm_out = 0; if (wel_out) *wel_out = -2;
     /* (24 October 2026) 4e6 instead of 2e6: measured again after the active-set method's J = L^-T was made three times
      * cheaper (bench/qp/small/small_ab2.txt, 129 QPs of n <= 300, both methods in C): the rule's choice is the faster
      * method on 123 of them at 4e6 against 117 at 2e6, the sum of the chosen times 293 against 301 ms; between the two
@@ -274,13 +428,13 @@ static int as_small(const QpProb *P, double *wipm_out) {
     static int ipmr = -1; if (ipmr < 0) { const char *e = qp_getenv("BRISK_QPASAUTOIPM"); ipmr = !(e && atoi(e) == 0); }
     if (!ipmr || cap <= 0 || n * n > 4e8) return 0;
     double sr = 0, sh = 0;
-    { int *rc = calloc((size_t)P->m + 1, sizeof(int));
+    { int *rc = brisk_try_calloc((size_t)P->m + 1, sizeof(int));
       if (!rc) return 0;
       for (int p = 0; p < P->Ap[P->n]; p++) rc[P->Ai[p]]++;
       for (int i = 0; i < P->m; i++) sr += (double)rc[i] * rc[i];
       free(rc); }
     if (P->Hp) {      /* (the columns of the whole H, both triangles, from its lower triangle) */
-        int *hc = calloc((size_t)P->n + 1, sizeof(int));
+        int *hc = brisk_try_calloc((size_t)P->n + 1, sizeof(int));
         if (!hc) return 0;
         for (int j = 0; j < P->n; j++) for (int p = P->Hp[j]; p < P->Hp[j + 1]; p++) { hc[j]++; if (P->Hi[p] != j) hc[P->Hi[p]]++; }
         for (int j = 0; j < P->n; j++) sh += (double)hc[j] * hc[j];
@@ -294,7 +448,24 @@ static int as_small(const QpProb *P, double *wipm_out) {
      * 5 max(...) (B010_R_mpc_integrator: 10.0 ms by the interior-point method against 1.1 ms) -> 1.048, six attempts of the
      * active-set method abandoned to the interior-point method */
     const double size = n + (double)P->m + (double)P->Ap[P->n] + (P->Hp ? (double)P->Hp[P->n] : 0.0);
-    double wipm = 100.0 * fmax(sr, sh) + 1000.0 * size; const double wel = qp_elim_setup_work(P);
+    double wipm = 100.0 * fmax(sr, sh) + 1000.0 * size;
+    /* (29 November 2026, the QP developer) with H diagonal (or none) the interior-point method takes the normal equations
+     * M = A D A' where they are smaller than the augmented system, and those never form the rows' cliques that the estimate
+     * above prices: an iteration forms M by sum_j c_j^2 multiply-adds (c_j the entries of column j of A), factors it in at
+     * most m^3 / 3 and solves with it in about 20 nnz(A); 20 times that for its iterations, in the active-set method's
+     * units, plus the fixed part. PRIMALC8 (QP: 520 variables, 8 dense rows): the cliques' estimate 2.2e8 against this one's
+     * 7.5e6 (3 ms at the active-set method's 0.4 ns a unit; the interior-point method takes 2.4 ms), and the active-set
+     * method's attempt with the larger budget, abandoned after 10 iterations, cost 11 of the default's 13.8 ms.
+     * BRISK_QPASNE=0: off */
+    { static int ne_ = -1; if (ne_ < 0) { const char *e = qp_getenv("BRISK_QPASNE"); ne_ = !(e && atoi(e) == 0); }
+      int hd_ = 1;
+      if (ne_ && P->Hp) for (int j = 0; j < P->n && hd_; j++) for (int p = P->Hp[j]; p < P->Hp[j + 1]; p++) if (P->Hi[p] != j) { hd_ = 0; break; }
+      if (ne_ && hd_) {
+          double sc = 0; const double mm = P->m;
+          for (int j = 0; j < P->n; j++) { const double c = P->Ap[j + 1] - P->Ap[j]; sc += c * c; }
+          const double wne = 20.0 * (sc + mm * mm * mm / 3.0 + 20.0 * (double)P->Ap[P->n]) + 1000.0 * size;
+          if (wne < wipm) wipm = wne;
+      } }
     /* (2 November 2026, the SOCP developer) a dense H (its pattern a quarter of the pairs or more): the interior-point method
      * factors a dense system at the dense kernels' rate, which the fit above (on sparse factorizations) overstates by 1.2-4
      * times, more with n; measured on the owner's benchmark's dense-H QPs (bench/run_1101n/choice_1102.jsonl) and the SVM
@@ -305,9 +476,79 @@ static int as_small(const QpProb *P, double *wipm_out) {
     { static int dest = -1; if (dest < 0) { const char *e = qp_getenv("BRISK_QPDENSEEST"); dest = !(e && atoi(e) == 0); }
       if (dest && sh >= 0.25 * n * n * n) { const double N = n + (double)P->m, wd = 25.0 * N * N * N + 8500.0 * N * N; if (wd < wipm) wipm = wd; } }
     double was = 2.0 * n * n * n / 3.0 + 2.0 * n * (double)P->Ap[P->n];
-    if (wel >= 0 && wel < was) was = wel;      /* (the equality rows eliminated: the sparse form of an MPC QP) */
+    /* (the equality rows eliminated: the sparse form of an MPC QP. 27 November 2026: the set-up's work evaluated only where
+     * its lower bound does not already exceed W_ipm, qp_elim_setup_lb; the same answers.
+     * 29 November 2026, the QP developer; BRISK_QPASELIMCOST=0: as before: where the elimination applies, the attempt takes it
+     * (as_solve_body), so its set-up is the attempt's cost, also where the dense method's on all variables is smaller; the
+     * rule priced the dense method and the attempt ran the elimination: Q25FV47 and QPLIB_8845 (QPs), the dense set-up
+     * 2.6e9 against W_ipm 4.0e9, the elimination's 5.1e9 left the floor's 10 iterations, abandoned after 0.31 s of the
+     * default's 0.50 s, the interior-point method alone 0.19 s; QFORPLAN and LASSO_10 likewise) */
+    const int ec_ = qp_elim_cost_on();
+    if (ec_ || was > wipm) {
+        const double lb = qp_elim_setup_lb(P);
+        if (lb < 0) { if (wel_out) *wel_out = -1; }
+        else if (lb > wipm) { if (ec_) was = lb; }
+        else { const double wel = qp_elim_setup_work(P); if (wel_out) *wel_out = wel; if (wel >= 0 && (ec_ || wel < was)) was = wel; }
+    }
+    /* (29 November 2026, the QP developer; BRISK_QPASSTAGE: the cold solve's iterations K, 0: off) Where the interior-point
+     * method takes the stage-wise path (an MPC QP with H diagonal, qpstage.c: the levels pass the three conditions of its
+     * automatic rule that their sizes decide), its solve is priced by that path's own work: K iterations of the forming,
+     * the factorization and two solves, one unit an operation, and the solve's set-up, BRISK_QPASSTAGEC units an entry of
+     * the problem and BRISK_QPASSTAGE0 units. The fit above prices a sparse factorization and was 10 to 30 times the stage
+     * path's measured time on the owner's mass-spring MPC QPs: B038_R (QP: 624 variables, 504 equality rows) W_ipm 6.3e7
+     * against the elimination's set-up 3.8e7, so the active-set attempt was made, 4.05 ms against the interior-point
+     * method's 1.86. (10 December 2026, bench/qp_r11/NOTES.md section 5) The first form, a quarter of a unit an operation,
+     * 100 an entry and 4e5, priced the path 4 times too low against W_as's units (the active-set method ran at 6,000 to
+     * 10,600 units of W_as a microsecond on these QPs, the stage path at 1,400 to 2,500 of its estimate: blocks of 6 to 24
+     * states run well below the dense kernels' peak) and turned 18 QPs where the active set is faster; times 4 it picks
+     * the faster method on 58 of 59 QPs (the 37 where it is evaluated in the twelve QP sets and 24 new instances of the
+     * two families at other horizons), 0.45 to 0.71 where it turns the answer. Evaluated only where it can turn the answer
+     * (W_as <= W_ipm, and the set-up part alone below W_as) */
+    {   static double stk = -1, stc = -1, st0 = -1;
+        if (stk < 0) { const char *e = qp_getenv("BRISK_QPASSTAGE"), *f = qp_getenv("BRISK_QPASSTAGEC"), *g = qp_getenv("BRISK_QPASSTAGE0");
+                       stk = e ? atof(e) : 10.0; stc = f ? atof(f) : 400.0; st0 = g ? atof(g) : 1.6e6; }
+        if (stk > 0 && was <= wipm && P->m > 0 && stc * size + st0 < was) {   /* (the set-up's part alone above W_as: no turn, no estimate) */
+            int hd_ = 1;
+            if (P->Hp) for (int j = 0; j < P->n && hd_; j++) for (int p = P->Hp[j]; p < P->Hp[j + 1]; p++) if (P->Hi[p] != j) { hd_ = 0; break; }
+            double inf_[5] = {0, 0, 0, 0, 0};
+            if (hd_ && qp_stagene_estimate(P->n, P->m, P->Ap, P->Ai, size, inf_)) {
+                const double wst = stk * (inf_[3] + inf_[2] + 2.0 * inf_[4]) + stc * size + st0;
+                if (qp_getenv("BRISK_QPASCHOICEDBG")) fprintf(stderr, "[active-set choice: the stage path's estimate %.4g against the fit's %.4g]\n", wst, wipm);
+                if (wst < wipm) wipm = wst;
+            }
+        } }
     *wipm_out = wipm;                          /* (the estimate is returned with either answer: qp_as_stream reads it) */
+    if (qp_getenv("BRISK_QPASCHOICEDBG")) { double inf_[5] = {0, 0, 0, 0, 0}; const int sok_ = qp_stagene_estimate(P->n, P->m, P->Ap, P->Ai, size, inf_);
+        fprintf(stderr, "[active-set choice: the stage path %s: factor entries %.4g, its factorization %.4g, forming %.4g, a solve %.4g]\n", sok_ ? "applies" : "does not apply", inf_[0], inf_[2], inf_[3], inf_[4]); }
+    if (qp_getenv("BRISK_QPASCHOICEDBG")) { int k_ = 0; for (int i = 0; i < P->m; i++) k_ += P->rl[i] == P->ru[i]; fprintf(stderr, "[active-set choice: n %d, m %d, equality rows %d, nnz(A) %d, nnz(H) %d; W_ipm %.4g (rows' cliques %.4g, H's %.4g, size %.4g), W_as %.4g]\n", P->n, P->m, k_, P->Ap[P->n], P->Hp ? P->Hp[P->n] : 0, wipm, sr, sh, size, was); }
     if (was > wipm) return 0;
+    /* (10 December 2026) the attempt's dense arrays within an eighth of the memory the process may use (qp_dense_fits): the
+     * dense method's four n x n arrays (H, its factor, J and R), or the equality rows' elimination's (k r for the eliminated
+     * rows' solution operator and about 3 r^2, r = n - k, as qp_as_stream counts them). The bound n^2 <= 4e8 alone let the
+     * attempt take up to 12.8 GB: Q217-0299 of the owner's QP benchmark (a sector portfolio of 15,800 variables, H dense)
+     * reached the benchmark's memory limit in the attempt's set-up (8 GB), which the interior-point method alone does not
+     * (133 s, 6.9 GB here). Tested after the estimates, which qp_as_stream reads. BRISK_QPASMEM=0: off */
+    {   static int mm_ = -1; if (mm_ < 0) { const char *e = qp_getenv("BRISK_QPASMEM"); mm_ = !(e && atoi(e) == 0); }
+        if (mm_) {
+            double k_ = 0; for (int i = 0; i < P->m; i++) k_ += fabs(P->rl[i]) < QP_INF && P->rl[i] == P->ru[i];
+            const double r_ = n - fmin(k_, n), mem_ = qp_as_elim_wanted(P) ? 8.0 * (k_ * r_ + 3.0 * r_ * r_) : 32.0 * n * n;
+            if (!qp_dense_fits(mem_)) { if (qp_getenv("BRISK_QPASCHOICEDBG")) fprintf(stderr, "[active-set choice: not tried, its dense arrays %.3g GB beyond an eighth of the memory]\n", mem_ * 1e-9); return 0; }
+        } }
+    /* (29 November 2026, the QP developer; BRISK_QPASEQONLY=0: off) beyond the small problems' bound, a QP whose rows are
+     * all equations and whose variables are all free is one linear system: the interior-point method solves it in one
+     * iteration (its start and one factorization of the same size), while the active-set method has no change of its active
+     * set to make and only adds its set-up, the dense factor of H and the equality rows' elimination or updates. The
+     * estimate W_ipm prices 6-15 iterations of the sparse fit: EQQP_1000 (QP: 1,000 free variables, 500 equations) W_ipm
+     * 1.0e11 against the elimination's 8.3e8; the attempt 0.80 s against the interior-point method's 0.12 s (EQQP_600 0.17
+     * against 0.050, EQQP_300 0.021 against 0.012). A model's stream (qp_as_stream) weighs the set-up against its re-solves
+     * itself, from W_ipm returned above */
+    {   static int eqo = -1; if (eqo < 0) { const char *e = qp_getenv("BRISK_QPASEQONLY"); eqo = !(e && atoi(e) == 0); }
+        if (eqo && P->m > 0) {
+            int only = 1;
+            for (int i = 0; i < P->m && only; i++) if (!(P->rl[i] == P->ru[i] && fin(P->rl[i]))) only = 0;
+            for (int j = 0; j < P->n && only; j++) if (fin(P->xl[j]) || fin(P->xu[j])) only = 0;
+            if (only) return 0;
+        } }
     return 1;
 }
 /* (14 November 2026, the QP developer; BRISK_QPSTREAM=0: the one-shot rule) The choice of a persistent model that was not
@@ -338,21 +579,47 @@ int qp_as_dense_small(const QpProb *P) {
     return P->n > 0 && w <= cap;
 }
 int qp_as_stream(const QpProb *P, double *wstep) {
-    double wipm = 0;
+    double wipm = 0; const int stq_ = qp_getenv("BRISK_QPSTAMP") != NULL; double tq_ = stq_ ? qp_clock() : 0;
     if (wstep) *wstep = 0;
-    if (as_small(P, &wipm)) return 1;
+    double wel = -2;
+    if (as_small(P, &wipm, &wel)) return 1;
+    if (stq_) { fprintf(stderr, "[qp stamp: choice: the fit's estimate %.4f s]\n", qp_clock() - tq_); tq_ = qp_clock(); }
     static int on = -1; if (on < 0) { const char *e = qp_getenv("BRISK_QPSTREAM"); on = !(e && atoi(e) == 0); }
     if (!on || !(wipm > 0)) return 0;
-    const double wel = qp_elim_setup_work(P);
-    if (wel < 0) return 0;
+    /* (27 November 2026) the elimination's set-up work, which needs the peeling test, last: the conditions below that do
+     * not depend on it first (the same answers; on the MPC QPs of 6,448 variables the re-solve's condition decides) */
+    if (wel == -2 && qp_elim_setup_lb(P) < 0) wel = -1;
+    if (wel != -2 && wel < 0) return 0;
+    /* (27 November 2026, the QP developer; BRISK_QPSTREAMSTAGE=0: as before) Where the interior-point method takes the
+     * stage-wise path (an MPC QP, qpstage.c), its re-solve is estimated from that path's own work. as_small's estimate is
+     * a fit on sparse factorizations in cold solves of QPs of at most 2,000 variables; on the benchmark's vehicle MPC of
+     * 6,448 variables it was 2.4e9 units (about 1 s) against 31 ms measured cold and 10 ms a re-solve, and the model took
+     * the active-set method with the equality rows eliminated: 1.95 s its first solve and 28 ms a re-solve; at 1,944
+     * variables 52-72 ms against 3-5 ms cold and no faster a re-solve (the four families, bench/qp_r3/choice). Where the
+     * levels pass the conditions of the automatic rule that they decide, a re-solve is two iterations (a warm re-solve's,
+     * bench/qp_r3/warm) of the forming, the factorization and two solves at the dense kernels' rate, a quarter of a unit
+     * an operation (as the setup's level-3 operations below), and the set-up a re-solve repeats, 37 units an entry of the
+     * problem and 4e5: within a factor of two of the re-solves measured on the four families at 158 to 6,448 variables. */
+    {   static int sst = -1; if (sst < 0) { const char *e = qp_getenv("BRISK_QPSTREAMSTAGE"); sst = !(e && atoi(e) == 0); }
+        const double size = P->n + (double)P->m + (double)P->Ap[P->n] + (P->Hp ? (double)P->Hp[P->n] : 0.0);
+        double inf[5];
+        if (sst && qp_stagene_estimate(P->n, P->m, P->Ap, P->Ai, size, inf)) {
+            const double ws = 0.25 * 2.0 * (inf[3] + inf[2] + 2.0 * inf[4]) + 37.0 * size + 4e5;
+            if (qp_getenv("BRISK_QPSTREAMDBG")) fprintf(stderr, "[stream: the interior-point re-solve by stages %.3g units, the fit's %.3g; the elimination's setup %.3g]\n", ws, wipm, wel);
+            if (ws < wipm) wipm = ws;
+        }
+        if (stq_) { fprintf(stderr, "[qp stamp: choice: the stage estimate %.4f s]\n", qp_clock() - tq_); tq_ = qp_clock(); }
+    }
     double k = 0; for (int i = 0; i < P->m; i++) k += fabs(P->rl[i]) < QP_INF && P->rl[i] == P->ru[i];
     const double n = P->n, r = n - k, mr = ((double)P->m - k) + fmin(k, n), wbase = 2.0 * r * r + 2.0 * r * mr, wchg = 10.0 * r * r;
     /* (the setup's operations are level-3 products on dense blocks, which run at about four times the rate the cost
      * model's unit stands for: a quarter each; and its dense arrays, k r for the eliminated rows' solution operator and
      * about 3 r^2 for the reduced problem's factors, within an eighth of the machine's memory) */
-    { const long pg = sysconf(_SC_PHYS_PAGES), ps = sysconf(_SC_PAGESIZE); const double mem = pg > 0 && ps > 0 ? (double)pg * (double)ps : 8e9;
-      if (8.0 * (k * r + 3.0 * r * r) > mem / 8.0) return 0; }
-    if (!(wel / 4.0 <= 32.0 * wipm) || !(wbase + wchg <= wipm) || r * r > 4e8) return 0;
+    if (!qp_dense_fits(8.0 * (k * r + 3.0 * r * r))) return 0;
+    if (!(wbase + wchg <= wipm) || r * r > 4e8) return 0;
+    if (wel == -2) wel = qp_elim_setup_work(P);
+    if (stq_) { fprintf(stderr, "[qp stamp: choice: the elimination's setup work %.4f s]\n", qp_clock() - tq_); tq_ = qp_clock(); }
+    if (wel < 0 || !(wel / 4.0 <= 32.0 * wipm)) return 0;
     if (wstep) *wstep = wipm;
     return 1;
 }
@@ -391,7 +658,7 @@ int qp_psd_exact(int n, int ne, const int *qi, const int *qj, const double *qv, 
     /* (15 November 2026, the QP developer) one matrix over all n columns: the columns scanned in order, which reports the
      * same first column as the sorted list of the touched ones (psd_exact_ws, made for many small matrices over the same
      * columns) without the list and its sort, 3 % of the instructions of a solve of a QP of 512 variables */
-    double *d = calloc((size_t)n + 1, sizeof(double)); int *part = malloc(sizeof(int) * ((size_t)n + 1));
+    double *d = brisk_try_calloc((size_t)n + 1, sizeof(double)); int *part = brisk_try_malloc(sizeof(int) * ((size_t)n + 1));
     if (!d || !part) { free(d); free(part); return 0; }
     for (int j = 0; j < n; j++) part[j] = -1;
     for (int e = 0; e < ne; e++) {
@@ -431,31 +698,72 @@ int qp_psd_exact(int n, int ne, const int *qi, const int *qj, const double *qv, 
  *   - neither within cap iterations (G close to singular: the iterations grow as the square root of its condition
  *     number): -1, and the caller goes on to the factorization.
  * The products are sequential and b is fixed: the same verdict on every run. */
-static int qp_psd_cg(int n, const int *Hp, const int *Hi, const double *Hx, int cap) {
-    double *w = calloc(5 * (size_t)n + 5, sizeof(double)); if (!w) return -1;
+static _Thread_local int g_psd_cg_its;
+static int qp_psd_cg_proj(int n, const int *Hp, const int *Hi, const double *Hx, int cap, int proj);
+static int qp_psd_cg(int n, const int *Hp, const int *Hi, const double *Hx, int cap) { return qp_psd_cg_proj(n, Hp, Hi, Hx, cap, 0); }
+/* proj: stop (-1) once the iterations' own progress says the cap will not be reached: from the 8th iteration, every 4th,
+ * the count needed to reach the tolerance projected from the smallest residual so far, at the rate seen since the start */
+static int qp_psd_cg_proj(int n, const int *Hp, const int *Hi, const double *Hx, int cap, int proj) {
+    g_psd_cg_its = 0;
+    double *w = brisk_try_calloc(5 * (size_t)n + 5, sizeof(double)); if (!w) return -1;
     double *sc = w, *x = w + n, *r = x + n, *pv = r + n, *q = pv + n;      /* (x is not needed: its place holds a scratch vector) */
     for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) if (Hi[p] == j) sc[j] += Hx[p];
     for (int j = 0; j < n; j++) sc[j] = sc[j] > 0 ? 1.0 / sqrt(sc[j]) : 0.0;
     uint64_t st = 0x9E3779B97F4A7C15ull; double bn = 0;
     for (int j = 0; j < n; j++) { st = st * 6364136223846793005ull + 1442695040888963407ull; r[j] = sc[j] > 0 ? (double)(st >> 11) / 9007199254740992.0 * 2.0 - 1.0 : 0.0; pv[j] = r[j]; bn += r[j] * r[j]; }
     int rc = -1;
-    double rr = bn;
+    double rr = bn, rrmin = bn;
+    /* (10 December 2026, the QP developer; BRISK_QPPSDBLK=0: one block, as before) the products with H in 8 blocks of
+     * columns of about equal entries, each block scattering into a vector of its own and the vectors summed in the
+     * blocks' order: the blocks run on the threads and the sums do not depend on their number (the same bits at any
+     * thread count); the lower triangle is read once for both of its terms, as before. When H has at least 8 n entries
+     * (the vectors cost less than the entries). On one thread the product ran at about a flop a cycle (Q217-0140, QP,
+     * 617,033 entries: 49 iterations, 84 ms) */
+    enum { NB_ = 8 };
+    int cb[NB_ + 1]; double *yb = NULL;
+    {   static int blk_ = -1; if (blk_ < 0) { const char *e = qp_getenv("BRISK_QPPSDBLK"); blk_ = !(e && atoi(e) == 0); }
+        if (blk_ && cap > 0 && Hp[n] >= 8L * n && Hp[n] >= 100000) yb = brisk_try_malloc(sizeof(double) * NB_ * (size_t)n + 1);
+        if (yb) { cb[0] = 0; int j = 0; for (int b = 1; b < NB_; b++) { const double t = (double)Hp[n] * b / NB_; while (j < n && Hp[j] < t) j++; cb[b] = j; } cb[NB_] = n; }
+    }
     for (int it = 0; it < cap && bn > 0; it++) {
+        double pq = 0;
         for (int j = 0; j < n; j++) { x[j] = sc[j] * pv[j]; q[j] = 0; }
+        if (yb) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static, 1) if (!omp_in_parallel())
+#endif
+            for (int b = 0; b < NB_; b++) {
+                double *y = yb + (size_t)b * n; const int c0 = cb[b], c1 = cb[b + 1];
+                for (int i = c0; i < n; i++) y[i] = 0;
+                for (int j = c0; j < c1; j++) { const double xj = x[j]; double t = 0;
+                    for (int p = Hp[j]; p < Hp[j + 1]; p++) { const int i = Hi[p]; const double v = Hx[p]; y[i] += v * xj; if (i != j) t += v * x[i]; }
+                    y[j] += t; }
+            }
+            for (int b = 0; b < NB_; b++) { const double *y = yb + (size_t)b * n; for (int i = cb[b]; i < n; i++) q[i] += y[i]; }
+        } else
         for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) { const int i = Hi[p]; const double v = Hx[p]; if (i == j) q[j] += v * x[j]; else { q[i] += v * x[j]; q[j] += v * x[i]; } }
-        double pq = 0; for (int j = 0; j < n; j++) { q[j] = sc[j] * q[j] + 1e-9 * pv[j]; pq += pv[j] * q[j]; }
+        for (int j = 0; j < n; j++) { q[j] = sc[j] * q[j] + 1e-9 * pv[j]; pq += pv[j] * q[j]; }
         if (!(pq > 0)) { rc = 1; break; }
         const double a = rr / pq; double rr2 = 0;
         for (int j = 0; j < n; j++) { r[j] -= a * q[j]; rr2 += r[j] * r[j]; }
         if (rr2 <= 1e-16 * bn) { rc = 0; break; }
+        if (rr2 < rrmin) rrmin = rr2;
+        if (proj && it + 1 >= 8 && (it + 1) % 4 == 0) {
+            const double lr = log(rrmin / bn);
+            if (!(lr < 0) || (it + 1) * (log(1e-16) / lr) > cap) { g_psd_cg_its = it + 1; break; }
+        }
         const double be = rr2 / rr; rr = rr2;
         for (int j = 0; j < n; j++) pv[j] = r[j] + be * pv[j];
+        g_psd_cg_its = it + 1;
     }
+    if (qp_getenv("BRISK_QPPSDCGDBG")) fprintf(stderr, "[convexity by conjugate gradients: n %d, %d entries, cap %d: %d iterations, verdict %d]\n", n, Hp[n], cap, g_psd_cg_its, rc);
+    free(yb);
     free(w);
     return rc;
 }
+int brisk_dpotrf(int n, double *A, int lda);       /* (sparsechol.c: the dense Cholesky factorization by fixed tiles) */
 static int qp_psd_chol(int n, const int *Hp, const int *Hi, const double *Hx) {
-    int *deg = calloc((size_t)n + 1, sizeof(int)), *mk = malloc(sizeof(int) * ((size_t)n + 1));
+    int *deg = brisk_try_calloc((size_t)n + 1, sizeof(int)), *mk = brisk_try_malloc(sizeof(int) * ((size_t)n + 1));
     if (!deg || !mk) { free(deg); free(mk); return -1; }
     long off = 0;
     for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) if (Hi[p] != j && Hx[p] != 0) { deg[j]++; deg[Hi[p]]++; off++; }
@@ -489,16 +797,26 @@ static int qp_psd_chol(int n, const int *Hp, const int *Hi, const double *Hx) {
      * thread count; info > 0, a leading minor not positive definite, is the failure of a pivot): the sparse route's minimum-
      * degree ordering and analysis of the complete graph cost 4.5 times its factorization (the benchmark's portfolio QP of
      * 512 variables, a dense H: 107 million instructions, a fifth of the interior-point solve) */
-    const int dense_ = n <= 128 || (n <= 2048 && 2.0 * (double)off >= 0.25 * (double)n * (n - 1));
+    /* (10 December 2026, the QP developer) the dense route for a dense H of any order whose n x n array fits in an eighth of
+     * the memory (it was up to 2,048 columns), factored by the library's own dense Cholesky factorization on the solve's
+     * threads (brisk_dpotrf, sparsechol.c: fixed tiles, the same tasks in the same order at any thread count, so the
+     * verdict at the margin does not depend on the thread count either; LAPACK on one thread before). The sparse route on
+     * a dense H orders and analyses a complete graph: random dense H with n/4 sparse rows, 4 threads, the test 438 -> 198
+     * ms at n = 2,133 with LAPACK on one thread, 920 -> 349 at 3,000, 1,746 -> 615 at 4,000; Q217-0335 (QP, radiotherapy,
+     * 2,133 variables) took 434 ms of a 1.9 s solve in it. BRISK_QPPSDDENSE=0: the bound of 2,048 columns and LAPACK */
+    static int dnew_ = -1; if (dnew_ < 0) { const char *e = qp_getenv("BRISK_QPPSDDENSE"); dnew_ = !(e && atoi(e) == 0); }
+    const int dense_ = n <= 128 || ((dnew_ ? qp_dense_fits(8.0 * (double)n * (double)n) : n <= 2048) && 2.0 * (double)off >= 0.25 * (double)n * (n - 1));
     if (dense_ && !qp_getenv("BRISK_QPPSDSPARSE")) {
         free(deg); free(mk);
-        double *L = calloc((size_t)n * n + 1, sizeof(double)); if (!L) return -1;
+        double *L = brisk_try_calloc((size_t)n * n + 1, sizeof(double)); if (!L) return -1;
         for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) { const int i = Hi[p]; if (i >= j) L[i + (size_t)j * n] += Hx[p]; else L[j + (size_t)i * n] += Hx[p]; }
         for (int j = 0; j < n; j++) { double *d = &L[j + (size_t)j * n]; *d += 1e-9 * (fabs(*d) > 0 ? fabs(*d) : 1.0); }
         int rc = 0;
         if (n > 128) {
             int info = 0;
-            blas_one_begin(); QP_CAT(BLAS_PREFIX, dpotrf_)("L", &n, L, &n, &info); blas_one_end();
+            blas_one_begin();
+            if (dnew_ && n >= 512) info = brisk_dpotrf(n, L, n);    /* (the threaded route from the order where the library takes it, FB_DENSE_MIN: below it the threads' start is not repaid; benchmarker 3, 256-320 variables 1.05-1.17) */ else QP_CAT(BLAS_PREFIX, dpotrf_)("L", &n, L, &n, &info);
+            blas_one_end();
             free(L);
             return info > 0 ? 1 : info < 0 ? -1 : 0;
         }
@@ -535,7 +853,7 @@ static int qp_psd_chol(int n, const int *Hp, const int *Hi, const double *Hx) {
                 /* the columns by component (st: a component's start in the order ord, kept in mk), loc: a column's place in its component */
                 int o = 0; for (int j = 0; j < n; j++) { st[j] = o; o += cnt[j]; cnt[j] = 0; }
                 for (int j = 0; j < n; j++) { const int r = uf[j]; loc[j] = cnt[r]; mk[st[r] + cnt[r]++] = j; }
-                double *Bm = malloc(sizeof(double) * (size_t)mx * (size_t)mx);
+                double *Bm = brisk_try_malloc(sizeof(double) * (size_t)mx * (size_t)mx);
                 int rc = Bm ? 0 : -1;
                 for (int r = 0; r < n && rc == 0; r++) {
                     const int sz = cnt[r]; if (uf[r] != r || sz < 2) continue;
@@ -558,7 +876,15 @@ static int qp_psd_chol(int n, const int *Hp, const int *Hi, const double *Hx) {
             free(uf);
         }
     }
-    int **nbr = malloc(sizeof(int *) * ((size_t)n + 1)), *pool = malloc(sizeof(int) * (2 * (size_t)off + 1));
+    /* (10 December 2026) the conjugate gradients first, at most 64 iterations and stopped once their own rate of progress
+     * says the cap will not be reached; the ordering's estimate and the factorization only when they give no verdict. The
+     * estimate alone was half the test on large sparse H (Q217-0140: 8,532 columns, 244 ms of a 457 ms solve; the gradients
+     * decide in 49 iterations). 304 QPs of the nine sets: the test's total 2,182 -> 1,542 ms, every verdict unchanged
+     * (QPUNB_20000 508 -> 122 ms; the largest loss EXDATA 147 -> 159 ms, 8 stopped iterations on a singular H; NOTES §9).
+     * BRISK_QPPSDCGFIRST=k: the cap (0: off) */
+    {   static int cf_ = -1; if (cf_ < 0) { const char *e_ = qp_getenv("BRISK_QPPSDCGFIRST"); cf_ = e_ ? atoi(e_) : 64; if (cf_ < 0) cf_ = 0; }
+        if (cf_ > 0) { const int c_ = qp_psd_cg_proj(n, Hp, Hi, Hx, cf_, 1); if (c_ >= 0) { free(deg); free(mk); return c_ ? 3 : 0; } } }
+    int **nbr = brisk_try_malloc(sizeof(int *) * ((size_t)n + 1)), *pool = brisk_try_malloc(sizeof(int) * (2 * (size_t)off + 1));
     if (!nbr || !pool) { free(deg); free(mk); free(nbr); free(pool); return -1; }
     { long o = 0; for (int j = 0; j < n; j++) { nbr[j] = pool + o; o += deg[j]; deg[j] = 0; } }
     for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) if (Hi[p] != j && Hx[p] != 0) { const int i = Hi[p]; nbr[j][deg[j]++] = i; nbr[i][deg[i]++] = j; }
@@ -604,7 +930,7 @@ int qp_convex_exact(const QpProb *P) {
     char row[96] = "";
     if (P->Hp && P->Hp[n] > 0) {
         const int ne = P->Hp[n];
-        int *hj = malloc(sizeof(int) * ((size_t)ne + 1));
+        int *hj = brisk_try_malloc(sizeof(int) * ((size_t)ne + 1));
         if (hj) { for (int j = 0; j < n; j++) for (int p = P->Hp[j]; p < P->Hp[j + 1]; p++) hj[p] = j; rc = qp_psd_exact(n, ne, P->Hi, hj, P->Hx, 1.0, &j1, &j2); free(hj); }
         if (!rc) {
             const int c_ = qp_psd_chol(n, P->Hp, P->Hi, P->Hx);
@@ -616,7 +942,7 @@ int qp_convex_exact(const QpProb *P) {
     double *dw = NULL; int *pw = NULL, *tw = NULL;
     if (P->nqc > 0 && !rc) {
         int mx = 0; for (int k = 0; k < P->nqc; k++) if (P->qs[k + 1] - P->qs[k] > mx) mx = P->qs[k + 1] - P->qs[k];
-        dw = calloc((size_t)n + 1, sizeof(double)); pw = malloc(sizeof(int) * ((size_t)n + 1)); tw = malloc(sizeof(int) * (2 * (size_t)mx + 1));
+        dw = brisk_try_calloc((size_t)n + 1, sizeof(double)); pw = brisk_try_malloc(sizeof(int) * ((size_t)n + 1)); tw = brisk_try_malloc(sizeof(int) * (2 * (size_t)mx + 1));
         if (!dw || !pw || !tw) { free(dw); free(pw); free(tw); return 0; }
         for (int j = 0; j < n; j++) pw[j] = -1;
     }
@@ -704,44 +1030,89 @@ static _Thread_local int g_qp_ftz_set = 0;
 extern char **environ;
 #define QP_ENVIRON environ
 #endif
+/* (9 December 2026, the QP developer) the scan of the environment for BRISK_ variables made at a solve's first qp_getenv
+ * that is not cached, not at every entry: 0 outside a solve (getenv), 2 inside a solve and not yet scanned, 1 none, 3 some.
+ * The scan at every entry was 12 % of a warm re-solve of a QP of 7 variables, which reads no variable */
 static _Thread_local int g_qp_env_none = 0;
-const char *qp_getenv(const char *name) { return g_qp_env_none ? NULL : getenv(name); }
+const char *qp_getenv(const char *name) {
+    if (g_qp_env_none == 2) {
+        int any = 0; char **ev = QP_ENVIRON;
+        for (; ev && *ev; ev++) if ((*ev)[0] == 'B' && !strncmp(*ev, "BRISK_", 6)) { any = 1; break; }
+        g_qp_env_none = any ? 3 : 1;
+    }
+    return g_qp_env_none == 1 ? NULL : getenv(name);
+}
+/* (10 December 2026, the QP developer) The thread count asked in the options (QpOpts.threads, "-threads k" of the C
+ * library and the interfaces) is set for the call and given back at its end, at the outermost entry as the deadline: it
+ * had been applied by the command-line tool only (qpmain.c), so the library's QP solves, and the benchmark driver's
+ * "-t 1", ran on OpenMP's default count (QPLIB_8547, a QP of 180 s: the solves' large blocks on 4 threads at "-t 1",
+ * ISSUES 950). At most the CPUs the process can keep busy (cpus.h), as the command line */
+static _Thread_local int g_qp_nt_old = 0;
 void qp_deadline_enter(const QpOpts *o, const QpProb *P) {
     if (g_qp_dl_depth++ == 0) {
-        {   int any = 0; char **ev = QP_ENVIRON;
-            for (; ev && *ev; ev++) if ((*ev)[0] == 'B' && !strncmp(*ev, "BRISK_", 6)) { any = 1; break; }
-            g_qp_env_none = !any;
+#ifdef _OPENMP
+        g_qp_nt_old = 0;
+        if (o && o->threads > 0 && !omp_in_parallel()) {
+            int k = o->threads; const int a = cpus_avail();
+            if (a > 0 && k > a && !getenv("BRISK_NOTHREADCAP")) k = a;
+            g_qp_nt_old = omp_get_max_threads(); omp_set_num_threads(k);
         }
+#endif
+        g_qp_env_none = 2;
         g_qp_deadline = o && o->timelimit > 0 ? qp_clock() + o->timelimit : 0;
         const double sz = P ? (double)P->n + P->m + (P->Ap ? P->Ap[P->n] : 0) + (P->Hp ? P->Hp[P->n] : 0) : 0;
         g_qp_ftz_set = sz >= 1e5;
         if (g_qp_ftz_set) qp_ftz_enter();
     }
 }
-void qp_deadline_leave(void) { if (g_qp_dl_depth > 0 && --g_qp_dl_depth == 0) { g_qp_env_none = 0; g_qp_deadline = 0; if (g_qp_ftz_set) qp_ftz_leave(); g_qp_ftz_set = 0; } }
+void qp_deadline_leave(void) {
+    if (g_qp_dl_depth > 0 && --g_qp_dl_depth == 0) {
+        g_qp_env_none = 0; g_qp_deadline = 0; if (g_qp_ftz_set) qp_ftz_leave(); g_qp_ftz_set = 0;
+#ifdef _OPENMP
+        if (g_qp_nt_old > 0) omp_set_num_threads(g_qp_nt_old);
+        g_qp_nt_old = 0;
+#endif
+    }
+}
 int qp_time_up(void) { return g_qp_deadline > 0 && qp_clock() > g_qp_deadline; }
 /* (1 November 2026, the SOCP developer; the owner's QP benchmark, audit A1 and A15) the data of a QP or QCQP checked once
  * at each entry (the one-shot call, the persistent model, the lean route; the file reader's numbers by qpio.c): the
  * sizes, the column structures (pointers from 0, nondecreasing, row indices in range; a triangle's entries on or below
  * the diagonal), every coefficient finite (H, A, c, c0, the quadratic rows' entries), and no bound NaN (an infinite bound
  * is a missing side). 0, or QP_INPUT with the reason in msg. A NaN cost had given OPTIMAL with a NaN x */
-static int qp_csc_ok(int n, int m, const int *p, const int *ix, const double *v, int lower, const char *what, char *msg, size_t nmsg) {
+static int qp_csc_ok(int n, int m, const int *p, const int *ix, const double *v, int lower, const char *what, char *msg, size_t nmsg, long *nsub) {
+    long ns = 0;         /* (27 November 2026) the entries below the smallest normal number counted in the same pass (qp_solve_body0) */
+    /* (10 December 2026) a first pass without a branch an entry (|v| <= DBL_MAX: finite), the pass below, which names the
+     * fault, only when it finds one (a dense lower triangle of 64 variables: 2.3 against 0.7 microseconds) */
+    if (p[0] == 0) {
+        int bad = 0;
+        for (int j = 0; j < n && !bad; j++) {
+            const int q0 = p[j], q1 = p[j + 1], lo = lower ? j : 0; bad |= q1 < q0;
+            for (int q = q0; q < q1; q++) { const int r = ix[q]; const double a = fabs(v[q]);
+                bad |= (r < lo) | (r >= m) | !(a <= 1.7976931348623157e308); ns += (a != 0) & (a < 2.2250738585072014e-308); }
+        }
+        if (!bad) { *nsub = ns; return 1; }
+        ns = 0;
+    }
     if (p[0] != 0) { snprintf(msg, nmsg, "%s: the column pointers do not start at 0", what); return 0; }
     for (int j = 0; j < n; j++) {
         if (p[j + 1] < p[j]) { snprintf(msg, nmsg, "%s: the column pointers decrease at column %d", what, j + 1); return 0; }
         for (int q = p[j]; q < p[j + 1]; q++) {
             if (ix[q] < 0 || ix[q] >= m || (lower && ix[q] < j)) { snprintf(msg, nmsg, "%s: the entry %d of column %d has row index %d %s", what, q, j + 1, ix[q], lower && ix[q] >= 0 && ix[q] < j ? "(above the diagonal: the lower triangle is expected)" : "(out of range)"); return 0; }
             if (!isfinite(v[q])) { snprintf(msg, nmsg, "%s: the entry in row %d, column %d is %s", what, ix[q] + 1, j + 1, isnan(v[q]) ? "NaN" : "infinite"); return 0; }
+            ns += v[q] != 0 && fabs(v[q]) < 2.2250738585072014e-308;
         }
     }
+    *nsub = ns;
     return 1;
 }
-int qp_input_check(const QpProb *P, char *msg, size_t nmsg) {
+static int qp_input_check_sub(const QpProb *P, char *msg, size_t nmsg, long *sa, long *sh) {
+    *sa = *sh = 0;
     const int n = P->n, m = P->m;
     if (n < 0 || m < 0) { snprintf(msg, nmsg, "negative sizes (n = %d, m = %d)", n, m); return QP_INPUT; }
-    if (P->Hp && !qp_csc_ok(n, n, P->Hp, P->Hi, P->Hx, 1, "the objective's quadratic part H", msg, nmsg)) return QP_INPUT;
+    if (P->Hp && !qp_csc_ok(n, n, P->Hp, P->Hi, P->Hx, 1, "the objective's quadratic part H", msg, nmsg, sh)) return QP_INPUT;
     if (m > 0 && !P->Ap) { snprintf(msg, nmsg, "%d rows but no constraint matrix", m); return QP_INPUT; }
-    if (P->Ap && !qp_csc_ok(n, m, P->Ap, P->Ai, P->Ax, 0, "the constraint matrix A", msg, nmsg)) return QP_INPUT;
+    if (P->Ap && !qp_csc_ok(n, m, P->Ap, P->Ai, P->Ax, 0, "the constraint matrix A", msg, nmsg, sa)) return QP_INPUT;
     if (!isfinite(P->c0)) { snprintf(msg, nmsg, "the objective's constant is %s", isnan(P->c0) ? "NaN" : "infinite"); return QP_INPUT; }
     for (int j = 0; j < n; j++) {
         if (P->c && !isfinite(P->c[j])) { snprintf(msg, nmsg, "the cost of variable %d is %s", j + 1, isnan(P->c[j]) ? "NaN" : "infinite"); return QP_INPUT; }
@@ -758,6 +1129,7 @@ int qp_input_check(const QpProb *P, char *msg, size_t nmsg) {
     }
     return 0;
 }
+int qp_input_check(const QpProb *P, char *msg, size_t nmsg) { long sa, sh; return qp_input_check_sub(P, msg, nmsg, &sa, &sh); }
 static int qp_input_refuse(const QpProb *P, QpRes *R, const char *msg) {
     memset(R, 0, sizeof(*R));
     R->x = calloc((size_t)(P->n > 0 ? P->n : 0) + 1, sizeof(double)); R->y = calloc((size_t)(P->m > 0 ? P->m : 0) + 1, sizeof(double)); R->z = calloc((size_t)(P->n > 0 ? P->n : 0) + 1, sizeof(double));
@@ -779,36 +1151,94 @@ long qp_csc_drop_subnormal(int n, int *p, int *ix, double *v) {
     p[n] = (int)w;
     return nd;
 }
-static long qp_count_subnormal(const int *p, const double *v, int n) { long c = 0; for (long q = 0; q < p[n]; q++) if (v[q] != 0 && fabs(v[q]) < 2.2250738585072014e-308) c++; return c; }
-static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R);
-static int qp_solve_body0(const QpProb *P, const QpOpts *o, QpRes *R) {
-    const long sa = P->Ap ? qp_count_subnormal(P->Ap, P->Ax, P->n) : 0, sh = P->Hp ? qp_count_subnormal(P->Hp, P->Hx, P->n) : 0;
-    if (sa == 0 && sh == 0) return qp_solve_body(P, o, R);
+static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R, int pre);
+/* sa, sh: the entries of A and H below the smallest normal number, counted by the data check (qp_input_check_sub) */
+static int qp_solve_body0(const QpProb *P, const QpOpts *o, QpRes *R, long sa, long sh) {
+    if (sa == 0 && sh == 0) return qp_solve_body(P, o, R, 1);
     QpProb C = *P; int *ap = NULL, *ai = NULL, *hp = NULL, *hi = NULL; double *ax = NULL, *hx = NULL;
     if (sa) {
         const long nz = P->Ap[P->n];
-        ap = malloc(sizeof(int) * ((size_t)P->n + 1)); ai = malloc(sizeof(int) * ((size_t)nz + 1)); ax = malloc(sizeof(double) * ((size_t)nz + 1));
+        ap = brisk_try_malloc(sizeof(int) * ((size_t)P->n + 1)); ai = brisk_try_malloc(sizeof(int) * ((size_t)nz + 1)); ax = brisk_try_malloc(sizeof(double) * ((size_t)nz + 1));
         if (ap && ai && ax) { memcpy(ap, P->Ap, sizeof(int) * ((size_t)P->n + 1)); memcpy(ai, P->Ai, sizeof(int) * (size_t)nz); memcpy(ax, P->Ax, sizeof(double) * (size_t)nz); qp_csc_drop_subnormal(P->n, ap, ai, ax); C.Ap = ap; C.Ai = ai; C.Ax = ax; }
     }
     if (sh) {
         const long nz = P->Hp[P->n];
-        hp = malloc(sizeof(int) * ((size_t)P->n + 1)); hi = malloc(sizeof(int) * ((size_t)nz + 1)); hx = malloc(sizeof(double) * ((size_t)nz + 1));
+        hp = brisk_try_malloc(sizeof(int) * ((size_t)P->n + 1)); hi = brisk_try_malloc(sizeof(int) * ((size_t)nz + 1)); hx = brisk_try_malloc(sizeof(double) * ((size_t)nz + 1));
         if (hp && hi && hx) { memcpy(hp, P->Hp, sizeof(int) * ((size_t)P->n + 1)); memcpy(hi, P->Hi, sizeof(int) * (size_t)nz); memcpy(hx, P->Hx, sizeof(double) * (size_t)nz); qp_csc_drop_subnormal(P->n, hp, hi, hx); C.Hp = hp; C.Hi = hi; C.Hx = hx; }
     }
     if (o->verbose > 1) qp_printf("%ld entries of A and %ld of H below the smallest normal number (2.2e-308) dropped\n", sa, sh);
-    const int st = qp_solve_body(&C, o, R);
+    const int st = qp_solve_body(&C, o, R, 1);
     free(ap); free(ai); free(ax); free(hp); free(hi); free(hx);
     return st;
 }
 int qp_solve(const QpProb *P, const QpOpts *o, QpRes *R) {
-    { char msg[200]; if (qp_input_check(P, msg, sizeof msg)) return qp_input_refuse(P, R, msg); }
+    long sa, sh;
+    { char msg[200]; if (qp_input_check_sub(P, msg, sizeof msg, &sa, &sh)) return qp_input_refuse(P, R, msg); }
     QpOpts od; if (!o) { qp_default_opts(&od); o = &od; }
     qp_deadline_enter(o, P);
-    const int st = qp_solve_body0(P, o, R);
+    const int st = qp_solve_body0(P, o, R, sa, sh);
     qp_deadline_leave();
     return st;
 }
-static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R) {
+int qp_dn_applies(const QpProb *P);
+int qp_solve_dualnewton(const QpProb *P, const QpOpts *o, QpRes *R, double frac, double *wipm_out, double *wused);
+typedef struct QpFrc QpFrc;
+QpFrc *qpfrc_presolve(const QpProb *P, QpProb *P5, int *nforce, int *nfix);
+void qpfrc_postsolve(const QpFrc *F, const QpProb *P, const double *x5, const double *y5, const double *z5, double *x, double *y, double *z);
+void qpfrc_free(QpFrc *F);
+/* (29 November 2026) set by the command line's default log: its Method line, printed where the method is chosen, after the
+ * presolve, so that it names the method that runs on the problem it is given */
+int g_qpmeth = 0;
+static void qp_meth_line(int m) {
+    if (g_qpmeth) printf("Method:   %s\n", m == QP_METHOD_PRESOLVE ? "presolve (forcing rows fix every variable at a bound)"
+                         : m == QP_METHOD_DUALNEWTON ? "QP dual Newton method (Newton's method on the dual of the equality rows)"
+                         : m == QP_METHOD_ACTIVESET ? "QP active-set method (the dual method of Goldfarb and Idnani)" : "QP interior-point method");
+}
+static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R, int pre) {
+    /* (29 November 2026, the QP developer) the forcing rows first (qpdbl.c, qpfrc_presolve: a row whose activity bound over
+     * the columns' bounds meets its own bound fixes its columns), before the method is chosen: the reduced problem is solved
+     * by the same choice, and nothing is solved when no column is left. When the reduced solve is not optimal, or the
+     * mapped point misses the tolerance on the problem as given, the problem as given is solved */
+    if (pre && P->nqc == 0) {
+        static int stf_ = -1; if (stf_ < 0) stf_ = qp_getenv("BRISK_QPSTAMP") != NULL;
+        const double tq0_ = qp_clock(); QpProb P5; int nfr = 0, nfx = 0; QpFrc *F = qpfrc_presolve(P, &P5, &nfr, &nfx);
+        if (stf_) fprintf(stderr, "[qp stamp: the forcing rows %.4f s]\n", qp_clock() - tq0_);
+        if (F && P->Hp && P->Hp[P->n] > 0 && qp_convex_exact(P)) {
+            /* (a forcing row may fix a column of H's non-convex part, so that the reduced QP is convex: the problem as given
+             * is tested first, and refused as without the presolve; a convex H has convex principal parts, so the reduced
+             * solve then never refuses) */
+            qp_prob_free(&P5); qpfrc_free(F); memset(R, 0, sizeof(*R));
+            R->x = brisk_try_calloc((size_t)P->n + 1, sizeof(double)); R->y = brisk_try_calloc((size_t)P->m + 1, sizeof(double)); R->z = brisk_try_calloc((size_t)P->n + 1, sizeof(double));
+            R->status = QP_INPUT; return R->status;
+        }
+        if (F) {
+            const double t0f = tq0_;
+            if (o->verbose) qp_printf("presolve: %d forcing rows fix %d columns at their bounds (columns %d -> %d, rows %d -> %d)\n", nfr, nfx, P->n, P5.n, P->m, P5.m);
+            QpRes R5; memset(&R5, 0, sizeof R5); int st5;
+            if (P5.n == 0) { st5 = R5.status = QP_OPTIMAL; R5.x = calloc(1, sizeof(double)); R5.y = brisk_try_calloc((size_t)P5.m + 1, sizeof(double)); R5.z = calloc(1, sizeof(double)); }
+            else st5 = qp_solve_body(&P5, o, &R5, 0);   /* (the presolve ran to its fixed point: not again) */
+            int ok = 0;
+            memset(R, 0, sizeof *R);
+            if (st5 == QP_OPTIMAL && R5.x && R5.y && R5.z) {
+                R->x = brisk_try_calloc((size_t)P->n + 1, sizeof(double)); R->y = brisk_try_calloc((size_t)P->m + 1, sizeof(double)); R->z = brisk_try_calloc((size_t)P->n + 1, sizeof(double));
+                if (R->x && R->y && R->z) {
+                    const double tq1_ = qp_clock(); qpfrc_postsolve(F, P, R5.x, R5.y, R5.z, R->x, R->y, R->z);
+                    const double tq2_ = qp_clock(); double e1, e2, e3; qp_errors(P, R->x, R->y, R->z, &e1, &e2, &e3);
+                    if (qp_getenv("BRISK_QPSTAMP")) fprintf(stderr, "[qp stamp: the forcing rows' postsolve %.4f s, the errors %.4f s]\n", tq2_ - tq1_, qp_clock() - tq2_);
+                    const double tol = o->tol > 0 ? o->tol : 1e-8;
+                    if (e1 <= tol && e2 <= tol && e3 <= tol) {
+                        ok = 1; R->status = QP_OPTIMAL; R->pres = e1; R->dres = e2; R->gap = e3; R->obj = qp_objective(P, R->x);
+                        R->iter = R5.iter; R->time = qp_clock() - t0f; R->resolves = R5.resolves; R->t_first = R5.t_first;
+                        R->method = P5.n == 0 ? QP_METHOD_PRESOLVE : R5.method; R->t_as = R5.t_as;
+                        if (P5.n == 0) qp_meth_line(QP_METHOD_PRESOLVE);
+                    } else if (o->verbose) qp_printf("presolve: the mapped point misses the tolerance on the problem as given (primal %.1e, dual %.1e, gap %.1e): solved as given\n", e1, e2, e3);
+                }
+            }
+            if (!ok) qp_res_free(R);
+            qp_res_free(&R5); qp_prob_free(&P5); qpfrc_free(F);
+            if (ok) return R->status;
+        }
+    }
     /* (28 October 2026, the SOCP developer) the default choice's active-set method first, before the exact test of
      * convexity: when H's Cholesky factor exists (positive definite, eps = 0) it proves the convexity the test checks (a
      * positive definite H has a positive diagonal); the test, which allocates and sorts H's entries, was a part of the solve
@@ -816,10 +1246,28 @@ static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R) {
      * semidefinite H the active-set method runs the test itself before its proximal-point loop (as_solve_body), and a model
      * that eliminates equality rows runs it when it is made; so a result (st >= 0) has passed it. Every other route takes the
      * test first, as before */
+    /* (29 November 2026, the QP developer) a strictly convex separable QP with equality rows (H diagonal and positive, every
+     * row an equation): the dual Newton method first (qpdn.c), within a budget, a fraction of the interior-point method's
+     * estimated work; when it stops, the usual choice below solves the problem. BRISK_QPDN: that fraction (0: off; below 0:
+     * no budget, a test) */
+    if (P->nqc == 0 && o->method == QP_METHOD_AUTO) {
+        static double dnf = -1e300; if (dnf == -1e300) { const char *e = qp_getenv("BRISK_QPDN"); dnf = e ? atof(e) : 0.5; }
+        static int big_ = -1; if (big_ < 0) { const char *e = qp_getenv("BRISK_QPDNBIG"); big_ = e ? atoi(e) : 0; }
+        /* (beyond 128 rows the steps' factorization is the interior-point method's own, and the method is not tried: it
+         * pays when it needs fewer steps than that method's iterations, which is not known before; BRISK_QPDNBIG=1: a test) */
+        if (dnf != 0 && (P->m <= 128 || big_) && qp_dn_applies(P)) {
+            static int dbg_ = -1; if (dbg_ < 0) dbg_ = qp_getenv("BRISK_QPDNDBG") != NULL;
+            double wi_ = 0, wu_ = 0; const double td0_ = dbg_ ? qp_clock() : 0;
+            const int st = qp_solve_dualnewton(P, o, R, dnf, &wi_, &wu_);
+            if (dbg_) fprintf(stderr, "[dual Newton: %s, %d steps, work %.3g, the interior-point estimate %.3g, %.3f ms]\n", st == QP_OPTIMAL ? "optimal" : "stopped", R->iter, wu_, wi_, 1e3 * (qp_clock() - td0_));
+            if (st == QP_OPTIMAL) { qp_meth_line(QP_METHOD_DUALNEWTON); R->method = QP_METHOD_DUALNEWTON; return st; }
+        }
+    }
     int proven = 0; double t_as = 0;
     if (P->nqc == 0 && o->method == QP_METHOD_AUTO) {
         double wipm = 0;
-        if (as_small(P, &wipm)) {
+        if (as_small(P, &wipm, NULL)) {
+            qp_meth_line(QP_METHOD_ACTIVESET);
             const int st = qp_solve_activeset_budget(P, o, R, wipm);
             if (st == QP_OPTIMAL) { R->method = QP_METHOD_ACTIVESET; return st; }
             if (st >= 0) {
@@ -839,7 +1287,8 @@ static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R) {
         R->status = QP_INPUT; return R->status;
     }
     if (P->nqc > 0) return qcqp_solve(P, o, R);
-    if (o->method == QP_METHOD_ACTIVESET) { const int st = qp_solve_activeset(P, o, R); R->method = QP_METHOD_ACTIVESET; return st; }
+    if (o->method == QP_METHOD_ACTIVESET) { qp_meth_line(QP_METHOD_ACTIVESET); const int st = qp_solve_activeset(P, o, R); R->method = QP_METHOD_ACTIVESET; return st; }
+    if (!proven) qp_meth_line(QP_METHOD_IPM);
     const int st = qp_solve_ipm_dbl(P, o, R);
     R->method = QP_METHOD_IPM; R->t_as = t_as;
     return st;
@@ -861,7 +1310,7 @@ static int qp_solve_body(const QpProb *P, const QpOpts *o, QpRes *R) {
  * bounded grow slowly: BCTRLI_200, QP, 130 iterations to the growth test, MOSEK 7). 1: proven */
 int qp_farkas_proof(const QpProb *P, const double *y, const double *z) {
     const int n = P->n, m = P->m;
-    double *r = calloc((size_t)n + 1, sizeof(double));
+    double *r = brisk_try_calloc((size_t)n + 1, sizeof(double));
     if (!r) return 0;
     double val = 0, mag = 0;
     for (int j = 0; j < n; j++) {
@@ -880,6 +1329,8 @@ int qp_farkas_proof(const QpProb *P, const double *y, const double *z) {
         const double side = yi > 0 ? P->rl[i] : P->ru[i];
         val += yi * side; mag += fabs(yi * side);
     }
+    double smax = 0; int box0 = 1;
+    for (int j = 0; j < n && box0; j++) box0 = !(P->xl[j] > 0) && !(P->xu[j] < 0);
     for (int j = 0; j < n; j++) {
         double a = 0, aa = 0;
         for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) {
@@ -889,14 +1340,17 @@ int qp_farkas_proof(const QpProb *P, const double *y, const double *z) {
             a += P->Ax[p] * yi; aa += fabs(P->Ax[p] * yi);
         }
         r[j] += a;
+        /* (27 November 2026) r_j is final here, and smax, the largest r'x over the box, takes its term in the order it
+         * did after the loop: a sign that needs an infinite bound fails the test at once, and so does a sum that has
+         * reached val where every box contains 0 (each term is then at least 0), without the products of the columns
+         * left (an iterate of a feasible problem: the common case) */
+        if (r[j] > 0) { if (!fin(P->xu[j])) { free(r); return 0; } smax += r[j] * P->xu[j]; }
+        else if (r[j] < 0) { if (!fin(P->xl[j])) { free(r); return 0; } smax += r[j] * P->xl[j]; }
+        if (box0 && smax >= val) { free(r); return 0; }
         const double bnd = fmax(fin(P->xl[j]) ? fabs(P->xl[j]) : 0, fin(P->xu[j]) ? fabs(P->xu[j]) : 0);
         mag += (aa + fabs(z[j])) * bnd;
     }
-    double smax = 0; int ok = 1;
-    for (int j = 0; j < n && ok; j++) {
-        if (r[j] > 0) { if (!fin(P->xu[j])) ok = 0; else smax += r[j] * P->xu[j]; }
-        else if (r[j] < 0) { if (!fin(P->xl[j])) ok = 0; else smax += r[j] * P->xl[j]; }
-    }
+    const int ok = 1;
     free(r);
     /* (the margin: the sums' rounding, at most a few units in the last place of their terms' magnitude per term; taken
      * as 1e-10 of it, far above that and far below a certificate's value) */
@@ -951,3 +1405,7 @@ double qp_scale_of(const QpProb *P) {
 }
 /* the cost's size, max |c_j| */
 double qp_cost_scale(const QpProb *P) { double s = 0; for (int j = 0; j < P->n; j++) s = fmax(s, fabs(P->c[j])); return s; }
+/* (8 December 2026, the C library's audit, ISSUES 978) after a solve ended by an abort (main.c, abort_reset): the deadline's
+ * depth and the call's settings put back as qp_deadline_leave leaves them (a depth left above zero kept the next solve's time
+ * limit unset), and OpenBLAS's count given back (blas_one.h) */
+void qp_abort_reset(void) { g_qp_dl_depth = 0; g_qp_env_none = 0; g_qp_deadline = 0; g_qp_ftz_set = 0; blas_one_abort(); }

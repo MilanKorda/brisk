@@ -33,7 +33,6 @@ void Balance2Way(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
   }
 }
 
-
 /*************************************************************************
 * This function balances two partitions by moving boundary nodes
 * from the domain that is overweight to the one that is underweight.
@@ -157,7 +156,6 @@ void Bnd2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
   WCOREPOP;
 }
 
-
 /*************************************************************************
 * This function balances two partitions by moving the highest gain 
 * (including negative gain) vertices to the other domain.
@@ -274,7 +272,6 @@ void General2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
   WCOREPOP;
 }
 
-
 /*************************************************************************
 * This function performs an edge-based FM refinement
 **************************************************************************/
@@ -326,7 +323,6 @@ void McGeneral2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
     qsizes[2*qnum[i]+where[i]]++;
   }
 
-
   /* for the empty queues, move into them vertices from other queues */
   for (from=0; from<2; from++) {
     for (j=0; j<ncon; j++) {
@@ -347,7 +343,6 @@ void McGeneral2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
       }
     }
   }
-
 
   minbal = ComputeLoadImbalanceDiffVec(graph, 2, ctrl->pijbm, ctrl->ubfactors, minbalv);
   ASSERT(minbal > 0.0);
@@ -420,7 +415,6 @@ void McGeneral2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
       printf(", %+.3"PRREAL" LB: %+.3"PRREAL"\n", minbal, newbal);
     }
 
-
     /**************************************************************
     * Update the id[i]/ed[i] values of the affected nodes
     ***************************************************************/
@@ -447,8 +441,6 @@ void McGeneral2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
         BNDInsert(nbnd, bndind, bndptr, k);
     }
   }
-
-
 
   /****************************************************************
   * Roll back computations
@@ -488,7 +480,6 @@ void McGeneral2WayBalance(ctrl_t *ctrl, graph_t *graph, real_t *ntpwgts)
 
   graph->mincut = mincut;
   graph->nbnd   = nbnd;
-
 
   for (i=0; i<2*ncon; i++) 
     rpqDestroy(queues[i]);

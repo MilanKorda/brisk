@@ -18,6 +18,12 @@ function [x, info] = brisk_qp(H, f, A, l, u, lb, ub, opts)
 % limit, 4 numerical difficulties, 5 reduced accuracy, 6 time limit), obj, y (the rows' multipliers),
 % z (the bounds' multipliers; H x + f - A'y - z = 0), iter, time, errors (relative primal, dual and gap
 % errors). A QP that is not convex is refused with an error.
+% primal_kind and dual_kind (8 December 2026): what the result holds. primal_kind 1: x is a point; 2: x is [] and
+% info.ray is a direction d (f'd < 0, l <= A d <= u and lb <= d <= ub on the finite sides taken as 0, H d = 0) that
+% proves the problem dual infeasible. dual_kind 1: y and z are the multipliers; 2: y and z are [] and info.farkas_y,
+% info.farkas_z = -A'y prove it primal infeasible (y_i > 0 only at a finite l_i, < 0 only at a finite u_i, z_j
+% likewise with lb_j and ub_j, and the support value sum l_i y_i (y_i > 0) + u_i y_i (y_i < 0) + the same over the
+% bounds with z positive); each certificate checked on the data as given. 0: nothing of that side.
 %
 % For a QP solved again after changes of its bounds or cost, see BriskQpModel (each solve from the
 % previous active set).

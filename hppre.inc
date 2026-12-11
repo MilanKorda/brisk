@@ -129,7 +129,7 @@ static HPPre *hp_presolve(const HPJob *J0, HPJob *Jr, int verbose, int allow_fac
     const size_t Wm = (size_t)J0->Lm + 2;
     const int m0 = J0->m, nb0 = J0->nblk;
     const double droptol = ldexp(1.0, -(64 * (J0->Lm - 1) - 40));
-    const int do_free = !getenv("BRISK_HPNOFREE"), do_face = allow_face && !getenv("BRISK_HPNOFACE");
+    const int do_face = allow_face;
     uint64_t t[MPX_MAXL + 2], u[MPX_MAXL + 2];
     /* rows */
     PRow *rows = (PRow *)calloc((size_t)m0 + 1, sizeof(PRow));
@@ -150,7 +150,7 @@ static HPPre *hp_presolve(const HPJob *J0, HPJob *Jr, int verbose, int allow_fac
     for (int k = 0; k < nb0; k++) gone[k] = (char *)calloc((size_t)abs(J0->bs[k]) + 1, 1);
 
     /* ---- 1. split free variables ---- */
-    if (do_free) {
+    {
         int nv = 0;
         for (int k = 0; k < nb0; k++) if (J0->bs[k] < 0) nv += -J0->bs[k];
         PVar *V = (PVar *)malloc(sizeof(PVar) * (size_t)(nv + 1));

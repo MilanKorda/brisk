@@ -54,6 +54,7 @@ struct SChol {
     size_t *pbase, pansz;
     double *pan, *pmat;
     int inplace;             /* 4.22: factor over the assembled values (pan == pmat) */
+    int nomv;                /* (17 November 2026) in place for a caller that never multiplies by M (schol_set_inplace_nomv) */
     double *dg0;             /* (24 October 2026) in place with tiny pivots: the original diagonals, by column (the test reads them) */
     int *relind, *relidx, *snhead, *snnext, *snptr;
     double *upd;
@@ -65,6 +66,7 @@ struct SChol {
      * entries of L and without per-entry branches; values live in pmat at moff */
     int *mcp, *mri;
     size_t *moff;
+    double tinywf;                   /* (the threshold's factor in the blocked routes; 0: the default 10. tinywf_) */
     double tinypiv;                  /* > 0: pivots below tinypiv * original diagonal are
                                       * replaced by a huge value (that direction is dropped) */
     int ntiny;
@@ -77,6 +79,8 @@ struct SChol {
                                       * (fnode_dag, the tiny-pivot rule in its diagonal tiles); set by the LP method only */
     int smallfirst;                  /* (1 November 2026, the SOCP developer) schol_set_small_first: the left-looking factorization's
                                       * updates of at most smallfirst multiply-adds by the loop, before the contiguous target's product */
+    int conetile;                    /* (25 November 2026, the SOCP developer) schol_set_cone_tiling: the SOCP solver's factorizations; a row
+                                      * tile's products only up to the tile's last row, and the chunked update only where no source dominates */
     int conesmall;                   /* (8 November 2026, the SOCP developer) schol_set_cone_small: the SOCP solver's normal equations
                                       * (tiny-pivot mode) with its full system's update of a node, by bits: 1 the sources of at most 4
                                       * columns straight into the target, 2 the grouped products, 4 whole rows of tiles (5 by default) */
@@ -100,7 +104,6 @@ struct SChol {
     int *mrun, nrun;                 /* runs of consecutive rows in the off-diagonal pattern: (q0, i0, len) triples (4.20) */
     int *mrp;                        /* per column: first run */
     int run_state;                   /* 0 not analysed, 1 use runs, -1 entry loop */
-    double *t2; size_t t2cap;        /* schol_solve2 workspace */
     long fgen;                       /* 5.12: factorizations so far */
     double *tinv; long tinv_gen; int tinv_kt, tinv_kt2;   /* (L_TT L_TT')^{-1} of the top (schol_inverse), for factor tinv_gen */
     double *tl; long tl_gen; int tl_kt, tl_kt2;           /* L_TT, dense lower triangle (the top's solves), for factor tl_gen */
@@ -112,16 +115,17 @@ struct SChol {
     /* 4.24: canonical (thread-count independent) factorization: static update lists per
      * target supernode (sources in increasing order), supernodal tree, work estimates */
     int *ul_ptr, *ul_j, *ul_p, *ul_a;
-    int **tsrc;              /* (8 November 2026, BRISK_LPTILESRC) per supernode factored by the tile task graph: the sources of
-                              * each of its tiles with their rows and columns there (fdag_tile_sources), built at its first
-                              * factorization; NULL until then */
     int mv_np, *mv_c; size_t *mv_zo; double *mv_z;
-    double *mva, *mv_za;     /* 4.27: |x|, |M||x| accumulators of schol_mv_abs, and its chunk tails */
     double *mv2w, *mv_z2;    /* the second column's vectors and chunk tails of schol_mv2 */
     int *sch_ptr, *sch_idx;  /* 4.24: children of each supernode, ascending */   /* 4.24: chunked M x (fixed chunks) */
     int *spar, *sfd;         /* parent supernode (-1: root), first descendant (postorder) */
     double *swk, *ssub;      /* node work estimate, subtree work */
     double tps_par;          /* (the solve) its entries over those of the longest root-to-leaf path; 0: not computed */
+    int *pch0;               /* (25 November 2026) a node cut into pieces by the panel budget: the index of its first piece (NULL: no
+                              * node cut; -1: a node not cut). fnode_piece_chain */
+    char *pwhole;            /* (with pch0) 1: the piece's chain was factored whole at its first piece, in this factorization */
+    int chain_ok;            /* (set by schol_factor_) the nodes are factored in their index order, one at a time: a chain of pieces
+                              * may be factored whole when its first piece comes */
     int fail;
     struct SWk *wk;          /* (26 October 2026, ISSUES 526) the work buffers of the factorization and the solves */
 };
@@ -138,6 +142,7 @@ struct SWk {
     double **ext; int next; char *extp; int *scnt;    /* its contribution vectors and children left per node */
     double *sr_buf[SR_MAXT]; size_t sr_cap[SR_MAXT];  /* the many-right-hand-side solve's chunks, per thread */
     double *sr_xt; size_t sr_xtcap;
+    int tps_bad;                                      /* (8 December 2026) the tree-parallel solve: an allocation failed in its regions (tps_fail) */
 };
 
 static const double DONE = 1.0, DZERO = 0.0;
@@ -152,7 +157,15 @@ static const int IONE = 1;
 static _Thread_local jmp_buf *g_oom_jmp = NULL;
 void schol_set_oom_jmp(void *j) { g_oom_jmp = (jmp_buf *)j; }
 void *schol_oom_jmp_get(void) { return (void *)g_oom_jmp; }
+/* (8 December 2026, ISSUES 978) in the library, inside a parallel region (any thread of the team, the master included, an
+ * inactive region too) the failure is recorded and schol_oom returns: the allocation's caller skips its share, and the
+ * thread that started the region calls schol_oom after it when brisk_par_failed (brisk.h): the return point or the end of
+ * the process happens there. The command line as before */
 void schol_oom(void) {
+#if defined(BRISK_LIBRARY) && defined(_OPENMP)
+    if (omp_get_level() > 0) { brisk_par_fail(1); return; }
+#endif
+    brisk_oom_resume();     /* (8 December 2026, ISSUES 978: a small block failed in a region: the solve ends, alloc.h) */
 #ifdef _OPENMP
     if (g_oom_jmp && !omp_in_parallel()) longjmp(*g_oom_jmp, 1);     /* (not out of a parallel region: its team would wait for this thread for ever) */
 #else
@@ -160,26 +173,38 @@ void schol_oom(void) {
 #endif
     exit(1);
 }
-static void *sx(size_t n) { void *p = calloc(n ? n : 1, 1); if (!p) { fprintf(stderr, "brisk: out of memory\n"); schol_oom(); } return p; }
+static void *sx(size_t n) { void *p = brisk_try_calloc(n ? n : 1, 1); if (!p) { fprintf(stderr, "brisk: out of memory\n"); schol_oom(); } return p; }
 /* (25 October 2026, the SOCP developer) every allocation of the analysis and the factorization checked: a work buffer that
  * could not be allocated was written through a null pointer (QPUNB_20000, QP: a factor of 1.6e8 entries under a memory
  * limit, a segmentation fault in dgemm instead of a message) */
 static void *sc_malloc(size_t n) { static long long tf_ = -2; if (tf_ == -2) { const char *e_ = getenv("BRISK_FAILALLOC"); tf_ = e_ ? atoll(e_) : -1; }   /* (a test: a request of at least that many bytes fails) */
-    return tf_ >= 0 && (long long)n >= tf_ ? NULL : malloc(n ? n : 1); }
+    return tf_ >= 0 && (long long)n >= tf_ ? NULL : brisk_try_malloc(n ? n : 1); }
 static void *sxm(size_t n) { void *p = sc_malloc(n); if (!p) { fprintf(stderr, "brisk: out of memory (the factorization needs %.2g GB more)\n", n / 1e9); schol_oom(); } return p; }
-static void *sxr(void *q, size_t n) { void *p = realloc(q, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (the factorization needs %.2g GB more)\n", n / 1e9); schol_oom(); } return p; }
+/* (29 November 2026) the columns' patterns of an ordering: pat has m + 1 slots; pat[m] is the list of the blocks that hold
+ * them (schol_symb_perm, a NULL-terminated array of int *) or NULL (an allocation a column: the own minimum-degree orderings) */
+static void sc_pat_free(int **pat, int m) {
+    if (!pat) return;
+    if (pat[m]) { int **b = (int **)pat[m]; for (int k = 0; b[k]; k++) free(b[k]); free(b); }
+    else for (int j = 0; j < m; j++) free(pat[j]);
+    free(pat);
+}
+static void *sxr(void *q, size_t n) { void *p = brisk_try_realloc(q, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (the factorization needs %.2g GB more)\n", n / 1e9); schol_oom(); } return p; }
 /* a work buffer of doubles grown to twice what is needed, or to exactly that when twice does not fit (QPUNB_20000: the
  * update matrix's 2.5 GB asked as 5 GB) */
 static double *sxgrow(double *q, size_t *cap, size_t need) {
-    double *p = realloc(q, sizeof(double) * 2 * need);
+    double *p = brisk_try_realloc(q, sizeof(double) * 2 * need);
     if (p) { *cap = 2 * need; return p; }
-    p = sxr(q, sizeof(double) * need); *cap = need; return p;
+    p = sxr(q, sizeof(double) * need);
+    if (!p) { free(q); *cap = 0; return NULL; }     /* (8 December 2026: inside a parallel region a failure returns, schol_oom; the caller stops) */
+    *cap = need; return p;
 }
 
-struct SAdj { int *a; int n, cap; };
+struct SAdj { int *a; int n, cap; int pooled; };   /* (pooled: a points into the caller's pool, not to be freed or grown in place) */
 typedef struct SAdj SAdj;
 static void sadj_add(SAdj *A, int x) {
-    if (A->n == A->cap) { A->cap = A->cap ? 2 * A->cap : 8; A->a = sxr(A->a, sizeof(int) * A->cap); }
+    if (A->n == A->cap) { A->cap = A->cap ? 2 * A->cap : 8;
+        if (A->pooled) { int *b = sxm(sizeof(int) * A->cap); memcpy(b, A->a, sizeof(int) * A->n); A->a = b; A->pooled = 0; }
+        else A->a = sxr(A->a, sizeof(int) * A->cap); }
     A->a[A->n++] = x;
 }
 
@@ -254,7 +279,7 @@ static inline int an_over(size_t total, double flops, size_t fillcap) {
     }
     return total > fillcap || (g_flopcap > 0 && flops > g_flopcap) || (g_flopcap_own > 0 && flops > g_flopcap_own);
 }
-/* the ordering mode of the next analyses (BRISK_AMD: 0 own, 1 automatic, 2 AMD alone; 3 AMD alone without the own
+/* the ordering mode of the next analyses (0 own, 1 automatic (the default), 2 AMD alone; 3 AMD alone without the own
  * orderings when it gives up, for an estimate under a cap: the LP method's cost model, 22 October 2026); returns the
  * previous one (-1: not yet set) */
 static _Thread_local int g_amd;   /* (per thread, ISSUES 454: a caller sets it around its own analysis, and analyses run on several threads at once) */
@@ -263,7 +288,6 @@ int schol_set_amd(int mode) { const int old = g_amd; g_amd = mode; return old; }
 static _Thread_local double g_amd_dense = 0;
 /* an ordering given by the caller for the next analysis in AMD mode (perm[new] = old; NULL: AMD) */
 static _Thread_local const int *g_force_perm = NULL;
-static _Thread_local int g_peo_try = 0, g_zf = 0, g_an_peo = 0;   /* (the chordal ordering's switch, its check mode, its use: see mcs_order) */
 void schol_set_perm(const int *perm) { g_force_perm = perm; }
 /* 7 November 2026 (the SDP solver): the caller's order is analysed as it is, the own ordering not tried beside it (it
  * spent 1.1 s failing beside the compressed dissection's order of a user's moment relaxation, SDP). The other callers of
@@ -280,6 +304,15 @@ void schol_set_snbreak(int a, int b) { g_snbreak[0] = a; g_snbreak[1] = b; }
  * replacement of the LP method); the LP method's free columns ordered among the rows (BRISK_LPFREEQD) */
 static _Thread_local const signed char *g_snsign = NULL;
 void schol_set_snsign(const signed char *sg) { g_snsign = sg; }
+/* (25 November 2026, the LP method's bordered matrix with the kept columns among the rows) the signs given for supernodes
+ * that may hold both: the supernodes are found as without signs, and within each the columns are then put in the order
+ * "the positive ones, then the negative ones" (each group in its order). The columns of a supernode have the same rows below
+ * and a dense block between them, so the order inside it changes no entry of the factor; with the two signs in two runs the
+ * node is factorized as two panels at the BLAS rate (panel factorization below) and, when large, by the task graph with one
+ * sign a tile (fnode_dag). One sign a supernode (schol_set_snsign) cut the supernodes at every change of sign: rail02 (LP),
+ * the factorization 12.0 s against 7.6 s with nodes of both signs */
+static _Thread_local const signed char *g_snmix = NULL;
+void schol_set_snmix(const signed char *sg) { g_snmix = sg; }
 void schol_set_amd_dense(double d) { g_amd_dense = d; }
 
 /* Minimum degree on supervariables. Nodes with identical closed neighbourhoods are
@@ -376,7 +409,7 @@ static int schol_order_super(int m, SAdj *adj, size_t fillcap, int **perm_out, i
     char *gone = sx(nsv);
     double *deg = sx(sizeof(double) * nsv);
     for (int k = 0; k < nsv; k++) { double d = wt[k] - 1; for (int q = 0; q < ca[k].n; q++) d += wt[ca[k].a[q]]; deg[k] = d; }
-    int *perm = sx(sizeof(int) * m), *plen = sx(sizeof(int) * m), **pat = sx(sizeof(int *) * m);
+    int *perm = sx(sizeof(int) * m), *plen = sx(sizeof(int) * m), **pat = sx(sizeof(int *) * ((size_t)m + 1));
     int *nbuf = sx(sizeof(int) * nsv), *ebuf = sx(sizeof(int) * m);
     size_t total = 0;
     double flops = 0, work = 0;
@@ -447,7 +480,7 @@ static int schol_order(int m, SAdj *adj, size_t fillcap, int **perm_out, int **c
     int *deg = sx(sizeof(int) * m);
     char *mark = sx(m);
     int *perm = sx(sizeof(int) * m);
-    int **pat = sx(sizeof(int *) * m);
+    int **pat = sx(sizeof(int *) * ((size_t)m + 1));
     int *plen = sx(sizeof(int) * m);
     int *buf = sx(sizeof(int) * m);
     size_t total = 0;
@@ -484,18 +517,18 @@ static int schol_order(int m, SAdj *adj, size_t fillcap, int **perm_out, int **c
      * most; fill only raises it), so the rest costs at least the sum over t of (max(d_(t+1) - t, 0) + 1)^2. When the flops
      * and fill so far plus this bound pass a cap, the ordering would stop at that cap later: it stops now, with the same
      * outcome. A user's sum-of-squares relaxation (sosly_n7_d4, SDP: a Schur pattern 74 % dense, m = 2,031) spent 1.0 s
-     * here before its cap. BRISK_MDLB=0: no bound */
-    static int mdlb = -1; if (mdlb < 0) { const char *e = getenv("BRISK_MDLB"); mdlb = !(e && atoi(e) == 0); }
+     * here before its cap. */
     const int lbchk = m / 128 > 1 ? m / 128 : 1;
+    const int mdlbdbg_ = getenv("BRISK_MDLBDBG") != NULL;      /* (29 November 2026, the QP developer: read once a call; it was read at every step, 2 m times for m unknowns, 3.5 % of a QP of the owner's benchmark) */
     for (int step = 0; step < m; step++) {
         int best = -1;
         while (mind <= m && bhead[mind] < 0) mind++;
-        if (mdlb && step % lbchk == 0) {
+        if (step % lbchk == 0) {
             double fl_lb = 0; size_t tl_lb = 0; long t = 0;
             for (int d = mind; d <= m; d++)
                 for (int x = bhead[d]; x >= 0; x = bnext[x], t++) { const double c = d - t > 0 ? (double)(d - t) + 1.0 : 1.0; fl_lb += c * c; tl_lb += (size_t)c; }
             const double fq = flops + fl_lb; const size_t tq = total + tl_lb;
-            if (getenv("BRISK_MDLBDBG")) printf("   [own ordering m %d step %d: flops %.3g + bound %.3g against caps %.3g / %.3g; fill %zu + %zu against %zu]\n", m, step, flops, fl_lb, g_flopcap, g_flopcap_own, total, tl_lb, fillcap);
+            if (mdlbdbg_) printf("   [own ordering m %d step %d: flops %.3g + bound %.3g against caps %.3g / %.3g; fill %zu + %zu against %zu]\n", m, step, flops, fl_lb, g_flopcap, g_flopcap_own, total, tl_lb, fillcap);
             if (tq > fillcap || (g_flopcap > 0 && fq > g_flopcap) || (g_flopcap_own > 0 && fq > g_flopcap_own)) {
                 (void)an_over(tq, fq, fillcap);     /* (the statistics of a stop at the cap) */
                 if (getenv("BRISK_AMDBG")) printf("   [own ordering m %d: stopped at step %d by the bound on the rest (%.3g flops, %zu entries)]\n", m, step, fq, tq);
@@ -551,7 +584,7 @@ static int schol_order(int m, SAdj *adj, size_t fillcap, int **perm_out, int **c
             if (!gone[w] && !mark[w]) { mark[w] = 1; buf[nb++] = w; }
         }
         for (int q = 0; q < nb; q++) mark[buf[q]] = 0;
-        if (getenv("BRISK_MDLBDBG") && nb != deg[best]) printf("   [own ordering m %d step %d: degree %d against %d live neighbours]\n", m, step, deg[best], nb);
+        if (mdlbdbg_ && nb != deg[best]) printf("   [own ordering m %d step %d: degree %d against %d live neighbours]\n", m, step, deg[best], nb);
         total += (size_t)nb + 1;
         flops += (double)(nb + 1) * (nb + 1);
         work += (double)nb * nb;
@@ -634,6 +667,10 @@ size_t schol_pansz(const SChol *S) { return S->pansz; }
 void schol_release_factor(SChol *S) { if (S->pan != S->pmat) free(S->pan); S->pan = NULL; }
 /* (in place, the products read the compact copy mval, gathered through moff: not once moff is gone, sc_drop_moff) */
 void schol_set_inplace(SChol *S, int on) { S->inplace = on && S->moff; }
+/* (17 November 2026) in place for a caller that assembles M before every factorization and never multiplies by it (the LP
+ * interior-point method's normal equations: it reads only the factor): no offsets of M needed, and a product with M is an
+ * error. The copy of the factor (8 bytes an entry) is not made: thk_63 (LP), 3.35e8 entries, failed on that copy's 3.0 GB */
+void schol_set_inplace_nomv(SChol *S, int on) { S->inplace = on; S->nomv = on; }
 int schol_inplace(const SChol *S) { return S ? S->inplace : 0; }
 /* (24 October 2026, the SOCP developer) in place with tiny-pivot replacement: the test compares each pivot with its
  * original diagonal, which the factorization overwrites; the diagonals are saved by column first (m values instead of
@@ -669,6 +706,44 @@ double schol_set_amalg(double f) { const double o = g_amalg; g_amalg = f; return
  * narrow ones) could merge none of them under 64: 5,185 supernodes against 414, the factorizations 6.5 -> 1.45 s */
 static _Thread_local int g_amalg_w = 0;
 int schol_set_amalg_width(int w) { const int o = g_amalg_w; g_amalg_w = w; return o; }
+/* (3 December 2026, the LP developer) wide parts merged as well, for the next analyses on this thread: two adjacent parts
+ * of any widths join up to a merged width w when the explicit zeros stay below the share f of the merged panel (0: off, the
+ * default; the narrow rule above stays as it is). The top of an LP's elimination tree is often a chain of supernodes of 20
+ * to 200 columns whose rows are nearly all the columns after them: every source below updates dozens of them, each
+ * update a product of a few rows and a scatter of its own. rmine15 (LP; the top 3,800 columns in about 30 nodes): each
+ * source of 17-64 columns made about 190 updates a factorization, of 180,000 multiply-adds on average; with the chain
+ * merged up to 1,024 columns at 15 % zeros the products and their scatter take 44 thread seconds against 61, the
+ * factorizations 16.1 s against 20.2 s. Beyond 1,024 columns the solves lose what the factorization gains (a node's
+ * triangle is solved on one thread). The merges depend on the pattern alone: the same bits at any thread count.
+ * BRISK_AMALGWW, BRISK_AMALGWF: the width and the share, for tests */
+static _Thread_local int g_amalg_ww = 0; static _Thread_local double g_amalg_wf = 0.0;
+void schol_set_amalg_wide_width(int w, double f) { g_amalg_ww = w; g_amalg_wf = f; }
+/* (25 November 2026, the SOCP developer) the panels' memory for the next analyses on this thread, in bytes (0: no limit, the
+ * default; only the SOCP solver's full system sets one). A supernode is stored as a dense column-major panel of its rows times its
+ * width, its diagonal block whole, so a node of width w keeps w (w - 1) / 2 entries above its diagonal that the factor never uses:
+ * a wide dense root wastes half of its panel. The sparse lasso 200,000 x 40,000 (SOCP), whose full system ends in a dense block of
+ * 39,945 columns, had panels of 1.60e9 entries (12.8 GB) for a factor of 8.0e8 entries (6.4 GB), and the machine of 16 GB ran out.
+ * When the panels as made pass the budget, every node wider than twice its piece width is cut into pieces of consecutive columns
+ * (a chain: each piece is the next one's child), the piece width a multiple of 256, about the node's width / 64, so that a cut
+ * node keeps at most about 1/64 of its entries above its pieces' diagonals (the lasso: panels 8.2e8 entries, 6.5 GB). The order,
+ * the factor's entries and its work are unchanged. Factored piece by piece, each piece updated from those before it as from any
+ * other source, the factorizations took about 1.35 times as long (the sparse lasso 100,000 x 20,000, SOCP, its pieces forced: the
+ * same iterations and the same objective to 11 digits); since 25 November 2026 a chain of pieces is factored right-looking as one
+ * dense matrix (fnode_piece_chain), at or above one square panel's rate. schol_pan_split: 1 when the last analysis on this thread
+ * cut nodes; pch0 records each piece's chain. BRISK_PANSPLIT=1 cuts them whatever the budget (a test) */
+static _Thread_local double g_pan_budget = 0.0; static _Thread_local int g_pan_split = 0;
+double schol_set_panel_budget(double bytes) { const double o = g_pan_budget; g_pan_budget = bytes; return o; }
+/* (25 November 2026, the SOCP developer) nodes at least this wide cut into pieces whatever the budget (0: none; the SOCP solver's full
+ * system sets 2048, socp.c kkt_sc_build);
+ * only where the nodes are factored in their index order, so that a chain is factored whole (fnode_piece_chain) */
+static _Thread_local int g_pan_minw = 0;
+int schol_set_panel_minw(int w) { const int o = g_pan_minw; g_pan_minw = w; return o; }
+/* (8 December 2026, the SOCP developer) two wide parts merged as well, under the merge's own fraction of explicit zeros, where the
+ * merged node is at least the width from which a node is cut in pieces and factored as one matrix (schol_set_panel_minw): see
+ * the relaxed amalgamation. Set by the caller for its analysis; 0 (the default): never two wide parts. */
+static _Thread_local int g_amalg_wide = 0;
+int schol_set_amalg_wide(int on) { const int o = g_amalg_wide; g_amalg_wide = on; return o; }
+int schol_pan_split(void) { return g_pan_split; }
 /* (2 November 2026, the SOCP developer) a merge decided by the analysis itself: when no fraction is set (schol_set_amalg 0)
  * and the factor has at least r entries per unknown, the fraction f and the width w apply (the QP's normal equations: the rule
  * of qp_amalg, which analysed M a second time for it, 0.94 s of a 5.7 s solve of the 96-mass MPC QP); f = 0: off.
@@ -693,30 +768,33 @@ static int an_amd_competes(int m);
  * schol_attach_pattern adds the pattern of M and its offsets, which the numeric work needs */
 SChol *schol_analyze_sym(int m, int *deg, int **nbr, size_t fillcap) {
     SAdj *adj = sx(sizeof(SAdj) * m);
+    /* (29 November 2026, the QP developer) the lists copied into one block: an allocation a row cost about 200 instructions
+     * with its free, 50,000 a solve on AUG2D (QP, the matrix analysed three times); a list the minimum-degree ordering grows
+     * (sadj_add) is copied out of the block first */
+    size_t tot_ = 0; for (int i = 0; i < m; i++) tot_ += (size_t)deg[i];
+    int *pool_ = sxm(sizeof(int) * (tot_ + 1)), *w_ = pool_;
     for (int i = 0; i < m; i++) {
-        adj[i].n = adj[i].cap = deg[i];
-        adj[i].a = sxm(sizeof(int) * (deg[i] ? deg[i] : 1));
-        memcpy(adj[i].a, nbr[i], sizeof(int) * deg[i]);
+        adj[i].n = adj[i].cap = deg[i]; adj[i].pooled = 1;
+        adj[i].a = w_; memcpy(w_, nbr[i], sizeof(int) * deg[i]); w_ += deg[i];
     }
     SChol *S = schol_analyze(m, adj, fillcap);
     if (S) { S->an_hit = g_an_hit; S->an_tot = g_an_tot; S->an_fl = g_an_fl; S->an_dense = g_amd_dense; S->an_set = an_settings();
              S->an_hit_other = g_an_hit_other; S->an_own = g_an_own; S->an_amd_tot = g_an_amd_tot; S->an_amd_fl = g_an_amd_fl;
              S->an_own_tot = g_an_own_tot; S->an_own_fl = g_an_own_fl; S->an_amdcmp = an_amd_competes(m); }
-    for (int i = 0; i < m; i++) free(adj[i].a);
-    free(adj);
+    for (int i = 0; i < m; i++) if (!adj[i].pooled) free(adj[i].a);
+    free(pool_); free(adj);
     return S;
 }
 /* the analysis S (any caps) is the one schol_analyze_sym gives under (fillcap, flopcap; 0: none) and the present
  * settings: none of its attempts met a cap and none reached these */
 int schol_analysis_fits(const SChol *S, size_t fillcap, double flopcap) {
-    if (S && getenv("BRISK_ICDBG")) printf("   [fits: hit %d (other %d), fill %zu / %zu, flops %.3g / %.3g, settings %u / %u, dense %g / %g; own %d (%zu, %.3g) against AMD's stop (%zu, %.3g), competes %d]\n", S->an_hit, S->an_hit_other, S->an_tot, fillcap, S->an_fl, flopcap, S->an_set, an_settings(), S->an_dense, g_amd_dense, S->an_own, S->an_own_tot, S->an_own_fl, S->an_amd_tot, S->an_amd_fl, S->an_amdcmp);
     /* an AMD attempt stopped at a cap and the own ordering, which ran within every cap, was kept: with caps above
      * these, AMD fails again (the own ordering runs as it did) or completes with at least the fill and flops it had
      * reached; the own ordering then runs against it (capped at its flops and the caller's fill) as it did, and is
      * kept, with fewer flops. So the result is the same when the own ordering ran within the caps and its flops are
      * below AMD's at its stop (below the order where AMD runs without a competitor) */
     if (S && S->an_hit && !S->an_hit_other && S->an_own && S->an_amdcmp && S->an_set == an_settings() && S->an_dense == g_amd_dense
-        && !getenv("BRISK_OWNFILL") && S->an_own_tot <= fillcap && (flopcap <= 0 || S->an_own_fl <= flopcap) && S->an_own_fl < S->an_amd_fl) return 1;
+        && S->an_own_tot <= fillcap && (flopcap <= 0 || S->an_own_fl <= flopcap) && S->an_own_fl < S->an_amd_fl) return 1;
     return S && !S->an_hit && S->an_tot <= fillcap && (flopcap <= 0 || S->an_fl <= flopcap)
              && S->an_set == an_settings() && S->an_dense == g_amd_dense;
 }
@@ -830,7 +908,7 @@ SChol *schol_reanalyze_amalg(SChol *S, double f) {
     int *deg = calloc((size_t)m + 1, sizeof(int));
     for (int j = 0; j < m; j++) for (int q = S->mcp[j]; q < S->mcp[j + 1]; q++) { const int pr = S->mri[q]; if (pr != j) { deg[S->perm[pr]]++; deg[S->perm[j]]++; } }
     size_t tot = 0; for (int i = 0; i < m; i++) tot += deg[i];
-    int *pool = malloc(sizeof(int) * (tot + 1)), **nbr = malloc(sizeof(int *) * ((size_t)m + 1)), *perm = malloc(sizeof(int) * ((size_t)m + 1));
+    int *pool = brisk_try_malloc(sizeof(int) * (tot + 1)), **nbr = brisk_try_malloc(sizeof(int *) * ((size_t)m + 1)), *perm = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
     if (!deg || !pool || !nbr || !perm) { free(deg); free(pool); free(nbr); free(perm); return S; }
     { size_t o = 0; for (int i = 0; i < m; i++) { nbr[i] = pool + o; o += deg[i]; deg[i] = 0; } }
     for (int j = 0; j < m; j++) for (int q = S->mcp[j]; q < S->mcp[j + 1]; q++) { const int pr = S->mri[q]; if (pr != j) { const int r = S->perm[pr], c = S->perm[j]; nbr[r][deg[r]++] = c; nbr[c][deg[c]++] = r; } }
@@ -865,10 +943,37 @@ int brisk_amd_stopped(void);
  * again: savsched1 (LP, 288,983 rows) 3.7 s and then 4.1 s for the same order. Both now give AMD the pattern in one canonical
  * form (each list sorted, no diagonal, no repeats), so the order depends on the pattern alone, and the order of a complete
  * run is kept (the last eight, with the pattern's size, entries and a hash): a later run on the same pattern takes it, and
- * its result is the order a fresh run would make, whatever ran before. BRISK_AMDCACHE=0: off */
+ * its result is the order a fresh run would make, whatever ran before. */
 static int amdc_cmp(const void *a, const void *b) { const int x = *(const int *)a, y = *(const int *)b; return x < y ? -1 : x > y; }
+/* every list sorted at once by two counting passes (the transpose, then its transpose): time linear in the entries.
+ * 1: not done (no memory, or an index outside 0..m-1), and nothing changed */
+static int amd_sort_all(int m, const int *Ap, int *Ai) {
+    const size_t nz = (size_t)Ap[m];
+    int *cnt = brisk_try_calloc((size_t)m + 1, sizeof(int)), *pos = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *T = brisk_try_malloc(sizeof(int) * (nz + 1));
+    if (!cnt || !pos || !T) { free(cnt); free(pos); free(T); return 1; }
+    for (size_t q = 0; q < nz; q++) { const int k = Ai[q]; if (k < 0 || k >= m) { free(cnt); free(pos); free(T); return 1; } cnt[k + 1]++; }
+    for (int k = 0; k < m; k++) cnt[k + 1] += cnt[k];                 /* cnt[k]: where the list of the rows holding k starts */
+    for (int i = 0; i < m; i++) { pos[i] = Ap[i]; for (int q = Ap[i]; q < Ap[i + 1]; q++) T[cnt[Ai[q]]++] = i; }
+    for (int k = 0, s = 0; k < m; k++) { const int e = cnt[k]; for (int q = s; q < e; q++) Ai[pos[T[q]]++] = k; s = e; }   /* (cnt[k] is now that list's end) */
+    free(cnt); free(pos); free(T);
+    return 0;
+}
 static size_t amd_canon(int m, int *Ap, int *Ai) {       /* in place; returns the entries left */
     size_t w = 0;
+    /* (3 December 2026, the LP developer; the same canonical form, so the same order) when sorting the long lists one by
+     * one would cost more than two passes over the whole pattern (the comparisons of the sorts, len*log2(len) a list,
+     * against two moves an entry), all lists are sorted at once by counting. The normal equations of a set-covering LP
+     * (scpm1: 5,000 rows, 8.5 million entries, lists of 1,700 in no order) took 0.27 s here at the estimate and again at
+     * the analysis, of a solve of 4.7 s; 0.03 s by counting */
+    { double qs = 0;
+      for (int i = 0; i < m; i++) {
+          const int a = Ap[i], b = Ap[i + 1];
+          if (b - a <= 24) continue;
+          int asc = 1; for (int q = a + 1; q < b; q++) if (Ai[q - 1] > Ai[q]) { asc = 0; break; }
+          if (!asc) qs += (double)(b - a) * (double)(31 - __builtin_clz((unsigned)(b - a)));
+      }
+      if (qs > 2.0 * ((double)Ap[m] + (double)m)) amd_sort_all(m, Ap, Ai);
+    }
     for (int i = 0; i < m; i++) {
         const int a = Ap[i], b = Ap[i + 1];
         /* (15 November 2026, the QP developer; the same canonical form, so the same order) a list that is already
@@ -895,7 +1000,6 @@ static uint64_t amd_hash(int m, const int *Ap, const int *Ai) {
 #define AMDC_N 8
 static struct { int m; size_t nz; uint64_t h; int *P; double fl, nnz; int fl_ok; unsigned age; } g_amdc[AMDC_N];
 static unsigned g_amdc_clock = 0;
-static int amdc_on(void) { static int c = -1; if (c < 0) { const char *e = getenv("BRISK_AMDCACHE"); c = !(e && atoi(e) == 0); } return c; }
 /* a kept order for the pattern (a copy in P, m entries); 1: found; *fl and *nnz the estimate's counts when *fl_ok */
 static int amdc_get(int m, size_t nz, uint64_t h, int *P, double *fl, double *nnz, int *fl_ok) {
     int found = 0;
@@ -909,7 +1013,8 @@ static int amdc_get(int m, size_t nz, uint64_t h, int *P, double *fl, double *nn
     return found;
 }
 static void amdc_put(int m, size_t nz, uint64_t h, const int *P, double fl, double nnz, int fl_ok) {
-    int *c = malloc(sizeof(int) * ((size_t)m + 1)); if (!c) return;
+    int *c = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)); if (!c) return;
+    brisk_persist(c);   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
     memcpy(c, P, sizeof(int) * (size_t)m);
     #pragma omp critical(schol_amdcache)
     {
@@ -929,19 +1034,19 @@ static int schol_order_amd(int m, SAdj *adj, size_t fillcap, int **perm_out, int
     /* (3 November 2026, the SOCP developer) the caller's ordering: AMD's copy of the pattern not made (the SOCP solver's full
      * system on CBLIB's beam30: 128 million entries, 1.5 s) */
     if (g_force_perm) {
-        int *P = malloc(sizeof(int) * (m + 1)); if (!P) return 1;
+        int *P = brisk_try_malloc(sizeof(int) * (m + 1)); if (!P) return 1;
         memcpy(P, g_force_perm, sizeof(int) * (size_t)m);
         return schol_symb_perm(m, adj, fillcap, P, perm_out, cpat_len, cpat, flops_out, nnz_out);
     }
     size_t nz = 0;
     for (int i = 0; i < m; i++) nz += adj[i].n;
-    int *Ap = malloc(sizeof(int) * (m + 1)), *Ai = malloc(sizeof(int) * (nz + 1)), *P = malloc(sizeof(int) * (m + 1));
+    int *Ap = brisk_try_malloc(sizeof(int) * (m + 1)), *Ai = brisk_try_malloc(sizeof(int) * (nz + 1)), *P = brisk_try_malloc(sizeof(int) * (m + 1));
     if (!Ap || !Ai || !P) { free(Ap); free(Ai); free(P); return 1; }
     Ap[0] = 0;
     for (int i = 0; i < m; i++) { memcpy(Ai + Ap[i], adj[i].a, sizeof(int) * adj[i].n); Ap[i + 1] = Ap[i] + adj[i].n; }
-    const int cache = amdc_on() && !g_force_perm && g_amd_dense == 0;
+    const int cache = !g_force_perm && g_amd_dense == 0;
     size_t cnz = 0; uint64_t ch = 0;
-    if (amdc_on()) { cnz = amd_canon(m, Ap, Ai); if (cache) ch = amd_hash(m, Ap, Ai); }
+    { cnz = amd_canon(m, Ap, Ai); if (cache) ch = amd_hash(m, Ap, Ai); }
     double Control[AMD_CONTROL], Info[AMD_INFO];
     amd_defaults(Control);
     if (g_amd_dense != 0) Control[AMD_DENSE] = g_amd_dense;
@@ -989,13 +1094,18 @@ int brisk_amd_stopped(void);
  * Gilbert, Ng and Peyton (T. Davis, Direct Methods for Sparse Linear Systems, cs_etree, cs_post, cs_counts): time nearly
  * linear in the pattern. *flops_out = the sum of the squared column lengths (the diagonal included), *nnz_out = their sum,
  * the measures of schol_amd_estimate. 0: done, 1: out of memory */
+static int amd_exact_counts_x(int m, const int *deg, int *const *nbr, const int *P, double *flops_out, double *nnz_out, int *par_out, int *cc_out);
 __attribute__((unused)) static int amd_exact_counts(int m, const int *deg, int *const *nbr, const int *P, double *flops_out, double *nnz_out) {
+    return amd_exact_counts_x(m, deg, nbr, P, flops_out, nnz_out, NULL, NULL);
+}
+/* (par_out, cc_out: when given, the elimination tree's parents and the factor's column counts, by position in the order) */
+static int amd_exact_counts_x(int m, const int *deg, int *const *nbr, const int *P, double *flops_out, double *nnz_out, int *par_out, int *cc_out) {
     size_t nz = 0; for (int i = 0; i < m; i++) nz += (size_t)deg[i];
-    int *ip = malloc(sizeof(int) * ((size_t)m + 1)), *up = calloc((size_t)m + 2, sizeof(int)), *lo = calloc((size_t)m + 2, sizeof(int));
-    int *ui = malloc(sizeof(int) * (nz + 1)), *li = malloc(sizeof(int) * (nz + 1));
-    int *parent = malloc(sizeof(int) * ((size_t)m + 1)), *anc = malloc(sizeof(int) * ((size_t)m + 1)), *post = malloc(sizeof(int) * ((size_t)m + 1));
-    int *first = malloc(sizeof(int) * ((size_t)m + 1)), *maxf = malloc(sizeof(int) * ((size_t)m + 1)), *prevl = malloc(sizeof(int) * ((size_t)m + 1));
-    int *cc = malloc(sizeof(int) * ((size_t)m + 1)), *head = malloc(sizeof(int) * ((size_t)m + 1)), *nxt = malloc(sizeof(int) * ((size_t)m + 1)), *stk = malloc(sizeof(int) * ((size_t)m + 1));
+    int *ip = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *up = brisk_try_calloc((size_t)m + 2, sizeof(int)), *lo = brisk_try_calloc((size_t)m + 2, sizeof(int));
+    int *ui = brisk_try_malloc(sizeof(int) * (nz + 1)), *li = brisk_try_malloc(sizeof(int) * (nz + 1));
+    int *parent = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *anc = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *post = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+    int *first = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *maxf = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *prevl = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+    int *cc = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *head = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *nxt = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *stk = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
     int rc = 1;
     if (!ip || !up || !lo || !ui || !li || !parent || !anc || !post || !first || !maxf || !prevl || !cc || !head || !nxt || !stk) goto out;
     for (int k = 0; k < m; k++) ip[P[k]] = k;
@@ -1047,6 +1157,8 @@ __attribute__((unused)) static int amd_exact_counts(int m, const int *deg, int *
     }
     for (int j = 0; j < m; j++) if (parent[j] != -1) cc[parent[j]] += cc[j];
     { double fl = 0, s = 0; for (int j = 0; j < m; j++) { fl += (double)cc[j] * cc[j]; s += cc[j]; } *flops_out = fl; *nnz_out = s; }
+    if (par_out) memcpy(par_out, parent, sizeof(int) * (size_t)m);
+    if (cc_out) memcpy(cc_out, cc, sizeof(int) * (size_t)m);
     rc = 0;
 out:
     free(ip); free(up); free(lo); free(ui); free(li); free(parent); free(anc); free(post); free(first); free(maxf); free(prevl); free(cc); free(head); free(nxt); free(stk);
@@ -1065,6 +1177,58 @@ int schol_exact_counts(int m, const int *deg, int *const *nbr, const int *P, dou
     (void)m; (void)deg; (void)nbr; (void)P; (void)flops_out; (void)nnz_out; return 1;
 #endif
 }
+/* (25 November 2026, the LP developer) The exact counts of an order from position k0 on: the sum of the squared column
+ * lengths and their sum over the positions k0..m-1. With the vertices before k0 eliminated first, these are the counts of
+ * the factor of their Schur complement in the rest of the order (the LP method prices a bordered matrix this way on the
+ * graph of rows and columns, without forming the pattern of the normal equations). 0: done */
+static _Thread_local double g_cnt_upd = 0;      /* (the last schol_exact_counts_from: the entries of the updates between supernodes) */
+double schol_exact_counts_upd(void) { return g_cnt_upd; }
+int schol_exact_counts_from(int m, const int *deg, int *const *nbr, const int *P, int k0, double *flops_out, double *nnz_out) {
+#ifdef HAVE_AMD
+    int *cc = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *par = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)); double f = 0, s = 0; int rc = 1;
+    if (cc && par && amd_exact_counts_x(m, deg, nbr, P, &f, &s, par, cc) == 0) {
+        double u = 0;
+        f = 0; s = 0; for (int k = k0 < 0 ? 0 : k0; k < m; k++) { f += (double)cc[k] * cc[k]; s += cc[k];
+            /* (the last column of a supernode: the next one is not its parent with one entry fewer) the entries of its update, schol_upd_entries */
+            if (!(k + 1 < m && par[k] == k + 1 && cc[k + 1] == cc[k] - 1)) u += (double)(cc[k] - 1) * (cc[k] - 1); }
+        *flops_out = f; *nnz_out = s; g_cnt_upd = u; rc = 0;
+    }
+    free(cc); free(par); return rc;
+#else
+    (void)m; (void)deg; (void)nbr; (void)P; (void)k0; (void)flops_out; (void)nnz_out; return 1;
+#endif
+}
+/* (25 November 2026, the LP developer) An order of a quasi-definite matrix whose vertices of the two signs are mixed (sg[v]
+ * by original index: > 0 the positive definite part, < 0 the negative): within each run of consecutive vertices whose
+ * columns of the factor nest (each the parent of the one before, with one entry fewer: a supernode of the factor), the
+ * positive vertices are put first, then the negative ones, each group in its order. The analysis keeps the two signs in
+ * separate supernodes (schol_set_snsign), so a run that alternates would be cut into supernodes of a vertex or two;
+ * grouped, it gives at most two. Any order within such a run has at most the same fill (a vertex of the run moved before
+ * another has, when it is eliminated, neighbours among the run and the run's common rows below only). P (perm[new] = old)
+ * is rewritten; the counts returned are those of the order given (the grouped one's are at most these). 0: done. */
+int schol_group_signs(int m, const int *deg, int *const *nbr, int *P, const signed char *sg, double *flops_out, double *nnz_out) {
+#ifdef HAVE_AMD
+    int *par = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *cc = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *tmp = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+    int rc = 1;
+    if (par && cc && tmp && amd_exact_counts_x(m, deg, nbr, P, flops_out, nnz_out, par, cc) == 0) {
+        for (int k0 = 0; k0 < m; ) {
+            int k1 = k0; while (k1 + 1 < m && par[k1] == k1 + 1 && cc[k1 + 1] == cc[k1] - 1) k1++;
+            if (k1 > k0) {
+                int q = 0;
+                for (int k = k0; k <= k1; k++) if (sg[P[k]] > 0) tmp[q++] = P[k];
+                for (int k = k0; k <= k1; k++) if (!(sg[P[k]] > 0)) tmp[q++] = P[k];
+                memcpy(P + k0, tmp, sizeof(int) * (size_t)q);
+            }
+            k0 = k1 + 1;
+        }
+        rc = 0;
+    }
+    free(par); free(cc); free(tmp);
+    return rc;
+#else
+    (void)m; (void)deg; (void)nbr; (void)P; (void)sg; (void)flops_out; (void)nnz_out; return 1;
+#endif
+}
 /* (15 November 2026, the QP developer) AMD's order of a pattern alone, through the same canonical form and the same kept
  * orders as the analysis and the estimate: perm[new] = old (m entries), with AMD's counts when it ran here. For a caller
  * that has its own symbolic step (the QP method's column-by-column factorization, qpldl.c) and needs of this file only
@@ -1077,11 +1241,11 @@ int schol_amd_perm(int m, const int *deg, int *const *nbr, int *perm, double *fl
     if (brisk_amd_stopped()) return 3;
     size_t nz = 0;
     for (int i = 0; i < m; i++) nz += (size_t)deg[i];
-    int *Ap = malloc(sizeof(int) * ((size_t)m + 1)), *Ai = malloc(sizeof(int) * (nz + 1));
+    int *Ap = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *Ai = brisk_try_malloc(sizeof(int) * (nz + 1));
     if (!Ap || !Ai) { free(Ap); free(Ai); return 1; }
     Ap[0] = 0;
     for (int i = 0; i < m; i++) { memcpy(Ai + Ap[i], nbr[i], sizeof(int) * (size_t)deg[i]); Ap[i + 1] = Ap[i] + deg[i]; }
-    const int cache = amdc_on();
+    const int cache = 1;
     size_t cnz = 0; uint64_t ch = 0;
     if (cache) {
         cnz = amd_canon(m, Ap, Ai); ch = amd_hash(m, Ap, Ai);
@@ -1108,11 +1272,11 @@ int schol_amd_estimate_cap(int m, const int *deg, int *const *nbr, const volatil
     if (brisk_amd_stopped()) return 3;      /* (28 October 2026: stopped before the copy, as AMD_order stops before its passes) */
     size_t nz = 0;
     for (int i = 0; i < m; i++) nz += (size_t)deg[i];
-    int *Ap = malloc(sizeof(int) * ((size_t)m + 1)), *Ai = malloc(sizeof(int) * (nz + 1)), *P = malloc(sizeof(int) * ((size_t)m + 1));
+    int *Ap = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *Ai = brisk_try_malloc(sizeof(int) * (nz + 1)), *P = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
     if (!Ap || !Ai || !P) { free(Ap); free(Ai); free(P); return 1; }
     Ap[0] = 0;
     for (int i = 0; i < m; i++) { memcpy(Ai + Ap[i], nbr[i], sizeof(int) * (size_t)deg[i]); Ap[i + 1] = Ap[i] + deg[i]; }
-    const int cache = amdc_on();
+    const int cache = 1;
     size_t cnz = 0; uint64_t ch = 0;
     if (cache) {
         cnz = amd_canon(m, Ap, Ai); ch = amd_hash(m, Ap, Ai);
@@ -1120,25 +1284,76 @@ int schol_amd_estimate_cap(int m, const int *deg, int *const *nbr, const volatil
         if (amdc_get(m, cnz, ch, P, &cf, &cn, &cok) && cok) { free(Ap); free(Ai); free(P); *flops_out = cf; *nnz_out = cn; return 0; }
     }
     double Control[AMD_CONTROL], Info[AMD_INFO];
-    amd_defaults(Control);
-    Control[AMD_AGGRESSIVE] = 1;
-    brisk_amd_cap = cap; brisk_amd_capped = 0;
-    const int st = amd_order(m, Ap, Ai, P, Control, Info);
-    const int capped = brisk_amd_capped;
-    brisk_amd_cap = NULL; brisk_amd_capped = 0;
+    /* (7 December 2026) Rows of large degree that stay below AMD's dense-row threshold (10 sqrt(m)) make AMD slow: every
+     * pivot next to such a row scans the row's list of elements, which grows to the row's degree, so a row of degree d costs
+     * about d^2 steps. An LP of production planning (633,625 rows; 120 capacity rows of degree 3,000 to 5,462, every other
+     * row below 30; threshold 7,960): AMD took 27.3 s of the interior-point method's 36.8 s, for a factor of 4.4e6
+     * entries. The rule: when the work W = sum of c^2 over the rows with sqrt(m) < d <= 10 sqrt(m), c the number of a row's
+     * neighbours of degree at most sqrt(m), is more than 30 passes
+     * over the pattern, order first with these rows taken as dense (threshold sqrt(m): 0.14 s on that LP, a factor of
+     * 1.0e7 entries) and count the factor exactly; when AMD's predicted time for these rows (5e-9 s a step: 7.6e-9 measured
+     * on that LP, 4.8e-9 on one of 186,474 rows) exceeds the predicted time of all the factorizations and solves in that
+     * order (50 iterations at 2.5e-10 s a flop and 2e-9 s an entry of the factor: on these LPs the larger factor, whose
+     * extra entries are in the dense rows at the end, made no measurable difference to an iteration), no better order
+     * can repay it and this order is kept. Otherwise AMD runs as before. Three production-planning LPs, the
+     * interior-point method with crossover: 40.9 -> 13.7 s, 4.8 -> 3.0 s, and the third (2.0 s) not taken by the rule.
+     * BRISK_AMDHUB=0: the rule off; 2: the first order always kept (tests) */
+    static int hub_ = -1; if (hub_ < 0) { const char *e_ = getenv("BRISK_AMDHUB"); hub_ = e_ ? atoi(e_) : 1; }
+    double hubw = 0;
+    { const double sq = sqrt((double)m), dth = 10 * sq > 16 ? 10 * sq : 16;
+      /* (the neighbours counted are the rows of small degree: each of them, when it is eliminated, adds an element to the
+       * row's list and scans it; neighbours of large degree are merged with the row or absorbed. A dense block of 6,000
+       * rows was priced at 5e9 steps by the degrees alone, 25 s, where AMD takes 0.26 s) */
+      /* (7 December 2026) ... and only the neighbours whose elements stay apart: two neighbours that are adjacent to each
+       * other give one element (the second pivot absorbs the first one's), and neighbours with the same pattern give equal
+       * elements, absorbed as well. So the count is a greedy set of neighbours of small degree, no two adjacent, with
+       * distinct patterns. By the degrees alone the work was overpredicted 5 to 200 times on LPs whose rows of large degree
+       * sit in a banded structure (irish-electricity: 0.7 to 3 s predicted, 0.13 s taken), and the trial order below was
+       * computed and declined up to nine times a solve */
+      if (hub_) { int *mk_ = (int *)brisk_try_calloc((size_t)m + 1, sizeof(int)); uint64_t *hs_ = (uint64_t *)brisk_try_malloc(sizeof(uint64_t) * ((size_t)(dth < m ? dth : m) + 2)); double wdeg_ = 0;
+        if (mk_ && hs_) for (int i = 0; i < m; i++) if (deg[i] > sq && deg[i] <= dth) { int nc = 0; double cd = 0;
+            for (int e = 0; e < deg[i]; e++) { const int j = nbr[i][e]; if (deg[j] > sq) continue;
+                cd++; if (mk_[j] == i + 1) continue;
+                uint64_t h = 0;
+                for (int f = 0; f < deg[j]; f++) { const int k = nbr[j][f]; if (k == i) continue;
+                    uint64_t z = (uint64_t)k + 0x9E3779B97F4A7C15ULL; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; h += z ^ (z >> 31);
+                    if (deg[k] <= sq) mk_[k] = i + 1; }
+                hs_[nc++] = h; }
+            /* (the distinct patterns: sort the sums) */
+            for (int a = 1; a < nc; a++) { const uint64_t v = hs_[a]; int b = a - 1; if (hs_[b] <= v) continue; while (b >= 0 && hs_[b] > v) { hs_[b + 1] = hs_[b]; b--; } hs_[b + 1] = v; }
+            double c = nc > 0; for (int a = 1; a < nc; a++) if (hs_[a] != hs_[a - 1]) c++;
+            hubw += c * c; wdeg_ += cd * cd; }
+        free(mk_); free(hs_);
+        if (getenv("BRISK_AMDBG")) printf("   [AMD: work %.3g (by the degrees alone %.3g); m %d, nz %.3g, work/(nz+m) %.1f]\n", hubw, wdeg_, m, (double)nz, hubw / ((double)nz + m)); } }
+    int st = AMD_INVALID, capped = 0;
+    for (int pass = hubw > 30.0 * ((double)nz + m) ? 0 : 1; pass < 2; pass++) {
+        amd_defaults(Control);
+        Control[AMD_AGGRESSIVE] = 1;
+        if (pass == 0) Control[AMD_DENSE] = 1;
+        brisk_amd_cap = cap; brisk_amd_capped = 0;
+        const double tdbg_ = omp_get_wtime();
+        st = amd_order(m, Ap, Ai, P, Control, Info);
+        if (getenv("BRISK_AMDBG")) printf("   [AMD: pass %d, %.3f s; m %d, nz %.3g, work/(nz+m) %.1f]\n", pass, omp_get_wtime() - tdbg_, m, (double)nz, hubw / ((double)nz + m));
+        capped = brisk_amd_capped;
+        brisk_amd_cap = NULL; brisk_amd_capped = 0;
+        if (st != AMD_OK && st != AMD_OK_BUT_JUMBLED) { if (pass == 0) continue; break; }
+        *flops_out = Info[AMD_NMULTSUBS_LU] + 2.0 * Info[AMD_LNZ] + m;
+        *nnz_out = Info[AMD_LNZ] + m;
+        /* (31 October 2026) with rows AMD took as dense (eliminated last), its counts join each of them to every pivot: an upper
+         * bound that can be far off. The exact column counts of the factor in AMD's order instead (amd_exact_counts, nearly
+         * linear in the pattern). The dual form of an LAD regression (LP, 12,000 rows, 2,000 of them dense) was priced at 4.3e10
+         * flops an iteration for a factor of 3e6 entries, so its primal form with 2,000 dense columns apart was chosen: 33 s of
+         * its 44 s, the dual form 8.8 s */
+        if (!capped && Info[AMD_NDENSE] > 0) {
+            double fl = 0, nz_ = 0;
+            if (amd_exact_counts(m, deg, nbr, P, &fl, &nz_) == 0) { *flops_out = fl; *nnz_out = nz_; }
+        }
+        if (pass == 0 && getenv("BRISK_AMDBG")) printf("   [AMD: rows of large degree, work %.3g (%.2f s predicted); with them last: %.3g flops, %.3g entries (%.2f s predicted for 50 iterations)%s]\n", hubw, 5e-9 * hubw, *flops_out, *nnz_out, 50.0 * (2.5e-10 * *flops_out + 2e-9 * *nnz_out), capped ? "; capped" : "");
+        if (pass == 0 && (capped || (hub_ != 2 && 5e-9 * hubw <= 50.0 * (2.5e-10 * *flops_out + 2e-9 * *nnz_out)))) continue;
+        break;
+    }
     free(Ap); free(Ai);
     if (st != AMD_OK && st != AMD_OK_BUT_JUMBLED) { free(P); return 1; }
-    *flops_out = Info[AMD_NMULTSUBS_LU] + 2.0 * Info[AMD_LNZ] + m;
-    *nnz_out = Info[AMD_LNZ] + m;
-    /* (31 October 2026) with rows AMD took as dense (eliminated last), its counts join each of them to every pivot: an upper
-     * bound that can be far off. The exact column counts of the factor in AMD's order instead (amd_exact_counts, nearly
-     * linear in the pattern). The dual form of an LAD regression (LP, 12,000 rows, 2,000 of them dense) was priced at 4.3e10
-     * flops an iteration for a factor of 3e6 entries, so its primal form with 2,000 dense columns apart was chosen: 33 s of
-     * its 44 s, the dual form 8.8 s */
-    if (!capped && Info[AMD_NDENSE] > 0) {
-        double fl = 0, nz_ = 0;
-        if (amd_exact_counts(m, deg, nbr, P, &fl, &nz_) == 0) { *flops_out = fl; *nnz_out = nz_; }
-    }
     if (cache && !capped) amdc_put(m, cnz, ch, P, *flops_out, *nnz_out, 1);   /* (a complete order only) */
     free(P);
     return capped == 2 ? 3 : capped ? 2 : 0;     /* (26 October 2026: 3, stopped by the deadline or the stop flag) */
@@ -1149,7 +1364,12 @@ int schol_amd_estimate_cap(int m, const int *deg, int *const *nbr, const volatil
 __attribute__((unused)) static int schol_symb_perm(int m, SAdj *adj, size_t fillcap, int *P, int **perm_out, int **cpat_len,
                            int ***cpat, double *flops_out, size_t *nnz_out) {
     int *ip = sx(sizeof(int) * m), *mark = sx(sizeof(int) * m), *head = sx(sizeof(int) * (m + 1)), *nxt = sx(sizeof(int) * (m + 1));
-    int *plen = sx(sizeof(int) * m), **pat = sx(sizeof(int *) * m), *buf = sx(sizeof(int) * (m + 1));
+    int *plen = sx(sizeof(int) * m), **pat = sx(sizeof(int *) * ((size_t)m + 1)), *buf = sx(sizeof(int) * (m + 1));
+    /* (29 November 2026, the QP developer) the columns' patterns in a few blocks, each twice the size of the one before
+     * (none is moved or copied, so the memory needed is at most about twice the patterns'), and pat[m] the list of the
+     * blocks (sc_pat_free): an allocation a column cost about 250 instructions with its free, 48,000 a solve on AUG2D
+     * (QP). The patterns are those of a block a column */
+    int **blk_ = sx(sizeof(int *) * 66); int nb_ = 0; size_t bcap_ = (size_t)2 * m + 64, bused_ = 0; int *cur_ = NULL;
     for (int j = 0; j < m; j++) { ip[P[j]] = j; mark[j] = -1; head[j] = -1; }
     size_t total = 0;
     double flops = 0;
@@ -1159,14 +1379,17 @@ __attribute__((unused)) static int schol_symb_perm(int m, SAdj *adj, size_t fill
         int len = 0;
         buf[len++] = v; mark[v] = j;
         for (int q = 0; q < adj[v].n; q++) { const int u = adj[v].a[q]; if (ip[u] > j && mark[u] != j) { mark[u] = j; buf[len++] = u; } }
-        const int len_adj = len;
         for (int c = head[j]; c >= 0; c = nxt[c])
             for (int q = 1; q < plen[c]; q++) { const int u = pat[c][q]; if (mark[u] != j) { mark[u] = j; buf[len++] = u; } }
-        if (g_zf && len != len_adj) { rc = 1; break; }     /* (the chordality check: a fill entry) */
         total += (size_t)len;
         flops += (double)len * len;
         if (an_over(total, flops, fillcap)) { rc = 1; break; }
-        pat[j] = sx(sizeof(int) * len);   /* 5.12: checked (a NULL here crashed tru19 under a memory cap) */
+        if (!cur_ || bused_ + (size_t)len > bcap_) {
+            if (cur_) bcap_ *= 2;
+            if (bcap_ < (size_t)len) bcap_ = (size_t)len;
+            cur_ = blk_[nb_++] = sxm(sizeof(int) * bcap_); bused_ = 0;   /* (nb_ <= 64: the blocks double) */
+        }
+        pat[j] = cur_ + bused_; bused_ += (size_t)len;
         memcpy(pat[j], buf, sizeof(int) * len);
         plen[j] = len;
         int par = m;
@@ -1174,7 +1397,8 @@ __attribute__((unused)) static int schol_symb_perm(int m, SAdj *adj, size_t fill
         if (par < m) { nxt[j] = head[par]; head[par] = j; }
     }
     free(ip); free(mark); free(head); free(nxt); free(buf);
-    if (rc) { for (int j = 0; j < m; j++) free(pat[j]); free(pat); free(plen); free(P); return 1; }
+    pat[m] = (int *)blk_;
+    if (rc) { sc_pat_free(pat, m); free(plen); free(P); return 1; }
     *perm_out = P; *cpat = pat; *cpat_len = plen; *flops_out = flops; *nnz_out = total;
     return 0;
 }
@@ -1210,7 +1434,7 @@ static int schol_order_nesdis(int m, SAdj *adj, size_t fillcap, int **perm_out, 
     c.method[0].ordering = CHOLMOD_NESDIS;
     c.method[0].nd_small = nds;
     c.method[0].nd_camd = 1;
-    int *Perm = malloc(sizeof(int) * (m + 1)), *CP = malloc(sizeof(int) * (m + 1)), *CM = malloc(sizeof(int) * (m + 1));
+    int *Perm = brisk_try_malloc(sizeof(int) * (m + 1)), *CP = brisk_try_malloc(sizeof(int) * (m + 1)), *CM = brisk_try_malloc(sizeof(int) * (m + 1));
     const int64_t nc = (Perm && CP && CM) ? cholmod_nested_dissection(A, NULL, 0, Perm, CP, CM, &c) : -1;
     cholmod_free_sparse(&A, &c);
     cholmod_finish(&c);
@@ -1220,43 +1444,21 @@ static int schol_order_nesdis(int m, SAdj *adj, size_t fillcap, int **perm_out, 
 }
 #endif
 
-#ifdef HAVE_METIS
-#include <metis.h>
-/* 4.22: nested dissection (METIS) on large patterns; kept when its factorization is
- * cheaper than AMD's (the AC-OPF Schur graphs come from near-planar networks) */
-static int schol_order_metis(int m, SAdj *adj, size_t fillcap, int **perm_out, int **cpat_len,
-                             int ***cpat, double *flops_out, size_t *nnz_out) {
-    size_t nz = 0;
-    for (int i = 0; i < m; i++) nz += adj[i].n;
-    if (nz >= (size_t)INT32_MAX) return 1;
-    idx_t *xadj = malloc(sizeof(idx_t) * (m + 1)), *adjncy = malloc(sizeof(idx_t) * (nz + 1));
-    idx_t *perm = malloc(sizeof(idx_t) * (m + 1)), *iperm = malloc(sizeof(idx_t) * (m + 1));
-    if (!xadj || !adjncy || !perm || !iperm) { free(xadj); free(adjncy); free(perm); free(iperm); return 1; }
-    size_t w = 0;
-    xadj[0] = 0;
-    for (int i = 0; i < m; i++) {
-        for (int q = 0; q < adj[i].n; q++) if (adj[i].a[q] != i) adjncy[w++] = adj[i].a[q];
-        xadj[i + 1] = (idx_t)w;
-    }
-    idx_t n = m, options[METIS_NOPTIONS];
-    METIS_SetDefaultOptions(options);
-    options[METIS_OPTION_NUMBERING] = 0;
-    const int st = METIS_NodeND(&n, xadj, adjncy, NULL, options, perm, iperm);
-    free(xadj); free(adjncy); free(iperm);
-    if (st != METIS_OK) { if (getenv("BRISK_AMDBG")) printf("   [METIS_NodeND status %d]\n", st); free(perm); return 1; }
-    int *P = malloc(sizeof(int) * (m + 1));
-    for (int k = 0; k < m; k++) P[k] = (int)perm[k];
-    free(perm);
-    return schol_symb_perm(m, adj, fillcap, P, perm_out, cpat_len, cpat, flops_out, nnz_out);
-}
-#endif
 
 /* 5.5: the own nested dissection (nd.c); the order is kept when its factorization is cheaper than AMD's */
 int nd_order(int n, const int *xadj, const int *adjncy, int *perm);
 static _Thread_local int g_nd_try = 0, g_nd_used = 0;
 /* (26 October 2026, ISSUES 526: per thread; analyses run on several threads at once, and one's realloc freed the order
  * another was copying) */
-static _Thread_local int *g_ordc_P = NULL, g_ordc_m = 0, g_ordc_used = 0; static _Thread_local double g_ordc_ned = 0; static _Thread_local uint64_t g_ordc_h = 0; static _Thread_local unsigned g_ordc_set = 0;   /* (the order cache, schol_analyze) */
+/* (the order cache, schol_analyze; 25 November 2026: two entries, the older replaced: the LP method prices two patterns
+ * with the dissection, with and without its long columns, before it sets up one of them) */
+#define ORDC_N 2
+static _Thread_local struct { int *P; int m, used; double ned; uint64_t h; unsigned set, age; } g_ordc[ORDC_N];
+static _Thread_local unsigned g_ordc_clock = 0;
+/* (25 November 2026) the patterns on which METIS's dissection did not win against AMD's order (four, the oldest replaced):
+ * an analysis of the same pattern does not run it again (a priced estimate, then the set-up) */
+static _Thread_local struct { int m; double ned; uint64_t h; unsigned set; } g_metlost[4];
+static _Thread_local unsigned g_metlost_n = 0;
 void schol_set_nd(int on) { g_nd_try = on; }
 /* (13 November 2026; the MIP developer's AddressSanitizer run, the LP race at four threads) the per-thread caches of this file freed when
  * their thread ends: the order cache above and the triangular solves' scratch (tps_fwd_unit_i). They are kept per thread between
@@ -1267,7 +1469,7 @@ static pthread_key_t g_tls_key; static pthread_once_t g_tls_once = PTHREAD_ONCE_
 static _Thread_local double **g_tps_tp = NULL;     /* (the address of the scratch pointer of tps_fwd_unit_i, this thread's) */
 static void tls_dtor(void *p) {
     (void)p;
-    free(g_ordc_P); g_ordc_P = NULL; g_ordc_m = 0;
+    for (int t = 0; t < ORDC_N; t++) { free(g_ordc[t].P); g_ordc[t].P = NULL; g_ordc[t].m = 0; }
     if (g_tps_tp) { free(*g_tps_tp); *g_tps_tp = NULL; g_tps_tp = NULL; }
 }
 static void tls_key_make(void) { pthread_key_create(&g_tls_key, tls_dtor); }
@@ -1277,14 +1479,34 @@ static void tls_register(void) { if (!g_tls_reg) { pthread_once(&g_tls_once, tls
 static _Thread_local double g_nd_budget = 0;
 void schol_set_nd_budget(double factorizations) { g_nd_budget = factorizations; }
 extern int g_nd_block;
-static unsigned an_settings(void) { return (unsigned)(g_amd + 2) | (unsigned)(g_nd_try != 0) << 8 | (unsigned)(g_nd_block != 0) << 9 | (unsigned)(g_force_perm != NULL) << 10 | (unsigned)(g_peo_try != 0) << 11; }
+static unsigned an_settings(void) { return (unsigned)((g_amd == 3 ? 2 : g_amd) + 2) |     /* (25 November 2026: mode 3, an estimate under a cap, keyed as mode 2: an order it completes is the one mode 2 makes, and the set-up after a priced estimate ran the dissection again: dlr1, LP, 6 s) */
+        (unsigned)(g_nd_try >= 2) << 11 | (unsigned)(g_nd_try != 0) << 8 | (unsigned)(g_nd_block != 0) << 9 | (unsigned)(g_force_perm != NULL) << 10; }
 int schol_nd_used(void) { return g_nd_used; }
+/* (25 November 2026, the LP developer) schol_order_nd with the bundled METIS's nested dissection in place of nd.c's (the same
+ * graph, the same convention perm[new] = old; the same order at any number of threads): set for one call by the analysis below */
+static _Thread_local int g_ord_metis = 0;
+#ifdef HAVE_METIS
+static int schol_metis_nd(int m, int *xadj, int *adjncy, int *P) {
+    extern int METIS_NodeND(int *nvtxs, int *xadj, int *adjncy, int *vwgt, int *options, int *perm, int *iperm);
+    extern void BRISK_METIS_SetThreads(int nt);
+    int nv = m, *ip = brisk_try_malloc(sizeof(int) * ((size_t)m + 1));
+    if (!ip) return 1;
+#ifdef _OPENMP
+    BRISK_METIS_SetThreads(omp_in_parallel() ? 1 : omp_get_max_threads());
+#else
+    BRISK_METIS_SetThreads(1);
+#endif
+    const int ok = METIS_NodeND(&nv, xadj, adjncy, NULL, NULL, P, ip) == 1;
+    free(ip);
+    return ok ? 0 : 1;
+}
+#endif
 static int schol_order_nd(int m, SAdj *adj, size_t fillcap, int **perm_out, int **cpat_len,
                           int ***cpat, double *flops_out, size_t *nnz_out) {
     size_t nz = 0;
     for (int i = 0; i < m; i++) nz += adj[i].n;
     if (nz >= (size_t)INT32_MAX) return 1;
-    int *xadj = malloc(sizeof(int) * (m + 1)), *adjncy = malloc(sizeof(int) * (nz + 1)), *P = malloc(sizeof(int) * (m + 1));
+    int *xadj = brisk_try_malloc(sizeof(int) * (m + 1)), *adjncy = brisk_try_malloc(sizeof(int) * (nz + 1)), *P = brisk_try_malloc(sizeof(int) * (m + 1));
     if (!xadj || !adjncy || !P) { free(xadj); free(adjncy); free(P); return 1; }
     size_t w = 0;
     xadj[0] = 0;
@@ -1296,10 +1518,23 @@ static int schol_order_nd(int m, SAdj *adj, size_t fillcap, int **perm_out, int 
                                                      * dissection, as bench/simplex_dev/ndtest.c reads it; file.k for the k-th) */
       if (dp) { static int k_ = 0; char fn[512]; snprintf(fn, sizeof fn, "%s.%d", dp, k_++); FILE *fd = fopen(fn, "w");
         if (fd) { fprintf(fd, "%d\n", m); for (int i = 0; i < m; i++) { for (int q = xadj[i]; q < xadj[i + 1]; q++) fprintf(fd, "%d ", adjncy[q]); fputc('\n', fd); } fclose(fd); } } }
+#ifdef HAVE_METIS
+    const int st = g_ord_metis ? schol_metis_nd(m, xadj, adjncy, P) : nd_order(m, xadj, adjncy, P);
+#else
     const int st = nd_order(m, xadj, adjncy, P);
+#endif
     free(xadj); free(adjncy);
     if (st) { free(P); return 1; }
     return schol_symb_perm(m, adj, fillcap, P, perm_out, cpat_len, cpat, flops_out, nnz_out);
+}
+/* (8 December 2026, the C library's audit, ISSUES 978) schol_order_nd on a thread of a parallel region: an allocation that
+ * fails in it (schol_oom records it, brisk.h) ends the try, 1 and no order returned (its memory not freed) */
+static int schol_order_nd_par(int m, SAdj *adj, size_t fillcap, int **perm_out, int **cpat_len,
+                              int ***cpat, double *flops_out, size_t *nnz_out) {
+    volatile int r = 1;
+    BRISK_PAR_GUARD(r = schol_order_nd(m, adj, fillcap, perm_out, cpat_len, cpat, flops_out, nnz_out),
+                    (r = 1, *perm_out = NULL, *cpat_len = NULL, *cpat = NULL));
+    return r;
 }
 #ifdef HAVE_AMD
 static int g_amd_big = -1;
@@ -1312,41 +1547,12 @@ static int an_amd_competes(int m) {
     (void)m; return 0;
 #endif
 }
-/* 18 October 2026: a chordal pattern needs no fill-reducing heuristic. Maximum cardinality search (Tarjan and
- * Yannakakis 1984) numbers the vertices in linear time; on a chordal graph the reverse of its visit order is a perfect
- * elimination ordering, so the factor has exactly the pattern of M (zero fill, which no ordering beats). The symbolic
- * factorization along that order checks it and stops at the first fill entry (g_zf); the other orderings then run as
- * before. The Schur complement of an SDP is a union of cliques (each block's constraints, each LP variable's), chordal
- * when they form a tree with the running-intersection property: chained SOS relaxations, chordal conversions. Only
- * the callers that ask (schol_set_peo: the SDP solver's Schur complement); the LP and cone solvers are unchanged. */
-int schol_set_peo(int on) { const int o = g_peo_try; g_peo_try = on; return o; }
-int schol_peo_used(void) { return g_an_peo; }
-static int *mcs_order(int m, const SAdj *adj) {
-    int *w = sx(sizeof(int) * (size_t)m), *nx = sx(sizeof(int) * (size_t)m), *pv = sx(sizeof(int) * (size_t)m);
-    int *head = sx(sizeof(int) * ((size_t)m + 1)), *P = sx(sizeof(int) * (size_t)m);
-    char *done = sx((size_t)m);
-    for (int b = 0; b <= m; b++) head[b] = -1;
-    for (int v = m - 1; v >= 0; v--) { nx[v] = head[0]; pv[v] = -1; if (head[0] >= 0) pv[head[0]] = v; head[0] = v; }
-    int maxw = 0;
-    for (int i = m - 1; i >= 0; i--) {
-        while (maxw > 0 && head[maxw] < 0) maxw--;
-        const int v = head[maxw];
-        head[maxw] = nx[v]; if (nx[v] >= 0) pv[nx[v]] = -1;
-        done[v] = 1; P[i] = v;
-        for (int q = 0; q < adj[v].n; q++) {
-            const int u = adj[v].a[q];
-            if (done[u]) continue;
-            if (pv[u] >= 0) nx[pv[u]] = nx[u]; else head[w[u]] = nx[u];      /* out of its bucket */
-            if (nx[u] >= 0) pv[nx[u]] = pv[u];
-            w[u]++;
-            nx[u] = head[w[u]]; pv[u] = -1; if (head[w[u]] >= 0) pv[head[w[u]]] = u; head[w[u]] = u;
-            if (w[u] > maxw) maxw = w[u];
-        }
-    }
-    free(w); free(nx); free(pv); free(head); free(done);
-    return P;
-}
 static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
+    /* (25 November 2026, the SOCP developer) the analysis's column offsets (S->cp) are int: a factor of more than INT_MAX entries,
+     * the diagonal included, is refused as one over the caller's cap. Callers asked for 2^31 (the SOCP solver, the QCQP route),
+     * 2^32 (the QP solver's normal equations) or 4e9 (the first-order method): at the cap cp[m] wrapped, and the supernodes' rows
+     * were then read through negative offsets */
+    if (fillcap > (size_t)INT_MAX) fillcap = (size_t)INT_MAX;
     g_an_hit = 0; g_an_tot = 0; g_an_fl = 0; g_an_fillcap = fillcap;
     g_an_ph = 0; g_an_hit_other = 0; g_an_own = 0; g_an_amd_tot = SIZE_MAX; g_an_amd_fl = 1e300; g_an_own_tot = 0; g_an_own_fl = 0;
     int *perm = NULL, *plen = NULL, **pat = NULL;
@@ -1355,55 +1561,12 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
     int ord_ok = 0;
     int amd_tried_any = 0;   /* (AMD's order was computed above and missed the caps: the own orderings are not tried after it) */
     int ocache = 0; uint64_t ohash = 1469598103934665603ull; double oned = 0;    /* (the order cache, below) */
-    g_an_peo = 0;
-    if (g_peo_try && !g_force_perm && !g_nd_block && m >= 64) {
-        int *P = mcs_order(m, adj);
-        g_zf = 1;
-        const int rs = schol_symb_perm(m, adj, fillcap, P, &perm, &plen, &pat, &flops, &nnz);    /* (takes P) */
-        g_zf = 0;
-        if (rs == 0) {
-            /* the columns of each fundamental supernode (a clique with the same later neighbours: any order of them is
-             * still a perfect elimination ordering) by the first column whose pattern reaches them (ties by vertex
-             * number). The sets of rows that the descendants send into a supernode are then contiguous where they
-             * are nested (a chain of cliques: the grandchild's rows in a node are part of the child's), and the
-             * updates are one dgemm into the target instead of a product and a scatter (broyden25 in the search's
-             * order: the scatter 0.28 -> 0.76 s, the factorizations +5-10 %) */
-            int *ip = sx(sizeof(int) * (size_t)m), *P2 = sx(sizeof(int) * (size_t)m), *key = sx(sizeof(int) * (size_t)m);
-            for (int j = 0; j < m; j++) { ip[perm[j]] = j; key[j] = j; }
-            for (int j = 0; j < m; j++) for (int q = 1; q < plen[j]; q++) { const int r = ip[pat[j][q]]; if (j < key[r]) key[r] = j; }
-            int j0 = 0;
-            while (j0 < m) {
-                int j1 = j0 + 1;
-                while (j1 < m && plen[j1] == plen[j1 - 1] - 1 && plen[j1 - 1] > 1) {
-                    int par = m; for (int q = 1; q < plen[j1 - 1]; q++) { const int r = ip[pat[j1 - 1][q]]; if (r < par) par = r; }
-                    if (par != j1) break;
-                    j1++;
-                }
-                /* (key, vertex) pairs of the run, sorted */
-                long long *kv = sx(sizeof(long long) * (size_t)(j1 - j0));
-                for (int t = j0; t < j1; t++) kv[t - j0] = (long long)key[t] * (m + 1LL) + perm[t];
-                qsort(kv, (size_t)(j1 - j0), sizeof(long long), cmp_ll);
-                for (int t = j0; t < j1; t++) P2[t] = (int)(kv[t - j0] % (m + 1LL));
-                free(kv);
-                j0 = j1;
-            }
-            free(key);
-            free(ip);
-            for (int j = 0; j < m; j++) free(pat[j]);
-            free(pat); free(plen); free(perm); pat = NULL; plen = NULL; perm = NULL;
-            g_zf = 1;
-            const int rs2 = schol_symb_perm(m, adj, fillcap, P2, &perm, &plen, &pat, &flops, &nnz);
-            g_zf = 0;
-            if (rs2 == 0) { ord_ok = 1; g_an_peo = 1; goto ordered; }
-        }
-    }
 #ifdef HAVE_AMD
     /* (24 October 2026, the night) the last order the dissection made, kept with the pattern it was made for (its size,
      * entries and a hash of the adjacency lists, and the analysis' settings): the same pattern analyzed again takes it
      * without ordering anew. The LP method analyzes a form once to choose it (the problem as read against the presolved
-     * one, IMPLEMENTATION 27.10) and again to solve it: rail02 (LP) ordered its 95,791 rows twice, 5.3 s each.
-     * BRISK_NDCACHE=0: off */
-    ocache = g_nd_try && !g_force_perm && m >= 1000 && !(getenv("BRISK_NDCACHE") && atoi(getenv("BRISK_NDCACHE")) == 0);
+     * one, IMPLEMENTATION 27.10) and again to solve it: rail02 (LP) ordered its 95,791 rows twice, 5.3 s each. */
+    ocache = g_nd_try && !g_force_perm && m >= 1000;
     if (ocache) {
         for (int i = 0; i < m; i++) {
             oned += adj[i].n; ohash = (ohash ^ (uint64_t)adj[i].n) * 1099511628211ull;
@@ -1412,21 +1575,30 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
         int *P = NULL, used = 0;
         #pragma omp critical(schol_ordcache)
         {
-            if (g_ordc_P && g_ordc_m == m && g_ordc_ned == oned && g_ordc_h == ohash && g_ordc_set == an_settings()) {
-                P = malloc(sizeof(int) * ((size_t)m + 1)); if (P) memcpy(P, g_ordc_P, sizeof(int) * (size_t)m); used = g_ordc_used;
+            for (int t = 0; t < ORDC_N && !P; t++) if (g_ordc[t].P && g_ordc[t].m == m && g_ordc[t].ned == oned && g_ordc[t].h == ohash && g_ordc[t].set == an_settings()) {
+                P = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)); if (P) memcpy(P, g_ordc[t].P, sizeof(int) * (size_t)m); used = g_ordc[t].used; g_ordc[t].age = ++g_ordc_clock;
             }
         }
+        if (getenv("BRISK_AMDBG")) printf("   [order cache, m %d: looked up %.0f entries, hash %llx, settings %u: %s]\n", m, oned, (unsigned long long)ohash, an_settings(), P ? "found" : "not found");
         if (P && schol_symb_perm(m, adj, fillcap, P, &perm, &plen, &pat, &flops, &nnz) == 0) {    /* (takes P) */
             ord_ok = 1; g_nd_used = used;
             if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: the order made for the same pattern before, %.3g flops %zu nnz]\n", m, flops, nnz);
             goto ordered;
         }
     }
-    /* BRISK_AMD: 0 never, 1 when the own ordering gives up (default), 2 always */
-    if (g_amd < 0) { const char *e = getenv("BRISK_AMD"); g_amd = e ? atoi(e) : 1; }
+    /* the ordering mode (schol_set_amd): 0 never, 1 when the own ordering gives up (default), 2 always */
+    if (g_amd < 0) g_amd = 1;
     if (g_amd_big < 0) { const char *e = getenv("BRISK_AMDBIG"); g_amd_big = e ? atoi(e) : 20000; }
     g_an_ph = 1;
-    if ((g_amd == 2 || g_amd == 3) && m >= 64 && !schol_order_amd(m, adj, fillcap, &perm, &plen, &pat, &flops, &nnz)) ord_ok = 1;
+    if ((g_amd == 2 || g_amd == 3) && m >= 64) {
+        if (!schol_order_amd(m, adj, fillcap, &perm, &plen, &pat, &flops, &nnz)) ord_ok = 1;
+        /* (23 November 2026, the SOCP developer) AMD's order missed the caps in mode 2 too: the own orderings are not tried after it,
+         * as in mode 1 (the rule of 10 November below). socp_socopf_4661_sdet (SOCP): the normal equations' analysis refused after
+         * AMD's miss took 2.07 s, of which 1.90 s in the own orderings that found no factor within the cap either, against the full
+         * system's set-up of 0.17 s. BRISK_SCHOLOWNAFTERMISS=1: tried as before (a test) */
+        else if (g_amd == 2) { static int oam_ = -1; if (oam_ < 0) { const char *e_ = getenv("BRISK_SCHOLOWNAFTERMISS"); oam_ = e_ ? atoi(e_) : 0; }
+            if (!oam_) amd_tried_any = 1; }
+    }
     g_an_ph = 0;
     g_nd_used = 0;
     /* (31 October 2026) AMD's factor over the fill cap: the dissection alone, against the same cap. It was tried only beside
@@ -1466,33 +1638,66 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
      * more than a quarter, ten otherwise; past it the dissection gives way to AMD (nd.c checks the clock between the tries,
      * the levels and in the vertex cover's matching; an 8,000-row set covering: 1.1 s for a budget of 1 s). A quarter separated nothing: ex9's
      * dual form, 36 % full, has separators (the dissection halves its flops, 2.5e10 -> 1.2e10), a min-cost flow on a random
-     * graph, 37 %, had none. BRISK_NDQUARTER=1: the rule as before. */
+     * graph, 37 %, had none. */
     extern void nd_set_deadline(double seconds), nd_set_target(double flops); extern double nd_work_count(void), nd_work_rate(void);
     const int ndfull = (double)nnz > 0.25 * 0.5 * (double)m * (m + 1.0);
-    static int ndq = -1; if (ndq < 0) { const char *e = getenv("BRISK_NDQUARTER"); ndq = e && atoi(e) == 1; }
     /* (24 October 2026, the night) not at all when AMD's factor fills more than half the triangle: such a graph has no
      * separator worth ordering last, the dissection's budget is then lost whole (lp_setcover_8k, LP, 80 % full: 6.3e8 units
      * of work, 4.6 s of the analysis's 5.5, and no order; lp_setcover_5k, 59 %: 1.8 s for AMD's own flops), and where it
-     * won a factor was at most 36 % full (ex9's dual form). BRISK_NDHALF=0: tried as below */
-    static int ndh = -1; if (ndh < 0) { const char *e = getenv("BRISK_NDHALF"); ndh = !(e && atoi(e) == 0); }
-    const int ndhalf = ndh && (double)nnz > 0.5 * 0.5 * (double)m * (m + 1.0);
-    if (ord_ok && !nd_alone && g_nd_try && m >= 1000 && flops >= (getenv("BRISK_NDMINFLOPS") ? atof(getenv("BRISK_NDMINFLOPS")) : 1e9) && !g_force_perm
-        && !(ndq && ndfull) && !ndhalf && flops >= ndedge * ned) {
+     * won a factor was at most 36 % full (ex9's dual form) */
+    const int ndhalf = (double)nnz > 0.5 * 0.5 * (double)m * (m + 1.0);
+    int metis_won = 0;
+#ifdef HAVE_METIS
+    /* (25 November 2026, the LP developer; schol_set_nd(2), the LP method) METIS's nested dissection as a further order, tried
+     * before nd.c's and kept when its factorization costs less than 0.9 of AMD's; nd.c's dissection is then not tried. Where
+     * it is tried: by its time against the factorizations it can save, with fixed rates so that the order does not depend
+     * on the threads or the machine: 2.5e-7 s an entry of the graph (measured 1.3e-7 on four threads: bdry2, LP, 282,748 rows
+     * and 4.4 million entries, 0.6 s) at most a twentieth of 30 factorizations of AMD's order at 1e10 flops a second, and those
+     * at least 0.2 s (on 73 LPs METIS's order was 0.9 of AMD's or less on a quarter of those tried, by 30 % on average: a twentieth
+     * leaves out neos-5251015-ogosta, shs1023, tpl-tub-ws1617 and uccase12, LPs, where it took 0.2 to 1.8 s for a worse order). No rule on how full AMD's factor is: nug08-3rd (LP, 4,929 rows): AMD's factor fills two thirds of the
+     * triangle at 2.13e10 flops, METIS's order costs 5.9e9 (Gurobi's 4.4e9), found in 0.05 s. On Mittelmann's LPs: datt256
+     * 3.30e9 -> 2.13e9 flops (Gurobi 2.24e9), neos 2.58e9 -> 1.90e9 (1.80e9), fome13 7.6e8 -> 4.9e8 (4.4e8), pds-100 5.07e10
+     * -> 4.74e10, bdry2 1.20e10 -> 1.05e10 with 1.7 s of ordering in place of nd.c's 14 s over its three analyses. nd.c's
+     * dissection stays for the patterns where METIS's order does not beat AMD's: stp3d (LP): AMD 1.22e10, METIS 1.87e10,
+     * nd.c 9.3e9. BRISK_LPMETIS=0: not tried. */
+    if (ord_ok && !nd_alone && g_nd_try >= 2 && m >= 1000 && !g_force_perm) {
+        static int lpm = -1; if (lpm < 0) { const char *e_ = getenv("BRISK_LPMETIS"); lpm = e_ ? atoi(e_) : 1; }
+        const double tfac = 30.0 * flops / 1e10, tmet = 2.5e-7 * ned;
+        int mlost = 0;
+        if (ocache) for (int t = 0; t < 4; t++) if (g_metlost[t].m == m && g_metlost[t].ned == oned && g_metlost[t].h == ohash && g_metlost[t].set == an_settings()) mlost = 1;
+        if (mlost && getenv("BRISK_AMDBG")) printf("   [ordering m %d: METIS's dissection did not win on this pattern before: not run again]\n", m);
+        if (lpm && !mlost && tfac >= 0.2 && tmet <= 0.05 * tfac) {
+            int *permM = NULL, *plenM = NULL, **patM = NULL; double flopsM = 0; size_t nnzM = 0;
+            const double tm0 = (double)clock() / CLOCKS_PER_SEC;
+            g_ord_metis = 1;
+            /* (25 November 2026) up to twice AMD's entries, and taken by an iteration's cost, the factorization and ten solves
+             * (40 operations an entry): fhnw-binschedule1 (LP), METIS's order has 2.8e8 entries against AMD's 2.24e8 and
+             * 3.1e11 operations against 5.68e11; at 1.2 times AMD's entries it was refused */
+            const int rsM = schol_order_nd(m, adj, (size_t)(2.0 * (double)nnz) + (size_t)m, &permM, &plenM, &patM, &flopsM, &nnzM);
+            g_ord_metis = 0;
+            if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; METIS's dissection %s %.3g flops %zu nnz (%.2fs of CPU)]\n", m, flops, nnz, rsM ? "failed/over" : "ok", flopsM, nnzM, (double)clock() / CLOCKS_PER_SEC - tm0);
+            if (rsM == 0 && flopsM + 40.0 * (double)nnzM < 0.9 * (flops + 40.0 * (double)nnz)) {
+                sc_pat_free(pat, m);
+                free(plen); free(perm);
+                perm = permM; plen = plenM; pat = patM; flops = flopsM; nnz = nnzM; g_nd_used = 1; metis_won = 1;
+            } else if (rsM == 0) { sc_pat_free(patM, m); free(plenM); free(permM); }
+            if (rsM == 0 && !metis_won && ocache && !g_an_stopped) { const unsigned t = g_metlost_n++ % 4;      /* (completed and not better: not a dissection stopped by a cap) */ g_metlost[t].m = m; g_metlost[t].ned = oned; g_metlost[t].h = ohash; g_metlost[t].set = an_settings(); }
+        }
+    }
+#endif
+    /* (g_nd_try 3, 25 November 2026: METIS's dissection only, for a caller that prices a candidate; an order it completes is
+     * the one mode 2 makes, since nd.c's dissection is tried only where METIS's does not win) */
+    if (ord_ok && !nd_alone && g_nd_try && g_nd_try != 3 && !metis_won && m >= 1000 && flops >= (getenv("BRISK_NDMINFLOPS") ? atof(getenv("BRISK_NDMINFLOPS")) : 1e9) && !g_force_perm
+        && !ndhalf && flops >= ndedge * ned) {
         /* (22 October 2026) the factorization's rate per thread, and one budget for both trials below: at 2e10 a second
          * in all, the budget of an 8,000-row set covering (1.23e11 flops, factored at 1.5e11 a second on four threads)
          * was 12.3 s a trial, and its two dissections took 12.9 s for AMD's own order (lp_setcover_8k, LP: 13.7 of its
          * 30.8 s) */
-        int nthr = 1;
-#ifdef _OPENMP
-        nthr = omp_get_max_threads();
-#endif
         /* (23 October 2026, the night) the budget in the dissection's counted work (nd.c), the same at any number of threads:
          * divided by the threads, as before, it stopped the dissection on the LPs where it pays most (at four threads
          * triptim1 needed 1.25e9 units for a budget of 6.2e8 and fell back to AMD's order, 2.47e10 flops a factorization
          * against 6.15e9; rail01 and s100 likewise), since the dissection runs on one thread; and the order, so the
-         * interior-point method's path, now does not depend on the threads. BRISK_NDCLOCK=1: the clock and the division
-         * as before */
-        const int ndclk = getenv("BRISK_NDCLOCK") && atoi(getenv("BRISK_NDCLOCK")) == 1;
+         * interior-point method's path, now does not depend on the threads */
         /* (24 October 2026, the night) above a quarter full: two factorizations at 8e10 flops a second (the old rule's
          * budget at four threads, now at any number): the dissection rarely pays there, and the set coverings' took 15 s of
          * the thread-independent budget for AMD's own flops (lp_setcover_8k, LP); ex9's dual form (36 %) keeps its second */
@@ -1504,22 +1709,20 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
         const int ndwork = g_nd_budget > 0;
         const double ndb = (ndwork ? g_nd_budget : 10.0) * (getenv("BRISK_NDBX") ? atof(getenv("BRISK_NDBX")) : 1.0);   /* (experiment, 7 November 2026) */
         const double ndcap = ndwork ? fmax(1.0, (ndfull ? fmin(2.0, ndb) : ndb) * flops / 2e10)
-                           : ndclk ? fmax(1.0, (ndfull ? 2.0 : 10.0) * flops / (2e10 * nthr))
-                                   : fmax(1.0, ndfull ? 2.0 * flops / 8e10 : 10.0 * flops / 2e10) * (getenv("BRISK_NDBX") ? atof(getenv("BRISK_NDBX")) : 1.0);
+                                    : fmax(1.0, ndfull ? 2.0 * flops / 8e10 : 10.0 * flops / 2e10) * (getenv("BRISK_NDBX") ? atof(getenv("BRISK_NDBX")) : 1.0);
 #define ND_BUDGET_ON(sec) do { if (ndwork) { nd_set_deadline(0); nd_set_work_budget(1.5e8 * ndcap); } else nd_set_deadline(sec); } while (0)
 #define ND_BUDGET_OFF() do { nd_set_deadline(0); nd_set_work_budget(0); } while (0)
-        const double ndt0 = (double)clock() / CLOCKS_PER_SEC, ndw0 = nd_work_count();
+        const double ndw0 = nd_work_count();
         int *perm2 = NULL, *plen2 = NULL, **pat2 = NULL;
         double flops2 = 0; size_t nnz2 = 0;
         const double tm = (double)clock() / CLOCKS_PER_SEC;
         extern void nd_set_hubs(int on);
-        const int hub2 = !(getenv("BRISK_NDHUB2") && atoi(getenv("BRISK_NDHUB2")) == 0);
         /* (23 October 2026, the night) the second trial (without the hub rule, below) at the same time as the first, on a
          * second thread, each with the whole budget: both run on one thread each, and the second waited for the first
          * (triptim1, LP: 3.2 + 1.7 s of ordering in a run of 10.7 s; rail01 and rail02 2.7 and 5.9 s more). Its own
          * analysis' accounting is merged into the caller's after it. The result does not depend on the threads (with one
-         * thread the two run one after the other, with the same budgets). BRISK_NDPAR=0: one after the other as before */
-        const int ndpar = !ndwork && !ndclk && hub2 && flops >= 1e10 && !(getenv("BRISK_NDPAR") && atoi(getenv("BRISK_NDPAR")) == 0);
+         * thread the two run one after the other, with the same budgets) */
+        const int ndpar = !ndwork && flops >= 1e10;
         int rsB = 1, *permB = NULL, *plenB = NULL, **patB = NULL; double flopsB = 0, workB = 0; size_t nnzB = 0;
         int rs = 1;
         ND_BUDGET_ON(ndcap);
@@ -1535,11 +1738,15 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
             extern void nd_set_stop_deadline(double t); extern double nd_get_stop_deadline(void);
             const double nddl0 = nd_get_stop_deadline();
             const volatile int *anstop0 = g_an_stopf; const double andl0 = g_an_sdl;
+            const int pm_ = brisk_par_mark();
             #pragma omp parallel num_threads(2)
             {
                 const int tid = omp_get_thread_num(), nt = omp_get_num_threads();
                 if (tid == 1) { nd_set_stop(ndstop0); nd_set_stop_deadline(nddl0); schol_set_analysis_stop(anstop0, andl0); }
-                if (tid == 0) { nd_set_target(flops); rs = schol_order_nd(m, adj, cap1, &perm2, &plen2, &pat2, &flops2, &nnz2); nd_set_target(0); }
+                /* (8 December 2026, the C library's audit, ISSUES 978) an allocation that fails in a try (schol_oom on a thread of
+                 * the region records it, brisk.h) ends that try: no order from it, the approximate minimum degree order kept;
+                 * the failure is raised after the region */
+                if (tid == 0) { nd_set_target(flops); rs = schol_order_nd_par(m, adj, cap1, &perm2, &plen2, &pat2, &flops2, &nnz2); nd_set_target(0); }
                 if ((nt == 1 && tid == 0) || tid == 1) {
                     const int other = tid == 1;
                     int s_ph = 0, s_hit = 0, s_hito = 0; size_t s_tot = 0, s_fc = 0, s_amdt = 0, s_ownt = 0; double s_fl = 0, s_fo = 0, s_amdf = 0, s_ownf = 0;
@@ -1550,7 +1757,7 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
                     g_an_amd_tot = SIZE_MAX; g_an_amd_fl = 1e300; g_an_own_tot = 0; g_an_own_fl = 0;
                     const double w0 = nd_work_count();
                     nd_set_hubs(0); nd_set_deadline(ndcap); nd_set_target(flops);
-                    rsB = schol_order_nd(m, adj, cap1, &permB, &plenB, &patB, &flopsB, &nnzB);
+                    rsB = schol_order_nd_par(m, adj, cap1, &permB, &plenB, &patB, &flopsB, &nnzB);
                     nd_set_hubs(1); nd_set_deadline(0); nd_set_target(0);
                     if (tid == 1) {     /* (the worker keeps no pointer to the caller's flag) */
                         nd_set_stop(NULL); nd_set_stop_deadline(0);
@@ -1564,6 +1771,7 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
                     g_flopcap = gc_s;
                 }
             }
+            if (brisk_par_failed(pm_)) schol_oom();     /* (exits here on the command line; in a region: recorded, the order kept) */
             /* (the second trial's accounting merged: as if it had run in this thread) */
             if (anstop_b) g_an_stopped = 1;
             g_an_hit |= bhit; g_an_hit_other |= bhito;
@@ -1579,10 +1787,10 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
         if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; nested dissection %s %.3g flops %zu nnz (%.2fs, work %.3g, budget %.3g)]\n", m, flops, nnz, rs ? "failed/over" : "ok", flops2, nnz2, (double)clock() / CLOCKS_PER_SEC - tm, nd_work_count() - ndw0, ndcap * nd_work_rate());
         const double famd = flops;
         if (rs == 0 && flops2 < 0.9 * flops) {
-            for (int j = 0; j < m; j++) free(pat[j]);
-            free(pat); free(plen); free(perm);
+            sc_pat_free(pat, m);
+            free(plen); free(perm);
             perm = perm2; plen = plen2; pat = pat2; flops = flops2; nnz = nnz2; g_nd_used = 1;
-        } else if (rs == 0) { for (int j = 0; j < m; j++) free(pat2[j]); free(pat2); free(plen2); free(perm2); }
+        } else if (rs == 0) { sc_pat_free(pat2, m); free(plen2); free(perm2); }
         {
             /* 18 October 2026 (LP/SOCP): the dissection's hub rule (vertices of more than five times the mean degree
              * ordered last, unsearched) puts every period's resource rows of a staircase LP into the top separator: the
@@ -1590,27 +1798,26 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
              * 3.85e10 flops by AMD, 1.11e10 by the dissection, 1.27e10 by MOSEK's graph partitioning; 200 x 500:
              * 2.37e12 -> 5.55e10), but it takes longer (6 and 23 s against 0.15 s). So the second trial is made when
              * the first did not beat AMD and AMD's factorization costs 1e10 flops or more: at 30 factorizations, tens of
-             * seconds that a better order recovers. (The dissection serves the LP method only.) BRISK_NDHUB2=0: off.
+             * seconds that a better order recovers. (The dissection serves the LP method only.)
              * 21 October 2026 (the evening): also when the first beat AMD, the cheaper of the two kept: on the normal
              * equations of set covering the rule puts the rows of many columns last unsearched (rail01: 913 rows over
              * the first four levels; 1.20e10 flops with it, 1.06e10 without, METIS 7.6e9; rail02: 1.29e11, 1.06e11, METIS
              * 9.8e10), for 2.7 and 5.9 s more of ordering. */
             /* (23 October 2026, the night: the budget left by the work done, not by the process's CPU clock, which counted
              * the other threads too) */
-            const double ndleft = ndclk ? ndcap - ((double)clock() / CLOCKS_PER_SEC - ndt0) : ndcap - (nd_work_count() - ndw0) / nd_work_rate();
+            const double ndleft = ndcap - (nd_work_count() - ndw0) / nd_work_rate();
             /* (23 October 2026, the SOCP developer) not when the first dissection stopped at a budget of work (the QP
              * method's): the second runs under the same budget on a harder graph (without the hubs set apart its bisections
-             * take longer) and stops as well; QPLIB_8547 (QP): 15.6 s, then 15 s more for nothing. BRISK_NDHUB2AB=1: tried
-             * even then */
-            const int first_over = rs_over && ndwork && !(getenv("BRISK_NDHUB2AB") && atoi(getenv("BRISK_NDHUB2AB")) == 1);
+             * take longer) and stops as well; QPLIB_8547 (QP): 15.6 s, then 15 s more for nothing */
+            const int first_over = rs_over && ndwork;
             if (ndpar) {     /* (the second trial made above, beside the first) */
                 if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: nested dissection without hubs %s %.3g flops %zu nnz (beside the first; work %.3g)]\n", m, rsB ? "failed/over" : "ok", flopsB, nnzB, workB);
                 if (rsB == 0 && flopsB < (g_nd_used ? 1.0 : 0.9) * flops) {
-                    for (int j = 0; j < m; j++) free(pat[j]);
-                    free(pat); free(plen); free(perm);
+                    sc_pat_free(pat, m);
+                    free(plen); free(perm);
                     perm = permB; plen = plenB; pat = patB; flops = flopsB; nnz = nnzB; g_nd_used = 1;
-                } else if (rsB == 0) { for (int j = 0; j < m; j++) free(patB[j]); free(patB); free(plenB); free(permB); }
-            } else if (famd >= 1e10 && hub2 && (ndwork ? !first_over : ndleft > 0.1)) {
+                } else if (rsB == 0) { sc_pat_free(patB, m); free(plenB); free(permB); }
+            } else if (famd >= 1e10 && (ndwork ? !first_over : ndleft > 0.1)) {
                 perm2 = NULL; plen2 = NULL; pat2 = NULL; flops2 = 0; nnz2 = 0;
                 const double tm2 = (double)clock() / CLOCKS_PER_SEC;
                 nd_set_hubs(0); ND_BUDGET_ON(ndleft); nd_set_target(famd);
@@ -1618,10 +1825,10 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
                 nd_set_hubs(1); ND_BUDGET_OFF(); nd_set_target(0);
                 if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: nested dissection without hubs %s %.3g flops %zu nnz (%.2fs)]\n", m, rs3 ? "failed/over" : "ok", flops2, nnz2, (double)clock() / CLOCKS_PER_SEC - tm2);
                 if (rs3 == 0 && flops2 < (g_nd_used ? 1.0 : 0.9) * flops) {     /* (against the first dissection: fewer flops) */
-                    for (int j = 0; j < m; j++) free(pat[j]);
-                    free(pat); free(plen); free(perm);
+                    sc_pat_free(pat, m);
+                    free(plen); free(perm);
                     perm = perm2; plen = plen2; pat = pat2; flops = flops2; nnz = nnz2; g_nd_used = 1;
-                } else if (rs3 == 0) { for (int j = 0; j < m; j++) free(pat2[j]); free(pat2); free(plen2); free(perm2); }
+                } else if (rs3 == 0) { sc_pat_free(pat2, m); free(plen2); free(perm2); }
             }
         }
     }
@@ -1641,47 +1848,27 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
             ord_ok = 1;
 #ifdef HAVE_CHOLMOD
             static int g_nd = -1, g_ndmin = -1;
-            if (g_nd < 0) { const char *e = getenv("BRISK_NESDIS"); g_nd = e ? atoi(e) : 1; e = getenv("BRISK_NDMIN"); g_ndmin = e ? atoi(e) : 20000; }
-            if (g_nd && m >= g_ndmin && !g_nd_block) {
+            if (g_nd < 0) { g_nd = 1; const char *e = getenv("BRISK_NDMIN"); g_ndmin = e ? atoi(e) : 20000; }
+            if (m >= g_ndmin && !g_nd_block) {
                 int *perm2 = NULL, *plen2 = NULL, **pat2 = NULL;
                 double flops2 = 0; size_t nnz2 = 0;
                 const double tm = (double)clock() / CLOCKS_PER_SEC;
                 const int rs = schol_order_nesdis(m, adj, (size_t)(1.05 * (double)nnz) + (size_t)m, &perm2, &plen2, &pat2, &flops2, &nnz2);
                 if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; NESDIS %s %.3g flops %zu nnz (%.2fs)]\n", m, flops, nnz, rs ? "failed/over" : "ok", flops2, nnz2, (double)clock() / CLOCKS_PER_SEC - tm);
                 if (rs == 0 && flops2 < 0.97 * flops) {
-                    for (int j = 0; j < m; j++) free(pat[j]);
-                    free(pat); free(plen); free(perm);
+                    sc_pat_free(pat, m);
+                    free(plen); free(perm);
                     perm = perm2; plen = plen2; pat = pat2; flops = flops2; nnz = nnz2;
                 } else if (rs == 0) {
-                    for (int j = 0; j < m; j++) free(pat2[j]);
-                    free(pat2); free(plen2); free(perm2);
-                }
-            }
-#endif
-#ifdef HAVE_METIS
-            static int g_metis = -1;
-            if (g_metis < 0) { const char *e = getenv("BRISK_METIS"); g_metis = e ? atoi(e) : 0;   /* measured worse than AMD on the AC-OPF Schur graphs (case2869: 1.5-1.7e9 against 0.9-1.1e9 flops) */ }
-            if (g_metis) {
-                int *perm2 = NULL, *plen2 = NULL, **pat2 = NULL;
-                double flops2 = 0; size_t nnz2 = 0;
-                const double tm = (double)clock() / CLOCKS_PER_SEC;
-                const int rs = schol_order_metis(m, adj, getenv("BRISK_METISCAP") ? (size_t)-1 : (size_t)(1.05 * (double)nnz) + (size_t)m, &perm2, &plen2, &pat2, &flops2, &nnz2);
-                if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; METIS %s %.3g flops %zu nnz (%.2fs)]\n", m, flops, nnz, rs ? "failed" : "ok", flops2, nnz2, (double)clock() / CLOCKS_PER_SEC - tm);
-                if (rs == 0 && flops2 < flops) {
-                    for (int j = 0; j < m; j++) free(pat[j]);
-                    free(pat); free(plen); free(perm);
-                    perm = perm2; plen = plen2; pat = pat2; flops = flops2; nnz = nnz2;
-                } else if (rs == 0) {
-                    for (int j = 0; j < m; j++) free(pat2[j]);
-                    free(pat2); free(plen2); free(perm2);
+                    sc_pat_free(pat2, m);
+                    free(plen2); free(perm2);
                 }
             }
 #endif
         }
         /* (17 October 2026: the own ordering's limit is AMD's flops, the measure of the choice (g_flopcap_own, below), and
          * the caller's fill cap; its fill was capped at 1.1 x AMD's before, which could reject an order with fewer
-         * flops. BRISK_OWNFILL=1: that cap) */
-        else if (getenv("BRISK_OWNFILL")) fillcap_own = (size_t)(1.1 * (double)nnz) + (size_t)m;
+         * flops) */
     }
     /* (22 October 2026, the SOCP developer) the own orderings work on the explicit elimination graph, and a dense row's
      * adjacency list is updated at every elimination next to it: their work grows like the sum of the squared degrees of
@@ -1689,12 +1876,11 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
      * portfolio QP's augmented system (101 dense rows of 5,000-10,000 entries, m = 10,201): 9 s of ordering for a
      * factorization of 3e7 flops. AMD orders dense rows last by itself; the own orderings are skipped when that sum
      * exceeds 2e8 (a few tenths of a second) and 30 times AMD's flops, more work than the ordering can save over the
-     * factorizations of an interior-point solve (BRISK_OWNDENSE=0: as before) */
+     * factorizations of an interior-point solve */
     if (!ord_ok && have_amd) {
-        static int odn = -1; if (odn < 0) { const char *e = getenv("BRISK_OWNDENSE"); odn = !(e && atoi(e) == 0); }
         const double dth = 10.0 * sqrt((double)m); double wd = 0;
         for (int i = 0; i < m; i++) if (adj[i].n > dth) wd += (double)adj[i].n * adj[i].n;
-        if (odn && wd > 2e8 && wd > 30.0 * flops) {
+        if (wd > 2e8 && wd > 30.0 * flops) {
             if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; own skipped (dense rows: %.3g)]\n", m, flops, nnz, wd);
             ord_ok = 1;
         }
@@ -1703,11 +1889,10 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
      * they save at most AMD's flops per factorization, some 50 factorizations of an interior-point solve at 1e10 flops a
      * second, while their own work grows with the pattern, about a microsecond per row and entry (UBH1, QP: 0.039 s for
      * m = 12,000 against a factorization of 1.5e5 flops, 15 microseconds). Skipped when 50 x AMD's flops / 1e10 falls below
-     * 1e-6 (m + the pattern's entries) (BRISK_OWNMIN=0: as before) */
+     * 1e-6 (m + the pattern's entries) */
     if (!ord_ok && have_amd) {
-        static int omn = -1; if (omn < 0) { const char *e = getenv("BRISK_OWNMIN"); omn = !(e && atoi(e) == 0); }
         double na = m; for (int i = 0; i < m; i++) na += adj[i].n;
-        if (omn && 50.0 * flops / 1e10 < 1e-6 * na) {
+        if (50.0 * flops / 1e10 < 1e-6 * na) {
             if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; own skipped (it cannot pay for itself)]\n", m, flops, nnz);
             ord_ok = 1;
         }
@@ -1717,9 +1902,8 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
         int *perm2 = NULL, *plen2 = NULL, **pat2 = NULL;
         double flops2 = 0; size_t nnz2 = 0;
         /* 17 October 2026: it is kept only with fewer flops than AMD's, and its flops only grow: it stops once they
-         * pass AMD's (broyden25: it ran on to 1.4e11 against AMD's 2.7e10). The same choice, sooner. BRISK_OWNCAP=0 off */
-        {   static int oc = -1; if (oc < 0) { const char *e = getenv("BRISK_OWNCAP"); oc = !(e && atoi(e) == 0); }
-            g_flopcap_own = oc ? flops : 0; }
+         * pass AMD's (broyden25: it ran on to 1.4e11 against AMD's 2.7e10). The same choice, sooner */
+        g_flopcap_own = flops;
         const double t_own0 = (double)clock() / CLOCKS_PER_SEC;
         int rs = schol_order_super(m, adj, fillcap_own, &perm2, &plen2, &pat2, &flops2, &nnz2);
         if (rs == 2 && schol_order(m, adj, fillcap_own, &perm2, &plen2, &pat2, &flops2, &nnz2)) rs = 1;
@@ -1727,12 +1911,12 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
         g_flopcap_own = 0;
         if (getenv("BRISK_AMDBG")) printf("   [ordering m %d: AMD %.3g flops %zu nnz; own %s %.3g flops %zu nnz (%.3f s)]\n", m, flops, nnz, rs ? "failed" : "ok", flops2, nnz2, (double)clock() / CLOCKS_PER_SEC - t_own0);
         if (rs == 0 && flops2 < flops) {
-            for (int j = 0; j < m; j++) free(pat[j]);
-            free(pat); free(plen); free(perm);
+            sc_pat_free(pat, m);
+            free(plen); free(perm);
             perm = perm2; plen = plen2; pat = pat2; flops = flops2; nnz = nnz2;
         } else if (rs == 0) {
-            for (int j = 0; j < m; j++) free(pat2[j]);
-            free(pat2); free(plen2); free(perm2);
+            sc_pat_free(pat2, m);
+            free(plen2); free(perm2);
         }
         ord_ok = 1;
     }
@@ -1741,9 +1925,8 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
      * 24 and found a factor within the caps on 2, both within 15 % of the flop cap (where the dense factorization is about as
      * cheap: mbb14weight_nmt__008 2.43e10 against 2.82e10, roa_brockett_d6_I 6.6e8 against 7.5e8); on the 22 others they found
      * none after up to 1.5 s (buck5 1.5 s, roa_acrobot_d6_K_perm_s1110 1.07, mbb14compl_nmt__003 0.78, the outside tester's
-     * many_blocks, SDP, 0.3-0.5 s of a 2 s run). BRISK_OWNAFTERAMD=1: as before */
-    static int own_after = -1; if (own_after < 0) { const char *e = getenv("BRISK_OWNAFTERAMD"); own_after = e && atoi(e) != 0; }
-    const int skip_own = !own_after && g_amd == 1 && m >= 64 && amd_tried_any;
+     * many_blocks, SDP, 0.3-0.5 s of a 2 s run) */
+    const int skip_own = (g_amd == 1 || g_amd == 2) && m >= 64 && amd_tried_any;
     if (!ord_ok && (g_amd != 3 || m < 64) && !skip_own) {
         /* the own orderings: minimum degree with least-fill ties (better than AMD on the
          * clique-structured moment-SOS patterns: attr_vdp_d10_I 4.1e8 flops against a
@@ -1761,28 +1944,30 @@ static SChol *schol_analyze(int m, SAdj *adj, size_t fillcap) {
 #ifdef HAVE_AMD
     g_an_ph = 1;
     /* 8 November 2026: not again when it ran above and failed (the same caps; the own orderings since only added fill
-     * edges to the lists): sosly_n7_d4, SDP, a second AMD over the cap. BRISK_AMDAGAIN=1: as before */
-    static int amd_again = -1; if (amd_again < 0) { const char *e = getenv("BRISK_AMDAGAIN"); amd_again = e && atoi(e) != 0; }
-    if (!ord_ok && g_amd == 1 && m >= 64 && (!amd_tried || amd_again || getenv("BRISK_AMDAGAINDBG"))) {
+     * edges to the lists): sosly_n7_d4, SDP, a second AMD over the cap */
+    if (!ord_ok && g_amd == 1 && m >= 64 && !amd_tried) {
         const int ok2 = !schol_order_amd(m, adj, fillcap, &perm, &plen, &pat, &flops, &nnz);
-        if (getenv("BRISK_AMDAGAINDBG") && amd_tried) printf("   [ordering m %d: AMD again after the own orderings: %s]\n", m, ok2 ? "ok" : "over");
-        if (ok2 && (!amd_tried || amd_again)) ord_ok = 1;
-        else if (ok2) { for (int j = 0; j < m; j++) free(pat[j]); free(pat); free(plen); free(perm); pat = NULL; plen = NULL; perm = NULL; }
+        if (ok2) ord_ok = 1;
     }
     g_an_ph = 0;
 #endif
 ordered:
     if (!ord_ok) return NULL;
     if (an_stopped()) {      /* (31 October 2026: stopped; no symbolic factorization, and the order is not kept) */
-        for (int j = 0; j < m; j++) free(pat[j]);
-        free(pat); free(plen); free(perm); return NULL;
+        sc_pat_free(pat, m);
+        free(plen); free(perm); return NULL;
     }
 #ifdef HAVE_AMD
     if (ocache && g_nd_used && perm) {      /* (the order kept for an analysis of the same pattern) */
         #pragma omp critical(schol_ordcache)
         {
-            int *c = realloc(g_ordc_P, sizeof(int) * ((size_t)m + 1));
-            if (c) { memcpy(c, perm, sizeof(int) * (size_t)m); g_ordc_P = c; g_ordc_m = m; g_ordc_ned = oned; g_ordc_h = ohash; g_ordc_set = an_settings(); g_ordc_used = g_nd_used; tls_register(); }
+            int t0 = -1;
+            for (int t = 0; t < ORDC_N; t++) if (g_ordc[t].P && g_ordc[t].m == m && g_ordc[t].ned == oned && g_ordc[t].h == ohash && g_ordc[t].set == an_settings()) t0 = t;
+            if (t0 < 0) { t0 = 0; for (int t = 1; t < ORDC_N; t++) if (!g_ordc[t].P || (g_ordc[t0].P && g_ordc[t].age < g_ordc[t0].age)) t0 = t; }
+            if (getenv("BRISK_AMDBG")) printf("   [order cache, m %d: stored %.0f entries, hash %llx, settings %u, entry %d]\n", m, oned, (unsigned long long)ohash, an_settings(), t0);
+            int *c = brisk_try_realloc(g_ordc[t0].P, sizeof(int) * ((size_t)m + 1));
+            brisk_persist(c);   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
+            if (c) { memcpy(c, perm, sizeof(int) * (size_t)m); g_ordc[t0].P = c; g_ordc[t0].m = m; g_ordc[t0].ned = oned; g_ordc[t0].h = ohash; g_ordc[t0].set = an_settings(); g_ordc[t0].used = g_nd_used; g_ordc[t0].age = ++g_ordc_clock; tls_register(); }
         }
     }
 #endif
@@ -1830,8 +2015,9 @@ ordered:
             else { top--; if (v < m) post[np++] = v; }
         }
         free(it); free(head); free(nxt); free(stk); free(par); free(ip);
-        int *perm2 = sx(sizeof(int) * m), *plen2 = sx(sizeof(int) * m), **pat2 = sx(sizeof(int *) * m);
+        int *perm2 = sx(sizeof(int) * m), *plen2 = sx(sizeof(int) * m), **pat2 = sx(sizeof(int *) * ((size_t)m + 1));
         for (int i = 0; i < m; i++) { perm2[i] = perm[post[i]]; plen2[i] = plen[post[i]]; pat2[i] = pat[post[i]]; }
+        pat2[m] = pat[m];
         free(post); free(perm); free(plen); free(pat);
         perm = perm2; plen = plen2; pat = pat2;
     }
@@ -1852,8 +2038,8 @@ ordered:
     int *stmp = sxm(sizeof(int) * (size_t)maxl);
     for (int j = 0; j < m; j++) {
         if ((j & 255) == 0 && an_stopped()) {           /* (31 October 2026: stopped) */
-            for (int q = j; q < m; q++) free(pat[q]);
-            free(stmp); free(pat); free(plen); schol_free(S); return NULL;
+            if (pat[m]) sc_pat_free(pat, m); else { for (int q = j; q < m; q++) free(pat[q]); free(pat); }
+            free(stmp); free(plen); schol_free(S); return NULL;
         }
         S->cp[j] = (int)p;
         /* column j in permuted indices: its clique, mapped and sorted, diagonal first (sc_isort: distinct integers, so
@@ -1867,13 +2053,14 @@ ordered:
         }
         sc_isort(col, k, stmp, m);
         p += (size_t)k;
-        free(pat[j]);
+        if (!pat[m]) free(pat[j]);
     }
     free(stmp);
     S->cp[m] = (int)p;
     S->nnz = p;
     S->flops = flops;
-    free(pat); free(plen);
+    if (pat[m]) sc_pat_free(pat, m); else free(pat);
+    free(plen);
     /* ---- supernodes: consecutive columns whose patterns nest exactly */
     S->ss = sx(sizeof(int) * (m + 1));
     S->snof = sx(sizeof(int) * m);
@@ -1918,6 +2105,7 @@ ordered:
         int *ss2 = sx(sizeof(int) * (ns + 1)), n2 = 0;
         int cj0 = S->ss[0], clast = S->ss[0];
         double ctrue = 0;
+        enum { WCMAX_ = 256 }; int wcut_[WCMAX_], wcl_[WCMAX_], nwc_ = 0;     /* (the wide merges of the node being built: the column where the second part starts, the first part's last exact supernode) */
         /* (26 October 2026, the merge for 1.6: an empty system, ns = 0, has no ss[1]: the SOCP solver object's re-solve
          * of a node whose rows are all eliminated read past the array, found by AddressSanitizer) */
         if (ns > 0) for (int c = S->ss[0]; c < S->ss[1]; c++) ctrue += S->cp[c + 1] - S->cp[c];
@@ -1927,7 +2115,7 @@ ordered:
                 const int e = S->ss[k], lc = e - 1;
                 const int par = (S->cp[lc + 1] - S->cp[lc] > 1) ? S->ci[S->cp[lc] + 1] : -1;
                 int sib = 0;
-                if (par != e && g_amalg_sib && !getenv("BRISK_AMALGNOSIB")) {     /* (siblings: the same pattern below the diagonal, so the same parent) */
+                if (par != e && g_amalg_sib) {     /* (siblings: the same pattern below the diagonal, so the same parent) */
                     const int l1 = S->cp[lc + 1] - S->cp[lc], l2 = S->cp[e + 1] - S->cp[e];
                     if (l1 == l2 && l1 > 1 && !memcmp(S->ci + S->cp[lc] + 1, S->ci + S->cp[e] + 1, sizeof(S->ci[0]) * (size_t)(l1 - 1))) sib = 1;
                 }
@@ -1940,10 +2128,29 @@ ordered:
                      * set width, but never two wide parts: they gain no rate and add the explicit zeros) */
                     const int wfit_ = (getenv("BRISK_AMALGW") || g_amalg_w <= 0) ? wn <= amaxw
                                     : (wn <= g_amalg_w && ((e - cj0) <= amaxw || (S->ss[k + 1] - e) <= amaxw));
-                    if (wfit_ && store - tn <= afrac * store) { merged = 1; clast = e; ctrue = tn; }
+                    static int eww_ = -2; static double ewf_ = -1;
+                    if (eww_ < -1) { const char *x_ = getenv("BRISK_AMALGWW"); eww_ = x_ ? atoi(x_) : -1; x_ = getenv("BRISK_AMALGWF"); ewf_ = x_ ? atof(x_) : -1; }
+                    const int ww_ = eww_ >= 0 ? eww_ : g_amalg_ww; const double wf_ = ewf_ >= 0 ? ewf_ : g_amalg_wf;
+                    /* (8 December 2026, the SOCP developer; schol_set_amalg_wide) two wide parts merged as well where the caller
+                     * has wide nodes cut in pieces and factored as one matrix by the dense kernel (g_pan_minw): "never two wide
+                     * parts" held while every node was factored on its own. A nearly dense trailing block that the ordering left
+                     * in a dozen wide nodes with a few rows' difference becomes one node. Robust portfolio X0316 (SOCP), the normal
+                     * equations: the last 13,800 columns in 14 nodes of 73 to 972 columns before a root of 9,716; an iteration
+                     * 6.24 -> 5.07 s (the full system's 5.5 s at 8 % more flops). The places of such merges are kept: a merged
+                     * node that ends narrower than g_pan_minw is not factored as one matrix, gains nothing and is cut back there */
+                    const int wide_ok_ = !wfit_ && g_amalg_wide && g_pan_minw > 0 && g_amalg_w > 0 && !getenv("BRISK_AMALGW");
+                    if ((wfit_ || wide_ok_) && store - tn <= afrac * store) {
+                        if (!wfit_ && nwc_ < WCMAX_) { wcut_[nwc_] = e; wcl_[nwc_] = clast; nwc_++; }
+                        else if (!wfit_) goto no_merge_;     /* (no room to remember the place: not merged) */
+                        merged = 1; clast = e; ctrue = tn; }
+                    else if (ww_ > 0 && wn <= ww_ && store - tn <= wf_ * store) { merged = 1; clast = e; ctrue = tn; }
+                    no_merge_: ;
                 }
             }
             if (!merged) {
+                if (nwc_ > 0 && S->ss[k] - cj0 < g_pan_minw)     /* (too narrow to be factored as one matrix: the wide parts apart again) */
+                    for (int q = 0; q < nwc_; q++) { ss2[n2] = cj0; slast[n2] = wcl_[q]; n2++; cj0 = wcut_[q]; }
+                nwc_ = 0;
                 ss2[n2] = cj0; slast[n2] = clast; n2++;
                 if (k < ns) {
                     cj0 = clast = S->ss[k]; ctrue = 0;
@@ -1962,6 +2169,62 @@ ordered:
         ns = n2;
         for (int k = 0; k < ns; k++) for (int c2 = S->ss[k]; c2 < S->ss[k + 1]; c2++) S->snof[c2] = k;
         g_amalg_w = ow_cond_;
+    }
+    /* (1 December 2026, the SOCP developer, a test: BRISK_DENSESW=g) the switch to a dense trailing block: the trailing block
+     * [s, m) whose dense factorization, at g times the rate, saves the most of its sparse work (sum of the squared column
+     * counts) becomes one supernode, its explicit zeros stored. A nearly dense end of the factor otherwise stays cut into narrow supernodes
+     * (the amalgamation's width cap, patterns that do not nest exactly) whose updates of each other run far below the dense
+     * kernels' rate: quay_loading Q020 (SOCP), the primal's full system: 99.4 % of the work in 39 supernodes of at most 64
+     * columns, the last 2,419 columns at least 80 % dense; its dual form ends in one supernode of 1,928 and factors at 2.5
+     * times the rate. Not where supernodes must keep one sign (g_snsign) or a break is set inside the block. */
+    {   static double dsw = -2; if (dsw < -1) { const char *e_ = getenv("BRISK_DENSESW"); dsw = e_ ? atof(e_) : 0.0; }
+        if (dsw > 0 && ns > 2 && !g_snsign) {
+            /* the block chosen by predicted time: its dense work at g times the rate of the sparse supernodes' work it replaces,
+             * the trailing block minimizing wd / g - wsp (g: the dense kernels' rate over the narrow supernodes') */
+            double wsp = 0, best = 0; int kbest = -1;
+            for (int k = ns - 1; k >= 0; k--) {
+                /* (a supernode's work at the dense rate when it is wide: the penalty g for a width up to 64, falling as 64 / w beyond:
+                 * the normal equations of activity_planning P142, SOCP, nodes of hundreds of columns at 118 Gflop/s, were merged into a
+                 * dense block of twice their flops and ran 1.8 times longer when every node was charged g) */
+                const double wk_ = S->ss[k + 1] - S->ss[k], ck_ = 1.0 + (dsw - 1.0) * fmin(1.0, 64.0 / wk_);
+                for (int c = S->ss[k]; c < S->ss[k + 1]; c++) { const double l = S->cp[c + 1] - S->cp[c]; wsp += ck_ * l * l; }
+                if (S->ss[k] == g_snbreak[0] || S->ss[k] == g_snbreak[1]) break;
+                const double t = m - S->ss[k], wd = t * (t + 1) * (2 * t + 1) / 6.0, gain = wsp - wd;
+                if (gain > best) { best = gain; kbest = k; }
+            }
+            if (kbest >= 0 && kbest < ns - 2) {
+                if (getenv("BRISK_CONEDBG") || getenv("BRISK_SNSTAT")) printf("   [dense switch: the last %d columns (%d supernodes) as one]\n", m - S->ss[kbest], ns - kbest);
+                slast[kbest] = slast[ns - 1]; S->ss[kbest + 1] = m; ns = kbest + 1;
+                for (int c2 = S->ss[kbest]; c2 < m; c2++) S->snof[c2] = kbest;
+            }
+        }
+    }
+    g_pan_split = 0;
+    {   static int force_ = -1; if (force_ < 0) { const char *e_ = getenv("BRISK_PANSPLIT"); force_ = e_ ? atoi(e_) : 0; }
+        double ptot0 = 0.0;
+        for (int k = 0; k < ns; k++) { const int sl = slast[k]; ptot0 += (double)((sl - S->ss[k]) + (S->cp[sl + 1] - S->cp[sl])) * (S->ss[k + 1] - S->ss[k]); }
+        const int all_ = force_ > 0 || (g_pan_budget > 0 && 8.0 * ptot0 > g_pan_budget), minw_ = all_ ? 0 : g_pan_minw;
+        if (all_ || minw_ > 0) {
+            #define PAN_PIECE(w_) (256 * (((w_) + 64 * 256 - 1) / (64 * 256)))
+            #define PAN_CUT(w_) ((w_) > 2 * PAN_PIECE(w_) && (w_) >= minw_)
+            int n3 = 0; for (int k = 0; k < ns; k++) { const int w_ = S->ss[k + 1] - S->ss[k], b_ = PAN_PIECE(w_); n3 += PAN_CUT(w_) ? (w_ + b_ - 1) / b_ : 1; }
+            if (n3 > ns) {
+                /* (a piece [a, a + b) of a node [j0, j1) whose last exact supernode starts at sl: its rows are those of the node from
+                 * a on, columns a .. sl - 1 and then column sl's pattern; from sl on, column a's own pattern, the tail of sl's) */
+                int *ss3 = sx(sizeof(int) * (n3 + 1)), *sl3 = sx(sizeof(int) * (n3 + 1)), q3 = 0;
+                free(S->pch0); S->pch0 = sx(sizeof(int) * (n3 + 1)); free(S->pwhole); S->pwhole = sx(n3 + 1);
+                for (int k = 0; k < ns; k++) {
+                    const int j0 = S->ss[k], j1 = S->ss[k + 1], w_ = j1 - j0, b_ = PAN_PIECE(w_), sl = slast[k];
+                    if (PAN_CUT(w_)) { const int q0_ = q3; for (int a = j0; a < j1; a += b_) { ss3[q3] = a; sl3[q3] = a >= sl ? a : sl; S->pch0[q3] = q0_; q3++; } }
+                    else { ss3[q3] = j0; sl3[q3] = sl; S->pch0[q3] = -1; q3++; }
+                }
+                ss3[n3] = m;
+                free(S->ss); S->ss = ss3; free(slast); slast = sl3; ns = n3; g_pan_split = 1;
+                for (int k = 0; k < ns; k++) for (int c2 = S->ss[k]; c2 < S->ss[k + 1]; c2++) S->snof[c2] = k;
+            }
+            #undef PAN_PIECE
+            #undef PAN_CUT
+        }
     }
     S->ns = ns;
     S->prp = sx(sizeof(int) * (ns + 1));
@@ -2005,21 +2268,52 @@ ordered:
     S->next = sx(sizeof(int) * m);
     S->mark = sx(sizeof(int) * m);
     S->stack = sx(sizeof(int) * m);
+    if (g_snmix) {      /* (schol_set_snmix) within each supernode: the positive columns, then the negative ones */
+        int *np = (int *)malloc(sizeof(int) * (size_t)(m + 1)), chg = 0, mxr = 0;
+        unsigned char *ng = (unsigned char *)malloc((size_t)m + 1);
+        for (int j = 0; j < m; j++) ng[j] = g_snmix[S->perm[j]] < 0;
+        for (int k = 0; k < ns; k++) {
+            const int j0 = S->ss[k], j1 = S->ss[k + 1]; int q = j0;
+            for (int j = j0; j < j1; j++) if (!ng[j]) np[j] = q++;
+            for (int j = j0; j < j1; j++) if (ng[j]) np[j] = q++;
+            for (int j = j0; j < j1 && !chg; j++) if (np[j] != j) chg = 1;
+            if (S->pnr[k] > mxr) mxr = S->pnr[k];
+        }
+        if (chg) {
+            int *tmp = (int *)malloc(sizeof(int) * (size_t)((m > mxr ? m : mxr) + 1));
+            /* the rows of each supernode below its own columns: those within one later supernode in the same two groups */
+            for (int k = 0; k < ns; k++) {
+                const int w = S->ss[k + 1] - S->ss[k], nr = S->pnr[k]; int *rw = S->prow + S->prp[k];
+                for (int t = w; t < nr; ) {
+                    const int sk = S->snof[rw[t]]; int e = t, q = 0;
+                    while (e < nr && S->snof[rw[e]] == sk) e++;
+                    for (int u = t; u < e; u++) if (!ng[rw[u]]) tmp[q++] = np[rw[u]];
+                    for (int u = t; u < e; u++) if (ng[rw[u]]) tmp[q++] = np[rw[u]];
+                    memcpy(rw + t, tmp, sizeof(int) * (size_t)(e - t));
+                    t = e;
+                }
+            }
+            for (int j = 0; j < m; j++) tmp[np[j]] = S->perm[j];
+            memcpy(S->perm, tmp, sizeof(int) * (size_t)m);
+            for (int j = 0; j < m; j++) S->iperm[S->perm[j]] = j;
+            free(tmp);
+        }
+        free(np); free(ng);
+    }
     return S;
 }
 
 void schol_free(SChol *S) {
     if (!S) return;
-    free(S->perm); free(S->iperm); free(S->cp); free(S->ci); free(S->mcp); free(S->mri); free(S->moff); free(S->mval); free(S->mrq); free(S->mdg); free(S->mrun); free(S->mrp); free(S->t2); free(S->sgn); free(S->sw);
+    free(S->perm); free(S->iperm); free(S->cp); free(S->ci); free(S->mcp); free(S->mri); free(S->moff); free(S->mval); free(S->mrq); free(S->mdg); free(S->mrun); free(S->mrp); free(S->sgn); free(S->sw);
     free(S->acc); free(S->acc2); free(S->head); free(S->next); free(S->mark); free(S->stack); free(S->tinv); free(S->tl);
     free(S->ss); free(S->snof); free(S->pbase); free(S->prow); free(S->prp); free(S->pnr); free(S->dg0);
     if (S->pan != S->pmat) free(S->pan);
     free(S->pmat); free(S->relind); free(S->relidx); free(S->upd); free(S->wrk);
     free(S->snhead); free(S->snnext); free(S->snptr); free(S->hkey); free(S->hval);
-    free(S->mv_c); free(S->mv_zo); free(S->mv_z); free(S->mva); free(S->mv_za); free(S->mv2w); free(S->mv_z2); free(S->sch_ptr); free(S->sch_idx);
-    if (S->tsrc) { for (int k = 0; k < S->ns; k++) free(S->tsrc[k]); free(S->tsrc); }
+    free(S->mv_c); free(S->mv_zo); free(S->mv_z); free(S->mv2w); free(S->mv_z2); free(S->sch_ptr); free(S->sch_idx);
     free(S->ul_ptr); free(S->ul_j); free(S->ul_p); free(S->ul_a); free(S->spar); free(S->sfd); free(S->swk); free(S->ssub);
-    free(S->tflag);
+    free(S->tflag); free(S->pch0); free(S->pwhole);
     { extern void schol_part_free(SChol *S_); schol_part_free(S); }
     { extern void schol_wk_free(struct SWk *W); schol_wk_free(S->wk); }
     free(S);
@@ -2028,10 +2322,19 @@ void schol_free(SChol *S) {
 /* (10 November 2026) the caller's stop flag or deadline, read only (any thread, inside the parallel loops that prepare a factorization:
  * the zeroing and the copy of the values, seconds each on a large factor) */
 static inline int sc_stop_seen(const SChol *S) { return (brisk_flag_get(S->stopf)) || (S->deadline > 0 && omp_get_wtime() > S->deadline); }
+static int g_panel_nt;      /* (defined with panel_team below) */
 void schol_zero(SChol *S) {
     sc_ensure(S); S->mval_ok = 0;
     const size_t n = S->pansz, ch = 1 << 20, nc = (n + ch - 1) / ch;
-    #pragma omp parallel for schedule(static) if (nc > 4 && !omp_in_parallel())
+    /* (25 November 2026, a helper of the SOCP developer) on the caller's team for the large nodes (schol_set_panel_threads) when it is
+     * larger than OpenMP's count: the SOCP solver keeps OpenMP's count at one during a solve and passes its own, so the zeroing of the
+     * factor's storage ran on one thread. Nonnegative least squares on a 300 x 300 image (SOCP): 0.6 GB, 0.08 s a factorization of
+     * about 0.85 s. Zeroes only: the same bits */
+    int nt_ = 1;
+#ifdef _OPENMP
+    nt_ = omp_get_max_threads(); if (g_panel_nt > nt_) nt_ = g_panel_nt;
+#endif
+    #pragma omp parallel for schedule(static) num_threads(nt_) if (nc > 4 && !omp_in_parallel())
     for (size_t c = 0; c < nc; c++) { const size_t a = c * ch, b = a + ch < n ? a + ch : n;
         /* (10 November 2026) a stop flag set meanwhile ends the zeroing (the caller checks it before filling the values): 2.4 GB
          * took 2.4-3.8 s after the race's dual simplex job had won (the network LP of 60,000 nodes, E0005_3); the deadline as well */
@@ -2078,7 +2381,6 @@ double schol_get(const SChol *S, size_t r, size_t c) {
 }
 
 #define MV_P 32
-static int g_mvold = -1;
 /* y = M x (symmetric), original indexing, over the pattern of M */
 double g_tmv[2], g_tmvg; long g_nmv[2], g_nmvg;   /* 4.26 debug: time and calls of schol_mv / schol_solve_tp */
 static void schol_mv_(const SChol *S, const double *x, double *y);
@@ -2119,8 +2421,8 @@ static void mv_runs(const SChol *S) {
         /* 17 October 2026: when every run is contiguous in pmat (consecutive rows of M are consecutive rows of
          * the panel), the products read pmat directly and the copy mval, a gather of the whole pattern after
          * every factorization (broyden25: 0.1 s each, 2.3 s of 3.9 s of residual products), is not made.
-         * The values are the same, so are the products. BRISK_MVDIRECT=0 off. */
-        {   const char *e = getenv("BRISK_MVDIRECT"); int ok = !(e && atoi(e) == 0);
+         * The values are the same, so are the products. */
+        {   int ok = 1;
             for (int r = 0; r < t && ok; r++) { const size_t q = (size_t)Sm->mrun[3 * r]; const int len = Sm->mrun[3 * r + 2]; if (S->moff[q + len - 1] - S->moff[q] != (size_t)(len - 1)) ok = 0; }
             if (ok) {
                 Sm->mrq = sx(sizeof(size_t) * ((size_t)t + 1)); Sm->mdg = sx(sizeof(size_t) * ((size_t)m + 1));
@@ -2134,7 +2436,7 @@ static void mv_runs(const SChol *S) {
     if (S->run_state == 1 && !g_keep_pat) { free(((SChol *)S)->mri); ((SChol *)S)->mri = NULL; }
 }
 static void mv_prepare(const SChol *S) {
-    if (g_mvold < 0) g_mvold = getenv("BRISK_MVOLD") != NULL;
+    if (S->nomv) { fprintf(stderr, "brisk: internal error: a product with M after an in-place factorization (schol_set_inplace_nomv)\n"); exit(1); }
     sc_ensure(S);
     const int m = S->m;
     if (S->run_state == 0) mv_runs(S);
@@ -2148,7 +2450,7 @@ static void mv_prepare(const SChol *S) {
         Sm->mval_ok = 1;
         g_tmvg += omp_get_wtime() - tg0; g_nmvg++;
     }
-    if (S->mcp[m] >= 200000 && !g_mvold) {
+    if (S->mcp[m] >= 200000) {
         SChol *Sm = (SChol *)S;
         if (!Sm->mv_c) {
             const int np = MV_P;
@@ -2170,7 +2472,7 @@ static void schol_mv_(const SChol *S, const double *x, double *y) {
     for (int i = 0; i < m; i++) { xp[i] = x[S->perm[i]]; yp[i] = 0; }
     const double *mv = S->mval;
     const int dir = S->mdirect && S->pan != S->pmat; const double *pm = S->pmat;   /* (see mv_prepare) */
-    if (S->mcp[m] >= 200000 && !g_mvold) {
+    if (S->mcp[m] >= 200000) {
         /* 4.24: fixed column chunks (independent of the thread count): each chunk gathers
          * its own rows and scatters the transposed part into a private tail vector; the
          * results are summed per row in chunk order */
@@ -2245,7 +2547,7 @@ static void schol_mv_(const SChol *S, const double *x, double *y) {
  * one pass per column. The same chunks and the same operations per column as schol_mv. */
 void schol_mv2(const SChol *S, const double *x1, const double *x2, double *y1, double *y2) {
     const int m = S->m;
-    if (!(S->mcp[m] >= 200000 && !g_mvold)) { schol_mv(S, x1, y1); schol_mv(S, x2, y2); return; }
+    if (!(S->mcp[m] >= 200000)) { schol_mv(S, x1, y1); schol_mv(S, x2, y2); return; }
     double t0 = omp_get_wtime();
     SChol *Sm = (SChol *)S;
     mv_prepare(S);
@@ -2297,97 +2599,10 @@ void schol_mv2(const SChol *S, const double *x1, const double *x2, double *y1, d
     g_tmv[0] += omp_get_wtime() - t0; g_nmv[0] += 2;
 }
 
-/* 4.27: y = M x and ya = |M| |x| in one pass over M (the same memory traffic as schol_mv;
- * the residual check of a solve gets the rounding floor u |M||x| of its residual with it).
- * The same chunking as schol_mv, so the result does not depend on the thread count. */
-void schol_mv_abs(const SChol *S, const double *x, double *y, double *ya) {
-    double t0 = omp_get_wtime();
-    SChol *Sm = (SChol *)S;
-    mv_prepare(S);
-    const int m = S->m;
-    if (!Sm->mva) Sm->mva = sx(sizeof(double) * 2 * ((size_t)m + 1));
-    double *xp = S->wrk, *yp = S->acc, *xa = Sm->mva, *ap = Sm->mva + m + 1;
-    for (int i = 0; i < m; i++) { xp[i] = x[S->perm[i]]; xa[i] = fabs(xp[i]); yp[i] = 0; ap[i] = 0; }
-    const double *mv = S->mval;
-    const int dir = S->mdirect && S->pan != S->pmat; const double *pm = S->pmat;   /* (see mv_prepare) */
-    const int runs = S->run_state == 1;
-    if (S->mcp[m] >= 200000 && !g_mvold) {
-        const int np = S->mv_np;
-        if (!Sm->mv_za) Sm->mv_za = sx(sizeof(double) * (S->mv_zo[np] + 1));
-        #pragma omp parallel for schedule(dynamic, 1) if (!omp_in_parallel())
-        for (int p = 0; p < np; p++) {
-            const int c0 = S->mv_c[p], c1 = S->mv_c[p + 1];
-            double *z = S->mv_z + S->mv_zo[p] - c0, *za = S->mv_za + S->mv_zo[p] - c0;
-            memset(z + c0, 0, sizeof(double) * (size_t)(m - c0));
-            memset(za + c0, 0, sizeof(double) * (size_t)(m - c0));
-            for (int j = c0; j < c1; j++) {
-                const double xj = xp[j], aj = xa[j];
-                const double dj = dir ? pm[S->mdg[j]] : mv[S->mcp[j]]; double sj = dj * xj, tj = fabs(dj) * aj;
-                if (runs) {
-                    for (int t = S->mrp[j]; t < S->mrp[j + 1]; t++) {
-                        const int q = S->mrun[3 * t], i0 = S->mrun[3 * t + 1], len = S->mrun[3 * t + 2];
-                        const double *vq = dir ? pm + S->mrq[t] : mv + q, *xq = xp + i0, *aq = xa + i0;
-                        double *zq = z + i0, *zaq = za + i0, acc = 0, acca = 0;
-                        #pragma omp simd reduction(+:acc,acca)
-                        for (int e = 0; e < len; e++) {
-                            const double v = vq[e], av = fabs(v);
-                            acc += v * xq[e]; zq[e] += v * xj;
-                            acca += av * aq[e]; zaq[e] += av * aj;
-                        }
-                        sj += acc; tj += acca;
-                    }
-                } else {
-                    for (int q = S->mcp[j] + 1; q < S->mcp[j + 1]; q++) {
-                        const double v = mv[q], av = fabs(v); const int i = S->mri[q];
-                        sj += v * xp[i]; z[i] += v * xj; tj += av * xa[i]; za[i] += av * aj;
-                    }
-                }
-                yp[j] = sj; ap[j] = tj;
-            }
-        }
-        #pragma omp parallel for schedule(static) if (!omp_in_parallel())
-        for (int i = 0; i < m; i++) {
-            double acc = yp[i], acca = ap[i];
-            for (int p = 0; p < np && S->mv_c[p] <= i; p++) {
-                acc += S->mv_z[S->mv_zo[p] + (size_t)(i - S->mv_c[p])];
-                acca += S->mv_za[S->mv_zo[p] + (size_t)(i - S->mv_c[p])];
-            }
-            y[S->perm[i]] = acc; ya[S->perm[i]] = acca;
-        }
-    } else {
-        for (int j = 0; j < m; j++) {
-            const double xj = xp[j], aj = xa[j];
-            const double dj = dir ? pm[S->mdg[j]] : mv[S->mcp[j]]; double sj = dj * xj, tj = fabs(dj) * aj;
-            if (runs) {
-                for (int t = S->mrp[j]; t < S->mrp[j + 1]; t++) {
-                    const int q = S->mrun[3 * t], i0 = S->mrun[3 * t + 1], len = S->mrun[3 * t + 2];
-                    const double *vq = dir ? pm + S->mrq[t] : mv + q, *xq = xp + i0, *aq = xa + i0;
-                    double *yq = yp + i0, *apq = ap + i0, acc = 0, acca = 0;
-                    #pragma omp simd reduction(+:acc,acca)
-                    for (int e = 0; e < len; e++) {
-                        const double v = vq[e], av = fabs(v);
-                        acc += v * xq[e]; yq[e] += v * xj;
-                        acca += av * aq[e]; apq[e] += av * aj;
-                    }
-                    sj += acc; tj += acca;
-                }
-            } else {
-                for (int q = S->mcp[j] + 1; q < S->mcp[j + 1]; q++) {
-                    const double v = mv[q], av = fabs(v); const int i = S->mri[q];
-                    sj += v * xp[i]; yp[i] += v * xj; tj += av * xa[i]; ap[i] += av * aj;
-                }
-            }
-            yp[j] += sj; ap[j] += tj;
-        }
-        for (int i = 0; i < m; i++) { y[S->perm[i]] = yp[i]; ya[S->perm[i]] = ap[i]; }
-    }
-    g_tmv[0] += omp_get_wtime() - t0; g_nmv[0]++;
-}
 
 /* Supernodal left-looking Cholesky: each supernode is factored as a dense panel, and the
  * updates from earlier supernodes are one dgemm each, scattered into the panel. */
 static size_t g_small_upd = (size_t)-1;
-static int g_nocontig_neg = -1;
 /* -1 if every column of the supernode is negative, +1 if every one is positive, 0 mixed */
 static int panel_sign_uniform(const SChol *S, int j0, int w) {
     if (!S->sgn) return 1;
@@ -2411,16 +2626,13 @@ void schol_fstat_print(void) { if (g_fstat > 0) printf("   [factor updates: %ld 
  * scale by the reciprocal of the pivot, as OpenBLAS's kernels do. Measured on the sets with the same classes (and one
  * more OPTIMAL among the occupation measures), the factorizations 5-34 % faster (REPORT_sparsechol_1). The dense
  * Cholesky's task graph and panel loop use them too (in both precisions, sc_*_s; the dense Schur factorizations of
- * the structural and occupation-measure sets 10-15 % faster). BRISK_PANELLIB=1: dpotrf and dtrsm as before. */
+ * the structural and occupation-measure sets 10-15 % faster). */
 #define SC_TL 4                 /* (sc_trsm's leaf is written out for at most four columns) */
 _Static_assert(SC_TL == 4, "sc_trsm's leaf handles 1 to 4 columns");
 #define SC_PL 8
-static int g_panellib = -1;
-static inline int sc_panellib(void) { if (g_panellib < 0) g_panellib = getenv("BRISK_PANELLIB") != NULL; return g_panellib; }
 #define SC_KERNELS(SUF, T, GEMM, SYRK, SQRT, TRSM, POTRF)                                                                         \
 static void sc_trsm##SUF(int m, int n, const T *L, int ldl, T *B, int ldb) {                                          \
     if (m <= 0 || n <= 0) return;                                                                                    \
-    if (sc_panellib()) { const T one = 1; TRSM("R", "L", "T", "N", &m, &n, &one, L, &ldl, B, &ldb); return; }       \
     if (n <= SC_TL) {                   /* (a row's n columns in registers, one pass; each entry the operations of    \
                                          * the column loop in its order: bc -= L_ck bk over k ascending, then *= 1/L_cc) */ \
         T *restrict b0 = B;                                                                                          \
@@ -2451,7 +2663,6 @@ static void sc_trsm##SUF(int m, int n, const T *L, int ldl, T *B, int ldb) {    
 }                                                                                                                    \
 static int sc_potrf##SUF(int n, T *A, int lda) {                                                                     \
     if (n <= 0) return 0;                                                                                            \
-    if (sc_panellib()) { int info = 0; POTRF("L", &n, A, &lda, &info); return info; }                               \
     if (n <= SC_PL) {                                                                                                \
         for (int c = 0; c < n; c++) {                                                                                \
             T *restrict ac = A + (size_t)c * lda;                                                                    \
@@ -2503,6 +2714,7 @@ static int panel_potrf_dyn(SChol *S, double *Pk, int nr, int w, double **buf, si
     const size_t nw = (size_t)w * w;
     if (nw > *cap) { free(*buf); *buf = (double *)sxgrow(NULL, cap, nw); }
     double *T = *buf;
+    if (!T) { S->stopped = 1; return 1; }              /* (8 December 2026, ISSUES 978: as fnode_upd_v) */
     for (int c = 0; c < w; c++) memcpy(T + (size_t)c * w + c, Pk + (size_t)c * nr + c, sizeof(double) * (size_t)(w - c));
     info = sc_potrf(w, Pk, nr);
     if (info == 0) return 0;
@@ -2525,6 +2737,11 @@ static int panel_potrf_dyn(SChol *S, double *Pk, int nr, int w, double **buf, si
  * fixed tiles, so the arithmetic does not depend on its size. */
 static int g_panel_nt = 0;
 void schol_set_panel_threads(int nt) { g_panel_nt = nt; }
+typedef struct { double w; int k; } BigU;
+static int bigu_cmp(const void *a, const void *b) { const BigU *x = (const BigU *)a, *y = (const BigU *)b; return x->w > y->w ? -1 : x->w < y->w ? 1 : (x->k > y->k) - (x->k < y->k); }
+static _Thread_local int g_bigseq = 0;      /* (the SOCP solver's factorizations, schol_factor_: above 1, the subtrees below the tree's cut on
+                                              * that many threads and the nodes above it sequential, OpenMP's count staying at one) */
+void schol_set_bigseq(int nt) { g_bigseq = nt; }
 int schol_panel_threads(void) { return g_panel_nt > 1 ? g_panel_nt : 1; }
 static inline int panel_team(double work) {
 #ifdef _OPENMP
@@ -2547,11 +2764,9 @@ static int signed_tr(void) { static int v = -1; if (v < 0) { const char *e = get
 static int signed_chol_blocked(double *P, int ld, int w, const signed char *sg, double dynpiv, int *nrep) {
     double *buf = NULL;
     const int SB_ = signed_sb(w), TR_ = signed_tr();
-    static int one_ = -1; if (one_ < 0) { const char *e = getenv("BRISK_SIGNEDONE"); one_ = e && atoi(e) == 1; }     /* (off until measured: BRISK_SIGNEDONE=1) */
-    double *dscr = NULL; int dscr_n = 0;
     if (w >= 1000 && getenv("BRISK_SIGNEDDBG")) { int np_ = 0; for (int c = 0; c < w; c++) np_ += sg[c] > 0;
         fprintf(stderr, "   [signed node: %d columns, %d positive, %d below, block %d, tile %d]\n", w, np_, ld - w, SB_, TR_); }
-    if (w > 2 * SB_ && dynpiv > 0) buf = (double *)malloc(sizeof(double) * (size_t)w * SB_);   /* (blocks for the cone solver; the column loop, as before, otherwise) */
+    if (w > 2 * SB_ && dynpiv > 0) buf = (double *)brisk_try_malloc(sizeof(double) * (size_t)w * SB_);   /* (blocks for the cone solver; the column loop, as before, otherwise) */
     const int sb = buf ? SB_ : w;
     for (int j0 = 0; j0 < w; j0 += sb) {
         const int jb = w - j0 < sb ? w - j0 : sb, j1 = j0 + jb;
@@ -2564,7 +2779,7 @@ static int signed_chol_blocked(double *P, int ld, int w, const signed char *sg, 
                 for (int r = c; r < j1; r++) col[r] -= f * ck[r];
             }
             double d = col[c]; const double sc = sg[c];
-            if (!(d * sc > 0)) { if (!(dynpiv > 0)) { free(buf); free(dscr); return 1; } d = sc * dynpiv; (*nrep)++; }
+            if (!(d * sc > 0)) { if (!(dynpiv > 0)) { free(buf); return 1; } d = sc * dynpiv; (*nrep)++; }
             const double l = sqrt(fabs(d)), il = 1.0 / (l * sc);
             col[c] = l;
             for (int r = c + 1; r < j1; r++) col[r] *= il;
@@ -2585,37 +2800,12 @@ static int signed_chol_blocked(double *P, int ld, int w, const signed char *sg, 
                 const int r0 = t * TR_, rr = below - r0 < TR_ ? below - r0 : TR_;
                 sc_trsm(rr, jb, L11, ld, P21 + r0, ld);
                 for (int c = 0; c < jb; c++) if (sg[j0 + c] < 0) { double *col = P21 + (size_t)c * ld + r0; for (int r = 0; r < rr; r++) col[r] = -col[r]; }
-                if (npos != jb && nneg != jb) {
-                    if (one_) {                           /* buf = L21 diag(-sg): one product of rank jb per tile */
-                        for (int c = 0; c < jb; c++) { const double f = -(double)sg[j0 + c]; const double *src = P21 + (size_t)c * ld + r0; double *dst = buf + (size_t)c * below + r0; for (int r = 0; r < rr; r++) dst[r] = f * src[r]; }
-                    } else {                              /* the positive and the negative columns side by side in buf */
+                if (npos != jb && nneg != jb) {   /* the positive and the negative columns side by side in buf */
                     int a = 0, b = npos;
                     for (int c = 0; c < jb; c++) memcpy(buf + (size_t)(sg[j0 + c] > 0 ? a++ : b++) * below + r0, P21 + (size_t)c * ld + r0, sizeof(double) * (size_t)rr);
-                    }
                 }
             }
             const int npair = nti * (nti + 1) / 2;
-            if (one_ && npos != jb && nneg != jb) {
-                /* (22 October 2026, LP/SOCP) a node of mixed signs: the trailing update C += L21 diag(-sg) L21' as one
-                 * product of rank jb per tile (the diagonal tiles through a scratch tile, their lower triangle added),
-                 * instead of one product for each sign: a pass over the trailing matrix per block step instead of two,
-                 * and no product of rank 1 when a block has one row among the columns of a large cone (the dense root of
-                 * a sparse-feature SVM: 7,959 columns and 1 row). BRISK_SIGNEDONE=1: on (being measured) */
-                if (!dscr || dscr_n < tn) { free(dscr); dscr = (double *)sxm(sizeof(double) * (size_t)TR_ * TR_ * (size_t)tn); dscr_n = tn; }
-                #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1 && nti > 1)
-                for (int q = 0; q < npair; q++) {
-                    int ti = 0; while ((ti + 1) * (ti + 2) / 2 <= q) ti++;
-                    const int tj = q - ti * (ti + 1) / 2;
-                    const int i0 = ti * TR_, ni = below - i0 < TR_ ? below - i0 : TR_;
-                    const int c0 = tj * TR_, nc = below - c0 < TR_ ? below - c0 : TR_;
-                    double *C = P22 + (size_t)c0 * ld + i0;
-                    if (ti != tj) { BL(dgemm_)("N", "T", &ni, &nc, &jb, &one, P21 + i0, &ld, buf + c0, &below, &one, C, &ld); continue; }
-                    double *D = dscr + (size_t)TR_ * TR_ * (size_t)(tn > 1 && nti > 1 ? omp_get_thread_num() : 0); const double zero = 0.0;
-                    BL(dgemm_)("N", "T", &ni, &ni, &jb, &one, P21 + i0, &ld, buf + c0, &below, &zero, D, &ni);
-                    for (int c = 0; c < ni; c++) { double *cc = C + (size_t)c * ld; const double *dd = D + (size_t)c * ni; for (int r = c; r < ni; r++) cc[r] += dd[r]; }
-                }
-                continue;
-            }
             #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1 && nti > 1)
             for (int q = 0; q < npair; q++) {
                 int ti = 0; while ((ti + 1) * (ti + 2) / 2 <= q) ti++;
@@ -2653,7 +2843,7 @@ static int signed_chol_blocked(double *P, int ld, int w, const signed char *sg, 
             BL(dsyrk_)("L", "N", &below, &nneg, &one, buf, &below, &one, P22, &ld);
         }
     }
-    free(buf); free(dscr);
+    free(buf);
     return 0;
 }
 
@@ -2675,7 +2865,6 @@ static inline void sc_colupd(double *restrict col, const double *P, int ld, int 
     }
     for (int q = 0; q < nk; q++) { const double *a = ck[q]; const double fq = f[q]; for (int r = r0; r < r1; r++) col[r] -= fq * a[r]; }
 }
-static int g_tinyloop = -1;          /* BRISK_TINYLOOP: the column loop for every width (read once) */
 
 /* Blocked Cholesky of a column panel (nr x w, leading dimension ld, lower part used) with
  * tiny-pivot replacement (4.20): a pivot that has lost all but tinypiv of its original
@@ -2695,12 +2884,17 @@ static int g_tinyloop = -1;          /* BRISK_TINYLOOP: the column loop for ever
 static _Thread_local double g_tinyreg = 0.0, g_tinyfloor = 0.0;     /* (per thread for now: the shared setting changes the default route's results where tiny pivots fall in the team's blocks; ISSUES 822, to validate) */
 void schol_set_tinyreg(double eps) { g_tinyreg = eps; }
 void schol_set_tinyfloor(double f) { g_tinyfloor = f; }
+/* (3 December 2026, the LP developer) the factor on the tiny-pivot threshold in the blocked routes (panels wider than 96
+ * columns, the tile graph, the chains): 10 unless the caller sets another (schol_set_tinywide). With 10 the pivots a
+ * factorization replaces depend on how the columns are grouped into supernodes: a column in a node of 97 columns is
+ * dropped below 1e-15 of its diagonal, the same column in a node of 96 below 1e-16. The LP method sets 1 (one rule for
+ * every column). BRISK_TINYW: the factor, for tests */
+static inline double tinywf_(const SChol *S) { static double v = -2; if (v < -1) { const char *e = getenv("BRISK_TINYW"); v = e ? atof(e) : -1; } return v > 0 ? v : S->tinywf > 0 ? S->tinywf : 10.0; }
 static inline int tiny_replace(double *d, double dd, double treg, double tfloor) {     /* 1: the column is dropped (1e128), 0: kept */
     if (treg > 0 && dd > 0) { *d = fmax(treg * dd, tfloor); return 0; }
     *d = 1e128; return 1;
 }
 static int chol_tiny_blocked_f(int nr, int w, double *P, int ld, const double *d0, int d0stride, double tinypiv, unsigned char *tf, double treg, double tfloor);
-int chol_tiny_blocked(int nr, int w, double *P, int ld, const double *d0, int d0stride, double tinypiv) { return chol_tiny_blocked_f(nr, w, P, ld, d0, d0stride, tinypiv, NULL, g_tinyreg, g_tinyfloor); }
 /* (tf: when not NULL, tf[c] = 1 for each column whose tiny pivot is regularized and kept) */
 /* (28 October 2026, the SOCP developer) the rows below a diagonal block by fixed tiles of CT_TR rows and the trailing update
  * by strips of CT_TR columns (each strip's square by dsyrk, the rows below it by one tall dgemm), with diagonal blocks of 128
@@ -2795,7 +2989,9 @@ static int chol_tiny_blocked_f(int nr, int w, double *P, int ld, const double *d
  * one dtrsm on one thread (OpenBLAS runs on one thread during a solve): the dense root of a factor-model portfolio's full
  * system (P007, SOCP: 6 s of panels a factorization run at one core's speed at four threads). The tiles do not depend
  * on the team, so the bits are the same at any thread count. Returns the number of replaced pivots. */
-static int chol_dyn_tiled(int nr, int w, double *P, int ld, double piv) {
+#define CT_RH 256
+static int g_pantl = -1;
+static int chol_dyn_tiled(int nr, int w, double *P, int ld, double piv, int rtile) {
     const int nb = ct_nb(), CTR_ = ct_tr(); int nrep = 0;
     const double mone = -1.0;
     for (int c0 = 0; c0 < w; c0 += nb) {
@@ -2822,6 +3018,31 @@ static int chol_dyn_tiled(int nr, int w, double *P, int ld, double piv) {
         }
         if (tw > 0) {
             const int ncs = (tw + CTR_ - 1) / CTR_;
+            /* (25 November 2026, a helper of the SOCP developer) the trailing update by tiles of a strip's columns and CT_RH of its rows
+             * below the strip's diagonal block (the block itself by dsyrk with the first), not by whole strips: the strips (tw / 128 of
+             * them, 6, 5, ..., 1 in the blocks of an 876-column node) left threads idle in every block, the panels of the nonnegative least
+             * squares SOCPs' large separators at about two thirds of the team's rate. Each entry receives the same product of the block's
+             * columns, but OpenBLAS's sums differ in the last bits when a product's rows are cut, so only for the SOCP solver's full
+             * system (rtile: schol_set_cone_tiling; the QP solver's factorizations keep their strips and their bits); the tiles follow
+             * from the node's sizes alone, the same bits at any thread count. BRISK_CONEPANTILES=0: the strips (a test switch) */
+            if (g_pantl < 0) { const char *e = getenv("BRISK_CONEPANTILES"); g_pantl = e ? atoi(e) : 1; }
+            int *tp_ = g_pantl && rtile ? (int *)malloc(sizeof(int) * (size_t)(ncs + 1)) : NULL;
+            if (tp_) {
+                tp_[0] = 0;
+                for (int J = 0; J < ncs; J++) { const int q0 = J * CTR_, cw = tw - q0 < CTR_ ? tw - q0 : CTR_, rest = below - q0 - cw;
+                    tp_[J + 1] = tp_[J] + (rest > 0 ? (rest + CT_RH - 1) / CT_RH : 1); }
+                const int ntl = tp_[ncs];
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1 && ntl > 1)
+                for (int t = 0; t < ntl; t++) {
+                    int J = 0; while (tp_[J + 1] <= t) J++;
+                    const int i = t - tp_[J], q0 = J * CTR_, cw = tw - q0 < CTR_ ? tw - q0 : CTR_, rest = below - q0 - cw;
+                    double *C = P + (size_t)(c0 + b + q0) * ld + c0 + b + q0;
+                    if (i == 0) BL(dsyrk_)("L", "N", &cw, &b, &mone, L1 + q0, &ld, &DONE, C, &ld);
+                    const int ra = i * CT_RH, rh = rest - ra < CT_RH ? rest - ra : CT_RH;
+                    if (rh > 0) BL(dgemm_)("N", "T", &rh, &cw, &b, &mone, L1 + q0 + cw + ra, &ld, L1 + q0, &ld, &DONE, C + cw + ra, &ld);
+                }
+                free(tp_);
+            } else {
             #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1 && ncs > 1)
             for (int J = 0; J < ncs; J++) {
                 const int q0 = J * CTR_, cw = tw - q0 < CTR_ ? tw - q0 : CTR_;
@@ -2829,6 +3050,7 @@ static int chol_dyn_tiled(int nr, int w, double *P, int ld, double piv) {
                 BL(dsyrk_)("L", "N", &cw, &b, &mone, L1 + q0, &ld, &DONE, C, &ld);
                 const int rest = below - q0 - cw;
                 if (rest > 0) BL(dgemm_)("N", "T", &rest, &cw, &b, &mone, L1 + q0 + cw, &ld, L1 + q0, &ld, &DONE, C + cw, &ld);
+            }
             }
         }
     }
@@ -2841,11 +3063,11 @@ static inline int fstop_now(SChol *S) {
 }
 void schol_set_stop(SChol *S, const volatile int *f, double deadline) { S->stopf = f; S->deadline = deadline; }
 int schol_stopped(const SChol *S) { return S->stopped; }
+static int snp_on(void); static void snp_mark(SChol *S, int k);     /* (BRISK_SNPROF, below fnode) */
 static int schol_factor_ll(SChol *S, double shift) {
     S->stopped = 0;
     if (g_fstat < 0) g_fstat = getenv("BRISK_FSTAT") != NULL;
     if (g_small_upd == (size_t)-1) { const char *e = getenv("BRISK_SMALLUPD"); g_small_upd = e ? (size_t)atol(e) : 0; }
-    if (g_nocontig_neg < 0) g_nocontig_neg = getenv("BRISK_NOCONTIGNEG") != NULL;
     if (!S->relidx) S->relidx = sx(sizeof(int) * (S->m + 1));
     const int ns = S->ns;
     S->mval_ok = 0;
@@ -2863,7 +3085,9 @@ static int schol_factor_ll(SChol *S, double shift) {
             memcpy(S->pan + a, S->pmat + a, sizeof(double) * (S->pansz - a < ((size_t)1 << 18) ? S->pansz - a : ((size_t)1 << 18))); }
     }
     for (int k = 0; k <= ns; k++) { S->snhead[k] = -1; S->snptr[k] = 0; }
+    const int snp_ = snp_on();
     for (int k = 0; k < ns; k++) {
+        if (snp_) snp_mark(S, k);
         if (fstop_now(S)) return 1;
         const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k];
         const int *rw = S->prow + S->prp[k];
@@ -2923,7 +3147,7 @@ static int schol_factor_ll(SChol *S, double shift) {
                         BL(dgemm_)("N", "T", &tot, &a, &wj, &mone, U, &nrj, U, &nrj, &DONE, Pk + (size_t)(c0 - j0) * nr + r0, &nr);
                         goto advance;
                     }
-                    if (contig && !g_nocontig_neg) {
+                    if (contig) {
                         /* 4.22: signed source (quasi-definite bordered system): U S U_top' straight
                          * into the panel as well, with the top rows sign-scaled */
                         size_t nw = (size_t)a * wj;
@@ -2995,8 +3219,7 @@ static int schol_factor_ll(SChol *S, double shift) {
             /* blocked for wide panels; its pivots carry more cancellation noise (blocked
              * sums), so the drop threshold sits 10x higher (at 1e-14 the drop decisions were
              * noise: attr_lorenz_d8_I 36 -> 75 iterations) */
-            if (g_tinyloop < 0) g_tinyloop = getenv("BRISK_TINYLOOP") != NULL;
-            if (w > 96 && !g_tinyloop) S->ntiny += chol_tiny_blocked_f(nr, w, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, 10.0 * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);
+            if (w > 96) S->ntiny += chol_tiny_blocked_f(nr, w, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, tinywf_(S) * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);
             else
             for (int c = 0; c < w; c++) {
                 double *col = Pk + (size_t)c * nr;
@@ -3061,7 +3284,8 @@ static int schol_factor_ll(SChol *S, double shift) {
  * independent subtrees run concurrently, and a large node's row blocks and tiles run as
  * OpenMP tasks. BLAS runs single-threaded inside.
  * ------------------------------------------------------------------------------------ */
-static int FB_RB = 256, FB_NB = 128, g_fcb = -1, g_furb = -1, g_fsrc = -1;
+static int FB_RB = 256, FB_NB = 128, g_fcb = -1;
+#define FSRC_PAIR 64.0   /* (10 December 2026) a row tile's call against a copy's entry, in time (fnode_body's chunked copies) */
 #define FSRC_CH 8   /* 17 October 2026: FB_RB 512 -> 256 with the column tiles of fnode (FB_CB) */   /* fixed per run (BRISK_FRB, BRISK_FNB): they define the arithmetic */
 #if defined(__APPLE__) || defined(BRISK_NO_OPENBLAS)
 static void (*const BL(openblas_set_num_threads))(int) = 0;
@@ -3071,14 +3295,19 @@ extern void BL(openblas_set_num_threads)(int) __attribute__((weak));
 extern int BL(openblas_get_num_threads)(void) __attribute__((weak));
 #endif
 typedef struct FScr_ { int *relind; double *upd; size_t updcap; double *sw; size_t swcap; double *ib; size_t ibcap; double *br; size_t brcap; double *bc; size_t bccap; double *ism; size_t ismcap; int *ri; size_t ricap; } FScr;
-static int g_fpar = -1;             /* BRISK_FACTLL=1: the previous left-looking code */
+static int g_fpar = -1;             /* (the settings below read once) */
 static double g_fcut = -1;
 /* the scratch of the calling thread: its number in the team of the object's own parallel region; outside one (a caller's
  * team, of which only this thread uses the object) the first */
 static FScr *fscr_get(const SChol *S) {
     struct SWk *W = S->wk;
 #ifdef _OPENMP
-    const int t = omp_get_thread_num();
+    /* (23 November 2026, the SOCP developer) the number in the innermost team of more than one thread: a region that a node opens
+     * with one thread (num_threads(1), or an if clause that is false) inside the tree's team renumbers its thread 0, and every
+     * thread of the team then took the master's scratch: a segmentation fault in fnode_upd_v under the tree-parallel factorization
+     * (image denoising P174, SOCP, through the library, where nested regions are on) */
+    int t = 0;
+    for (int lv = omp_get_level(); lv >= 1; lv--) if (omp_get_team_size(lv) > 1) { t = omp_get_ancestor_thread_num(lv); break; }
     return &W->fscr[t < W->nfscr ? t : 0];
 #else
     return &W->fscr[0];
@@ -3088,15 +3317,19 @@ static void fscr_free(struct SWk *W) {
     for (int t = 0; t < W->nfscr; t++) { free(W->fscr[t].relind); free(W->fscr[t].upd); free(W->fscr[t].sw); free(W->fscr[t].ib); free(W->fscr[t].br); free(W->fscr[t].bc); free(W->fscr[t].ism); free(W->fscr[t].ri); }
     free(W->fscr); W->fscr = NULL; W->nfscr = 0; W->fscr_m = 0;
 }
-static void fscr_ensure(const SChol *S, int nt, int m) {
+static int fscr_ensure(const SChol *S, int nt, int m) {
     struct SWk *W = S->wk;
     if (nt > W->nfscr || m > W->fscr_m) {
         const int nn = nt > W->nfscr ? nt : W->nfscr, mm = m > W->fscr_m ? m : W->fscr_m;
         fscr_free(W);
+        W->fscr = sx(sizeof(FScr) * nn);
+        if (!W->fscr) return 0;              /* (8 December 2026: inside a parallel region a failure returns, schol_oom) */
         W->nfscr = nn; W->fscr_m = mm;
-        W->fscr = sx(sizeof(FScr) * W->nfscr);
-        for (int t = 0; t < W->nfscr; t++) W->fscr[t].relind = sx(sizeof(int) * (W->fscr_m + 1));
+        int ok = 1;
+        for (int t = 0; t < W->nfscr; t++) if (!(W->fscr[t].relind = sx(sizeof(int) * (W->fscr_m + 1)))) ok = 0;
+        if (!ok) { fscr_free(W); return 0; }
     }
+    return 1;
 }
 static double *fscr_buf(double **b, size_t *cap, size_t need) {
     if (need > *cap) *b = sxgrow(*b, cap, need);
@@ -3144,15 +3377,15 @@ static double g_batchd4 = -1.0;     /* (2 November 2026, a test: BRISK_BATCHD4, 
 static int g_lpsmall = -1;
 static int g_batchw = -1;       /* (18 October 2026, LP/SOCP: the widest source batched, cone solver only; BRISK_BATCHW, 4 as before) */
 static int g_ftime = -1; static double g_ft[6], g_pansz_dbg, g_ftd[2], g_ftb[3], g_ftsm[4];   /* (g_ftd: thread seconds of fnode_dag's trsm and gemm tasks) */   /* BRISK_FTIME: seconds in the update products, their scatter, the panel factor */
-void schol_ftime_print(void) { if (g_ftime > 0 && g_ftsm[2] + g_ftsm[3] > 0) printf("   [sparse factor, the sequential tree: %.0f nodes of work below 1e8 %.2fs, %.0f others %.2fs (wall)]\n", g_ftsm[2], g_ftsm[0], g_ftsm[3], g_ftsm[1]); if (g_ftime > 0) printf("   [sparse factor: the batched sources %.2fs, their products %.2fs, %.3g flops]\n", g_ftb[0], g_ftb[1], g_ftb[2]); if (g_ftime > 0) printf("   [sparse factor: update products %.2fs, scatter %.2fs, panels %.2fs (thread seconds; the task graph: trsm %.2fs, gemm %.2fs); wall: the calls %.2fs, their parallel regions %.2fs, the copy of the values %.2fs; pansz %.3g]\n", g_ft[0], g_ft[1], g_ft[2], g_ftd[0], g_ftd[1], g_ft[3], g_ft[4], g_ft[5], g_pansz_dbg); }
-static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt, const int *vis, int nvis);
-static void fnode_upd_r(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt) { fnode_upd_v(S, k, R0, R1, C0, C1, w, ua, ub, Pt, NULL, 0); }
+static double g_fts[5][8];      /* (BRISK_FTIME=2, a test print: the updates by the source's width, up to 1, 4, 16, 64, more: the general path's products and scatter (seconds), its count, its scattered entries; the contiguous path's seconds and count) */
+static inline int fts_cls(int w) { return w <= 1 ? 0 : w <= 4 ? 1 : w <= 16 ? 2 : w <= 64 ? 3 : 4; }
+void schol_ftime_print(void) { if (g_ftime > 1) for (int b = 0; b < 5; b++) printf("   [sparse factor, sources of width class %d: products %.2fs, scatter %.2fs, %.3g updates, %.3g entries scattered; straight into the target %.2fs, %.3g updates; multiply-adds %.3g and %.3g]\n", b, g_fts[b][0], g_fts[b][1], g_fts[b][2], g_fts[b][3], g_fts[b][4], g_fts[b][5], g_fts[b][6], g_fts[b][7]); if (g_ftime > 0 && g_ftsm[2] + g_ftsm[3] > 0) printf("   [sparse factor, the sequential tree: %.0f nodes of work below 1e8 %.2fs, %.0f others %.2fs (wall)]\n", g_ftsm[2], g_ftsm[0], g_ftsm[3], g_ftsm[1]); if (g_ftime > 0) printf("   [sparse factor: the batched sources %.2fs, their products %.2fs, %.3g flops]\n", g_ftb[0], g_ftb[1], g_ftb[2]); if (g_ftime > 0) printf("   [sparse factor: update products %.2fs, scatter %.2fs, panels %.2fs (thread seconds; the task graph: trsm %.2fs, gemm %.2fs); wall: the calls %.2fs, their parallel regions %.2fs, the copy of the values %.2fs; pansz %.3g]\n", g_ft[0], g_ft[1], g_ft[2], g_ftd[0], g_ftd[1], g_ft[3], g_ft[4], g_ft[5], g_pansz_dbg); }
+static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt);
+static void fnode_upd_r(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt) { fnode_upd_v(S, k, R0, R1, C0, C1, w, ua, ub, Pt); }
 static void fnode_upd(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w) { fnode_upd_r(S, k, R0, R1, C0, C1, w, S->ul_ptr[k], S->ul_ptr[k + 1], S->pan + S->pbase[k]); }
 /* the update of node k's rows [R0, R1) and columns [C0, C1) by its sources ua .. ub - 1, subtracted from Pt (the node's
- * layout: nr x w, ld nr). (8 November 2026) With vis: only the nvis sources listed there, each as (u, q0, q1, cc0, cc1), its
- * rows [q0, q1) and columns [cc0, cc1) within the tile as the searches below find them (fdag_tile_sources), in the order of
- * the sources: the same updates in the same order, without the searches over the sources that do not touch the tile */
-static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt, const int *vis, int nvis) {
+ * layout: nr x w, ld nr) */
+static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w, int ua, int ub, double *Pt) {
     if (fstop_now(S)) return;                          /* (stopped: the factorization is abandoned, its tiles skipped) */
     if (g_ftime < 0) g_ftime = getenv("BRISK_FTIME") ? atoi(getenv("BRISK_FTIME")) : 0;
     if (g_batchw < 0) { const char *e = getenv("BRISK_BATCHW"); g_batchw = e ? atoi(e) : 64; e = getenv("BRISK_BATCHD"); g_batchd = e ? atof(e) : 0.9; }
@@ -3165,17 +3398,16 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
     const double mone = -1.0;
     int *small = NULL, nsmall = 0, *batch = NULL, nbatch = 0, nbcols = 0;
     const int wk = S->ss[k + 1] - j0;
-    const int nloop = vis ? nvis : ub - ua;
+    const int nloop = ub - ua;
     for (int t_ = 0; t_ < nloop; t_++) {
-        const int u = vis ? vis[5 * t_] : ua + t_;
+        const int u = ua + t_;
         const int j = S->ul_j[u], p = S->ul_p[u], a = S->ul_a[u];
         const int nrj = S->pnr[j], wj = S->ss[j + 1] - S->ss[j], tot = nrj - p;
         const int *rwj = S->prow + S->prp[j] + p;           /* rows of the source from p */
         const double *U = S->pan + S->pbase[j] + p;          /* (tot x wj), ld = nrj */
         /* source rows whose target rows fall in [R0, R1): relind[rwj[q]] increases with q */
         int lo = 0, hi = tot, q0, q1;
-        if (vis) { q0 = vis[5 * t_ + 1]; q1 = vis[5 * t_ + 2]; }
-        else {
+        {
             while (lo < hi) { const int mid = (lo + hi) >> 1; if (relind[rwj[mid]] < R0) lo = mid + 1; else hi = mid; }
             q0 = lo;
             hi = tot;
@@ -3187,10 +3419,16 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
         /* 17 October 2026: the target columns [C0, C1) only (fnode tiles the update by rows and columns): the
          * source columns cc0 .. cc1 land there (rwj ascending), and rows above cc0 add nothing to them */
         int cc0 = 0, cc1 = a;
-        if (vis) { cc0 = vis[5 * t_ + 3]; cc1 = vis[5 * t_ + 4]; }
-        else if (C0 > 0 || C1 < wk) {
+        /* (25 November 2026, the SOCP developer; schol_set_cone_tiling) a tile of rows [R0, R1) has no entry of the lower triangle in a
+         * target column at or right of R1: the products stop at the column before the tile's last row. Without it a tile of the node's
+         * diagonal block computed the whole rectangle of every source's columns, the part above the diagonal wasted, and the first
+         * tiles took about three times as long as the others (nonnegative least squares on a 180 x 180 image, SOCP: a node of 1,586
+         * rows and 504 columns, eight tiles of 256 rows, the two diagonal ones 0.011 and 0.008 s against 0.002-0.004 s); the scatter
+         * already kept only the lower part. The entries computed and their sums are those of before */
+        const int C1e = S->conetile && R1 < C1 ? R1 : C1;
+        if (C0 > 0 || C1e < wk) {
             lo = 0; hi = a; while (lo < hi) { const int mid = (lo + hi) >> 1; if (rwj[mid] - j0 < C0) lo = mid + 1; else hi = mid; }
-            cc0 = lo; hi = a; while (lo < hi) { const int mid = (lo + hi) >> 1; if (rwj[mid] - j0 < C1) lo = mid + 1; else hi = mid; }
+            cc0 = lo; hi = a; while (lo < hi) { const int mid = (lo + hi) >> 1; if (rwj[mid] - j0 < C1e) lo = mid + 1; else hi = mid; }
             cc1 = lo;
             if (cc1 <= cc0) continue;
         }
@@ -3199,6 +3437,7 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
         const double *V = U; int ldv = nrj;
         if (neg) {
             double *sw = fscr_buf(&w->sw, &w->swcap, (size_t)a * wj);
+            if (!sw) { S->stopped = 1; return; }      /* (8 December 2026, ISSUES 978: an allocation failed in a parallel region, schol_oom: the factorization stops, schol_factor raises it) */
             for (int c = 0; c < wj; c++) {
                 const double sc = S->sgn[S->ss[j] + c];
                 for (int r = 0; r < a; r++) sw[r + (size_t)c * a] = sc * U[r + (size_t)c * nrj];
@@ -3214,8 +3453,8 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
          * and the whole batch is one dgemm (a dense block of order w fed by thousands of rows of
          * the data: 20,000 rank-one updates of a 200 x 200 block cost 0.2 s as scatter or as
          * dgemm with k = 1, and 0.01 s as one product) */
-        if (wj <= g_batchw && ((S->dynpiv > 0 && !S->lpdyn) || (S->conesmall & 2)) && a >= 8 && nq >= 8 && (wj <= 4 || contig) && (double)a * nq >= (wj <= 4 ? g_batchd4 : g_batchd) * (double)wk * (R1 - R0)) {
-            if (!batch) batch = (int *)fscr_buf(&w->ib, &w->ibcap, 4 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 8);
+        if (wj <= g_batchw && ((S->dynpiv > 0 && !S->lpdyn) || (S->conesmall & 2)) && a >= 8 && nq >= 8 && (wj <= 4 || contig) && (C1 - C0 < wk ? (double)ac * nq >= (wj <= 4 ? g_batchd4 : g_batchd) * (double)(C1e - C0) * (R1 - R0) : (double)a * nq >= (wj <= 4 ? g_batchd4 : g_batchd) * (double)wk * (R1 - R0))) {
+            if (!batch) { batch = (int *)fscr_buf(&w->ib, &w->ibcap, 4 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 8); if (!batch) { S->stopped = 1; return; } }
             batch[4 * nbatch] = u; batch[4 * nbatch + 1] = q0; batch[4 * nbatch + 2] = q1; batch[4 * nbatch + 3] = 0;
             nbatch++; nbcols += wj;
             continue;
@@ -3231,8 +3470,9 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
          * rmatr200-p5's factorizations 0.70 -> 0.46 s). BRISK_LPSMALL (4; 0 = the products as before) */
         if (S->lpsmall && S->tinypiv > 0 && (!(S->dynpiv > 0) || S->lpdyn)) {
             if (g_lpsmall < 0) { const char *e = getenv("BRISK_LPSMALL"); g_lpsmall = e ? atoi(e) : 4; }
-            if (wj <= g_lpsmall && wj <= 4 && !neg) {
-                if (!small) { small = (int *)fscr_buf(&w->ism, &w->ismcap, 2 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 2); }
+            static int lpsneg = -1; if (lpsneg < 0) { const char *e_ = getenv("BRISK_LPSMALLNEG"); lpsneg = e_ ? atoi(e_) : 0; }      /* (a test: the sources with columns of negative sign too; the loop applies each column's sign) */
+            if (wj <= g_lpsmall && wj <= 4 && (!neg || lpsneg)) {
+                if (!small) { small = (int *)fscr_buf(&w->ism, &w->ismcap, 2 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 2); if (!small) { S->stopped = 1; return; } }
                 small[4 * nsmall] = u; small[4 * nsmall + 1] = q0; small[4 * nsmall + 2] = q1; small[4 * nsmall + 3] = cc0;
                 nsmall++;
                 continue;
@@ -3243,7 +3483,14 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
             BL(dgemm_)("N", "T", &nqc, &ac, &wj, &mone, U + q0c, &nrj, V + cc0, &ldv, &DONE, Pk + (size_t)(rwj[cc0] - j0) * nr + r0, &nr);
             if (g_ftime > 0) { const double tf1 = omp_get_wtime();
                 #pragma omp atomic
-                g_ft[0] += tf1 - tf0; }
+                g_ft[0] += tf1 - tf0;
+                if (g_ftime > 1) { const int b_ = fts_cls(wj);
+                    #pragma omp atomic
+                    g_fts[b_][4] += tf1 - tf0;
+                    #pragma omp atomic
+                    g_fts[b_][5] += 1.0;
+                    #pragma omp atomic
+                    g_fts[b_][7] += (double)nqc * ac * wj; } }
             continue;
         }
         if (wj <= 4 && ((S->dynpiv > 0 && !S->lpdyn) || ((S->conesmall & 1) && !neg))) {
@@ -3253,7 +3500,7 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
              * product and its scatter (a linear variable, or a variable and its row, in the cone
              * solver's systems: tens of thousands of such updates of a few hundred rows each).
              * They are done after the loop, by blocks of target columns. */
-            if (!small) { small = (int *)fscr_buf(&w->ism, &w->ismcap, 2 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 2); }
+            if (!small) { small = (int *)fscr_buf(&w->ism, &w->ismcap, 2 * (size_t)(S->ul_ptr[k + 1] - S->ul_ptr[k]) + 2); if (!small) { S->stopped = 1; return; } }
             /* (the source's first column in the tile: cc0, 0 for the full system's untiled calls; the normal equations' nodes are
              * tiled by columns too, and a start at 0 subtracted the columns left of the tile once more in every column tile) */
             small[4 * nsmall] = u; small[4 * nsmall + 1] = q0; small[4 * nsmall + 2] = q1; small[4 * nsmall + 3] = cc0;
@@ -3261,12 +3508,13 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
             continue;
         }
         double *upd = fscr_buf(&w->upd, &w->updcap, (size_t)nqc * ac);
+        if (!upd) { S->stopped = 1; return; }
         const double tf0 = g_ftime > 0 ? omp_get_wtime() : 0;
         BL(dgemm_)("N", "T", &nqc, &ac, &wj, &DONE, U + q0c, &nrj, V + cc0, &ldv, &DZERO, upd, &nqc);
         const double tf1 = g_ftime > 0 ? omp_get_wtime() : 0;
         /* (sparsechol-dev) the target rows once for all the columns, and two columns per pass: each entry receives the
          * same subtraction as before (the same bits); the scatter read rwj and relind again for every column */
-        if ((size_t)nqc > w->ricap) { w->ricap = 2 * (size_t)nqc; free(w->ri); w->ri = sxm(sizeof(int) * w->ricap); }
+        if ((size_t)nqc > w->ricap) { w->ricap = 2 * (size_t)nqc; free(w->ri); w->ri = sxm(sizeof(int) * w->ricap); if (!w->ri) { w->ricap = 0; S->stopped = 1; return; } }
         int *restrict ri = w->ri;
         for (int q = q0c; q < q1; q++) ri[q - q0c] = relind[rwj[q]];
         int cc = cc0;
@@ -3286,7 +3534,18 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
             #pragma omp atomic
             g_ft[0] += tf1 - tf0;
             #pragma omp atomic
-            g_ft[1] += tf2 - tf1; }
+            g_ft[1] += tf2 - tf1;
+            if (g_ftime > 1) { const int b_ = fts_cls(wj);
+                #pragma omp atomic
+                g_fts[b_][0] += tf1 - tf0;
+                #pragma omp atomic
+                g_fts[b_][1] += tf2 - tf1;
+                #pragma omp atomic
+                g_fts[b_][2] += 1.0;
+                #pragma omp atomic
+                g_fts[b_][3] += (double)nqc * ac;
+                #pragma omp atomic
+                g_fts[b_][6] += (double)nqc * ac * wj; } }
     }
     if (nsmall) {
         /* the small sources, by blocks of target columns: the block of the target (rows of the tile
@@ -3339,13 +3598,18 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
         /* the batch: Urow (tile rows x K) and Ucol (w x K) zero-padded, signs on Ucol, one dgemm per
          * chunk of K <= BATCH_K columns: P[R0:R1, :] -= Urow Ucol' */
         const double tb0_ = g_ftime > 0 ? omp_get_wtime() : 0; double tbg_ = 0, fbg_ = 0;
-        const int ntile = R1 - R0;
+        /* (25 November 2026, the SOCP developer) a tile of target columns [C0, C1) (fnode's column tiles, cone_col_tiles): the batch's
+         * product only for those columns and for the rows from C0 on (the rows above lie above the diagonal); a tile of whole rows
+         * (C0 = 0, C1 = wk) computes what it computed before */
+        const int R0b = C0 > R0 ? C0 : R0;
+        const int ntile = R1 - R0b;
         int t = 0;
-        while (t < nbatch) {
+        while (ntile > 0 && t < nbatch) {
             int K = 0, t1 = t;
             while (t1 < nbatch && K + (S->ss[S->ul_j[batch[4 * t1]] + 1] - S->ss[S->ul_j[batch[4 * t1]]]) <= BATCH_K) { K += S->ss[S->ul_j[batch[4 * t1]] + 1] - S->ss[S->ul_j[batch[4 * t1]]]; t1++; }
             if (t1 == t) { K = S->ss[S->ul_j[batch[4 * t]] + 1] - S->ss[S->ul_j[batch[4 * t]]]; t1 = t + 1; }
             double *Ur = fscr_buf(&w->br, &w->brcap, (size_t)ntile * K), *Uc = fscr_buf(&w->bc, &w->bccap, (size_t)wk * K);
+            if (!Ur || !Uc) { S->stopped = 1; return; }
             memset(Ur, 0, sizeof(double) * (size_t)ntile * K); memset(Uc, 0, sizeof(double) * (size_t)wk * K);
             int col = 0;
             for (int b_ = t; b_ < t1; b_++) {
@@ -3358,7 +3622,7 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
                     const double *Uj = U + (size_t)c * nrj;
                     const double sg = S->sgn ? (double)S->sgn[S->ss[j] + c] : 1.0;
                     double *ur = Ur + (size_t)col * ntile, *uc = Uc + (size_t)col * wk;
-                    for (int q = q0; q < q1; q++) ur[relind[rwj[q]] - R0] = Uj[q];
+                    for (int q = q0; q < q1; q++) { const int r_ = relind[rwj[q]]; if (r_ >= R0b) ur[r_ - R0b] = Uj[q]; }
                     for (int cc = 0; cc < a; cc++) uc[rwj[cc] - j0] = sg * Uj[cc];
                 }
             }
@@ -3366,10 +3630,9 @@ static void fnode_upd_v(SChol *S, int k, int R0, int R1, int C0, int C1, FScr *w
             /* (27 October 2026, the SOCP developer) only the columns left of the tile's last row: the factor is lower
              * triangular, and a tile of the node's diagonal block wrote its upper part too (a soft-margin classification of
              * the owner's independent benchmark, 2,048 data rows into a block of 1,025: 5.2e10 flops in 12 factorizations,
-             * half of them above the diagonal). Each entry is the same sum: the same bits. BRISK_BATCHFULL=1: as before */
-            static int bfull = -1; if (bfull < 0) bfull = getenv("BRISK_BATCHFULL") != NULL;
-            const int ncol = bfull ? wk : (R1 < wk ? R1 : wk);
-            BL(dgemm_)("N", "T", &ntile, &ncol, &K, &mone, Ur, &ntile, Uc, &wk, &DONE, Pk + R0, &nr);
+             * half of them above the diagonal). Each entry is the same sum: the same bits. */
+            const int ncol = (R1 < C1 ? R1 : C1) - C0;
+            if (ncol > 0) BL(dgemm_)("N", "T", &ntile, &ncol, &K, &mone, Ur, &ntile, Uc + C0, &wk, &DONE, Pk + (size_t)C0 * nr + R0b, &nr);
             if (g_ftime > 0) { tbg_ += omp_get_wtime() - tg0_; fbg_ += 2.0 * ntile * (double)ncol * K; }
             t = t1;
         }
@@ -3475,6 +3738,7 @@ static int signed_chol_lp(SChol *S, double *P, int ld, int w, const signed char 
         else {
             const size_t need = (size_t)below * jb;
             double *B = fscr_buf(buf, cap, need); int a = 0, b = npos;
+            if (!B) { S->stopped = 1; return 1; }       /* (8 December 2026, ISSUES 978: as fnode_upd_v) */
             for (int c = 0; c < jb; c++) memcpy(B + (size_t)(sg[j0 + c] > 0 ? a++ : b++) * below, P21 + (size_t)c * ld, sizeof(double) * (size_t)below);
             BL(dsyrk_)("L", "N", &below, &npos, &mone, B, &below, &one, P22, &ld);
             BL(dsyrk_)("L", "N", &below, &nneg, &one, B + (size_t)npos * below, &below, &one, P22, &ld);
@@ -3484,11 +3748,8 @@ static int signed_chol_lp(SChol *S, double *P, int ld, int w, const signed char 
 }
 /* panel factorization of supernode k (same numerics as the left-looking code for narrow
  * or special panels; tiled for wide uniform-sign ones) */
-static int g_w1lib = -1;
-
 static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
     if (fstop_now(S)) return 1;
-    if (g_w1lib < 0) g_w1lib = getenv("BRISK_W1LIB") != NULL;
     const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
     double *Pk = S->pan + S->pbase[k];
     int neg = 0;
@@ -3497,8 +3758,7 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
         const double *P0 = S->pmat + S->pbase[k];
         const int ip0 = S->pan == S->pmat;              /* (in place: the saved diagonals) */
         int nt = 0;
-        if (g_tinyloop < 0) g_tinyloop = getenv("BRISK_TINYLOOP") != NULL;
-        if (w > 96 && !g_tinyloop) nt = chol_tiny_blocked_f(nr, w, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, 10.0 * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);
+        if (w > 96) nt = chol_tiny_blocked_f(nr, w, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, tinywf_(S) * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);
         else
         for (int c = 0; c < w; c++) {
             double *col = Pk + (size_t)c * nr;
@@ -3519,10 +3779,10 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
     const int uni = neg ? panel_sign_uniform(S, j0, w) : 1;
     if (uni != 0) {
         if (uni < 0) for (int c = 0; c < w; c++) { double *col = Pk + (size_t)c * nr; for (int r = c; r < nr; r++) col[r] = -col[r]; }
-        if (w == 1 && !g_w1lib) {
+        if (w == 1) {
             /* 17 October 2026: a one-column node without the two library calls (dpotrf of 1 x 1, dtrsm of one column):
              * the cone solver's factorizations have tens of thousands of them (robustlp_400: 61,500), where those
-             * calls were most of the time of the node. The pivot is replaced as in chol_dyn_block. BRISK_W1LIB=1: the calls */
+             * calls were most of the time of the node. The pivot is replaced as in chol_dyn_block. */
             double d = Pk[0];
             if (!(d > 0)) {
                 if (!(S->dynpiv > 0)) return 1;
@@ -3537,7 +3797,7 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
         }
         if (w > FB_NB && !(S->dynpiv > 0)) return fpanel_tiled(Pk, nr, w, par);
         if (S->dynpiv > 0 && w > 96 && g_cone_tiles && (double)nr * w * w >= 8.0 * CT_TR * CT_TR * CT_TR) {     /* (by size alone, not by the tree's parallel part, which depends on the thread count) */
-            const int nrep = chol_dyn_tiled(nr, w, Pk, nr, S->dynpiv);      /* (the whole panel, the rows below included) */
+            const int nrep = chol_dyn_tiled(nr, w, Pk, nr, S->dynpiv, S->conetile);      /* (the whole panel, the rows below included; the trailing update by tiles of rows too in the SOCP solver's full system, schol_set_cone_tiling) */
             if (nrep) {
 #pragma omp atomic
                 S->ndyn += nrep;
@@ -3552,16 +3812,15 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
      * normal equations: the top separator and the dense columns as border rows, BRISK_LPBORDER): the positive part as a
      * positive panel (with the tiny-pivot rule when set), its update of the rest by one dsyrk and one dgemm, then the
      * negative part as a negative panel, all at the BLAS rate; the column loop below took 3.3 of a_dense_columns_04's
-     * (LP) 3.7 s on a root of separator and border. BRISK_SPLITSIGN=0: the loop */
-    static int splitsign = -1; if (splitsign < 0) { const char *e = getenv("BRISK_SPLITSIGN"); splitsign = !(e && atoi(e) == 0); }
+     * (LP) 3.7 s on a root of separator and border */
     int w1 = 0; while (w1 < w && S->sgn[j0 + w1] > 0) w1++;
-    { int ok = splitsign && S->lpsmall && w1 > 0 && (!(S->dynpiv > 0) || S->lpdyn);   /* (the LP method's factorizations only: the SOCP solver's and the QP method's keep their arithmetic) */ for (int c = w1; ok && c < w; c++) if (S->sgn[j0 + c] > 0) ok = 0;
+    { int ok = S->lpsmall && w1 > 0 && (!(S->dynpiv > 0) || S->lpdyn);   /* (the LP method's factorizations only: the SOCP solver's and the QP method's keep their arithmetic) */ for (int c = w1; ok && c < w; c++) if (S->sgn[j0 + c] > 0) ok = 0;
       if (ok) {
         const int w2 = w - w1, nb = nr - w1;
         if (S->tinypiv > 0) {
             const double *P0 = S->pmat + S->pbase[k];
             const int ip0 = S->pan == S->pmat;
-            const int nt = chol_tiny_blocked_f(nr, w1, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, 10.0 * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);   /* (the merge of 5 November 2026: the LP developer's two arguments) */
+            const int nt = chol_tiny_blocked_f(nr, w1, Pk, nr, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, tinywf_(S) * S->tinypiv, S->tflag ? S->tflag + j0 : NULL, S->tinyreg, S->tinyfloor);   /* (the merge of 5 November 2026: the LP developer's two arguments) */
             if (nt) {
                 #pragma omp atomic
                 S->ntiny += nt;
@@ -3584,7 +3843,7 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
         const double *P0 = S->pmat + S->pbase[k];
         const int ip0 = S->pan == S->pmat;
         int nrep = 0, nt = 0;
-        if (signed_chol_lp(S, Pk, nr, w, S->sgn + j0, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, S->tflag ? S->tflag + j0 : NULL, (w > 96 ? 10.0 : 1.0) * S->tinypiv, &nrep, &nt, &wsc->upd, &wsc->updcap)) return 1;
+        if (signed_chol_lp(S, Pk, nr, w, S->sgn + j0, ip0 ? S->dg0 + j0 : P0, ip0 ? 1 : nr + 1, S->tflag ? S->tflag + j0 : NULL, (w > 96 ? tinywf_(S) : 1.0) * S->tinypiv, &nrep, &nt, &wsc->upd, &wsc->updcap)) return 1;
         if (nrep) {
 #pragma omp atomic
             S->ndyn += nrep;
@@ -3602,6 +3861,7 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
       } }
     if (rest > 0) {
         double *T = fscr_buf(&wsc->sw, &wsc->swcap, (size_t)w * w);
+        if (!T) { S->stopped = 1; return 1; }          /* (8 December 2026, ISSUES 978: as fnode_upd_v) */
         for (int c = 0; c < w; c++)
             for (int r = 0; r < w; r++) T[r + (size_t)c * w] = r < c ? 0.0 : Pk[r + (size_t)c * nr];
         sc_trsm(rest, w, T, w, Pk + w, nr);
@@ -3617,8 +3877,6 @@ static int fnode_factor(SChol *S, int k, FScr *wsc, int par) {
 /* 4.24: dense Cholesky of an n x n matrix (lower, ld lda): LAPACK below FB_DENSE_MIN, the
  * tiled task-parallel form above (fixed tiles: the same arithmetic for any thread count) */
 #define FB_DENSE_MIN 512
-static int g_pdoff = -1;
-static int getenv_cached_pd(void) { if (g_pdoff < 0) g_pdoff = getenv("BRISK_NOPD") != NULL; return g_pdoff; }
 extern void BL(spotrf_)(const char *, const int *, float *, const int *, int *);
 extern void BL(strsm_)(const char *, const char *, const char *, const char *, const int *, const int *, const float *, const float *, const int *, float *, const int *);
 extern void BL(ssyrk_)(const char *, const char *, const int *, const int *, const float *, const float *, const int *, const float *, float *, const int *);
@@ -3634,7 +3892,7 @@ SC_KERNELS(_s, float, BL(sgemm_), BL(ssyrk_), sqrtf, BL(strsm_), BL(spotrf_))
 static int g_densekern = -1;
 static inline int sc_densekern(void) {
     if (g_densekern < 0) { const char *e = getenv("BRISK_DENSEKERN"); g_densekern = e && atoi(e) > 0; }
-    return g_densekern && !sc_panellib();
+    return g_densekern;
 }
 static void sc_dpotrf_w(const char *u, const int *n, double *A, const int *lda, int *info) {
     if (!sc_densekern()) { BL(dpotrf_)(u, n, A, lda, info); return; }
@@ -3652,6 +3910,35 @@ static void sc_strsm_w(const char *sd, const char *u, const char *t, const char 
     if (*al != 1 || !sc_densekern()) { BL(strsm_)(sd, u, t, dg, m, n, al, L, ldl, B, ldb); return; }
     sc_trsm_s(*m, *n, L, *ldl, B, *ldb);
 }
+/* (8 December 2026; measured by the LP developer, passed on by the integrator) the single-precision dense Cholesky with results
+ * below the smallest normal number (1.17e-38 in magnitude) flushed to zero. Where products or entries fall there (the normal
+ * equations of an LP late in the solve, where columns' scalings differ by many orders: 2 to 9 times its flops' time; a
+ * matrix D B D of order 3,072 with a third of D at 1e-17 or 1e-20, bench/linalg_1208/sub_bench.c: 1.4 and 2.1 s on four
+ * threads against 0.033 and 0.042 s) the processor handles every operation by microcode. A flushed number is at least 30
+ * orders below the largest entries; what is lost is a block whose own entries are all that small, whose off-diagonal part
+ * becomes zero: single precision cannot carry such a block anyway (its subnormal numbers have a few bits). Operands are read
+ * as they are (a subnormal diagonal entry is still a positive pivot): reading them as zero too (mode 2) is no faster. The
+ * mode is the thread's (the MXCSR register): set and given back around every kernel call of brisk_spotrf, on whichever
+ * thread runs it, so every piece has it at any thread count (the same bits) and no caller's mode changes. x86 only.
+ * BRISK_SPOTRFFTZ=0: off; 2: subnormal operands read as zero as well (test switches) */
+static int g_sftz = 1;
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
+#include <xmmintrin.h>
+#define SFTZ_IN  const unsigned csr_ = _mm_getcsr(); const int fz_ = g_sftz; if (fz_) _mm_setcsr(csr_ | (fz_ == 2 ? 0x8040u : 0x8000u))
+#define SFTZ_OUT if (fz_) _mm_setcsr(csr_)
+#else
+#define SFTZ_IN  (void)g_sftz
+#define SFTZ_OUT (void)0
+#endif
+static void sz_potrf_w(const char *u, const int *n, float *A, const int *lda, int *info) { SFTZ_IN; sc_spotrf_w(u, n, A, lda, info); SFTZ_OUT; }
+static void sz_trsm_w(const char *sd, const char *u, const char *t, const char *dg, const int *m, const int *n, const float *al, const float *L, const int *ldl, float *B, const int *ldb) {
+    SFTZ_IN; sc_strsm_w(sd, u, t, dg, m, n, al, L, ldl, B, ldb); SFTZ_OUT; }
+static void sz_syrk(const char *u, const char *t, const int *n, const int *k, const float *al, const float *A, const int *lda, const float *be, float *C, const int *ldc) {
+    SFTZ_IN; BL(ssyrk_)(u, t, n, k, al, A, lda, be, C, ldc); SFTZ_OUT; }
+static void sz_gemm(const char *ta, const char *tb, const int *m, const int *n, const int *k, const float *al, const float *A, const int *lda, const float *B, const int *ldb, const float *be, float *C, const int *ldc) {
+    SFTZ_IN; BL(sgemm_)(ta, tb, m, n, k, al, A, lda, B, ldb, be, C, ldc); SFTZ_OUT; }
+static int sz_potrf(int n, float *A, int lda) { SFTZ_IN; const int r = sc_potrf_s(n, A, lda); SFTZ_OUT; return r; }
+static void sz_trsm(int m, int n, const float *L, int ldl, float *B, int ldb) { SFTZ_IN; sc_trsm_s(m, n, L, ldl, B, ldb); SFTZ_OUT; }
 /* 4.25: row tiles of the dense (Schur, X, Z) Cholesky: 2048 rows instead of the sparse
  * factor's 512 (fewer OpenBLAS packings; still fixed, so the same bits at any thread count).
  * 5.12: 512 again. With 2048 the triangular solve of each panel was one task up to order 2176
@@ -3712,15 +3999,15 @@ static int fpanel_tiled_s(float *P, int nr, int w, int ld, int par) {
     for (int c0 = 0; c0 < w && !bad; c0 += FB_NB) {
         int cb = (w - c0 < FB_NB) ? w - c0 : FB_NB;
         float *D = P + (size_t)c0 * ld + c0;
-        int info = 0; sc_spotrf_w("L", &cb, D, &ld, &info);
+        int info = 0; sz_potrf_w("L", &cb, D, &ld, &info);
         if (info) { bad = 1; break; }
         for (int r = c0 + cb; r < nr; r += FD_RB) {
             int rr = (nr - r < FD_RB) ? nr - r : FD_RB;
             float *B = P + (size_t)c0 * ld + r;
             if (par) {
                 #pragma omp task firstprivate(B, rr) shared(D, ld)
-                sc_strsm_w("R", "L", "T", "N", &rr, &cb, &one, D, &ld, B, &ld);
-            } else sc_strsm_w("R", "L", "T", "N", &rr, &cb, &one, D, &ld, B, &ld);
+                sz_trsm_w("R", "L", "T", "N", &rr, &cb, &one, D, &ld, B, &ld);
+            } else sz_trsm_w("R", "L", "T", "N", &rr, &cb, &one, D, &ld, B, &ld);
         }
         if (par) {
             #pragma omp taskwait
@@ -3731,16 +4018,16 @@ static int fpanel_tiled_s(float *P, int nr, int w, int ld, int par) {
             float *Cd = P + (size_t)c1 * ld + c1;
             if (par) {
                 #pragma omp task firstprivate(A1, Cd, cb1) shared(ld)
-                BL(ssyrk_)("L", "N", &cb1, &cb, &mone, A1, &ld, &one, Cd, &ld);
-            } else BL(ssyrk_)("L", "N", &cb1, &cb, &mone, A1, &ld, &one, Cd, &ld);
+                sz_syrk("L", "N", &cb1, &cb, &mone, A1, &ld, &one, Cd, &ld);
+            } else sz_syrk("L", "N", &cb1, &cb, &mone, A1, &ld, &one, Cd, &ld);
             for (int r = c1 + cb1; r < nr; r += FD_RB) {
                 int rr = (nr - r < FD_RB) ? nr - r : FD_RB;
                 const float *Ar = P + (size_t)c0 * ld + r;
                 float *Cr = P + (size_t)c1 * ld + r;
                 if (par) {
                     #pragma omp task firstprivate(A1, Ar, Cr, rr, cb1) shared(ld)
-                    BL(sgemm_)("N", "T", &rr, &cb1, &cb, &mone, Ar, &ld, A1, &ld, &one, Cr, &ld);
-                } else BL(sgemm_)("N", "T", &rr, &cb1, &cb, &mone, Ar, &ld, A1, &ld, &one, Cr, &ld);
+                    sz_gemm("N", "T", &rr, &cb1, &cb, &mone, Ar, &ld, A1, &ld, &one, Cr, &ld);
+                } else sz_gemm("N", "T", &rr, &cb1, &cb, &mone, Ar, &ld, A1, &ld, &one, Cr, &ld);
             }
         }
         if (par) {
@@ -3759,7 +4046,8 @@ static int fpanel_tiled_s(float *P, int nr, int w, int ld, int par) {
 #define FD_DAG(NAME, T, POTRF, TRSM, SYRK, GEMM)                                                     \
 static int NAME(T *A, int n, int ld, int NB, int RB) {                                              \
     const int nJ = (n + NB - 1) / NB, nG = (n + RB - 1) / RB;                                        \
-    char *tok = calloc((size_t)nG * nJ + 1, 1);                                                      \
+    char *tok = brisk_try_calloc((size_t)nG * nJ + 1, 1);                                                      \
+    if (!tok) { fprintf(stderr, "brisk: out of memory\n"); schol_oom(); return -1; }  /* (8 December 2026: was not checked) */ \
     int bad = 0;                                                                                     \
     const T one = 1, mone = -1;                                                                      \
     for (int J = 0; J < nJ; J++) {                                                                   \
@@ -3806,8 +4094,193 @@ static int NAME(T *A, int n, int ld, int NB, int RB) {                          
     return bad;                                                                                      \
 }
 FD_DAG(fd_dag_d, double, sc_dpotrf_w, sc_dtrsm_w, BL(dsyrk_), BL(dgemm_))
-FD_DAG(fd_dag_s, float, sc_spotrf_w, sc_strsm_w, BL(ssyrk_), BL(sgemm_))
-static int g_fd_dag = -1, g_fd_fixed = 0;
+FD_DAG(fd_dag_s, float, sz_potrf_w, sz_trsm_w, sz_syrk, sz_gemm)
+/* (8 December 2026, the SOCP developer; a test, BRISK_DENSECHOL=1) The dense Cholesky right-looking by column blocks of
+ * FS_NB columns, each step on the threads by two loops over fixed pieces and no task graph: (1) the rows below the block's
+ * triangle are solved by chunks of rows, each chunk by the recursive solve (sc_trsm) on one thread; (2) the trailing
+ * matrix is updated by FS_NS column strips of about equal area, a strip's diagonal block by one dsyrk and all its rows
+ * below by one dgemm. Few and large library calls (each operand is packed once a strip), the library's dtrsm and dpotrf
+ * are not called at all (OpenBLAS's run at 15-40 Gflop/s where its dgemm gives 60-70), and the only part on one thread is
+ * the factorization of the FS_NB x FS_NB diagonal block. The blocks, the chunks and the strips depend on the order alone
+ * and every entry is computed by one library call on one thread: the same bits at any thread count.
+ * Measured outside the solver first (bench/linalg_1208/rchol.c, a 4-core Xeon with AVX-512, OpenBLAS, four threads, 4
+ * strips): order 1024 117 Gflop/s, 2048 180, 4096 220; MKL's own threaded dpotrf, whose bits depend on the thread
+ * count, gives 130, 171 and 209.
+ * The pieces of a step (8 December, 14:00; bench/linalg_1208/NOTES.md 13:53 and 14:02): four column strips of equal area
+ * (BRISK_FSNS: another number), each cut by rows only when the step is large: one piece a strip below 2,048 rows left, two
+ * below 6,144, four above (BRISK_FSNR); a strip's diagonal block is cut into trapezoids of equal area, the rows below it
+ * into equal parts; the pieces are sorted by area, the largest first, and the threads take them one at a time. Every
+ * further piece costs speed even on one thread (the library packs its operands again for each call: 4 x 2 pieces cost 7
+ * to 19 % on four threads, 4 x 4 13 to 23 %), and a number of strips that four threads cannot share evenly, or a large
+ * piece taken last, leaves threads idle (order 4096: 189 against 234 Gflop/s). The rule that stood here first, m / 320
+ * strips between 4 and 32, gave nothing on large-block SDPs for those two reasons. Against the task graph, the routine
+ * alone in its process, double precision, best of two passes, Gflop/s on one thread and on four: order 256 26.9 -> 33.9
+ * and 27.0 -> 33.6; 512 29.3 -> 39.4 and 29.9 -> 62.9; 1024 38.8 -> 48.5 and 38.6 -> 126.8; 2048 44.4 -> 55.9 and 123.3
+ * -> 170.1; 4096 46.4 -> 58.4 and 166.1 -> 190.4; 6144 52.5 -> 63.2 and 197.2 -> 209.3; the same bits at 1, 2 and 4
+ * threads. In the SDP solver: 2 to 8 % on four large-block SDPs, SDPLIB 56.1 -> 53.3 s. Off by default: the bits change,
+ * and the default is the SDP developer's judgement on the SDP sets. */
+/* The column block by the order (9 December 2026, bench/strips_1209/scan3.tsv: the routine alone, four threads, medians of
+ * five rounds): 128 columns below order FS_WIDE, 256 from there, the wider block without row cuts. A wider block makes the
+ * trailing update's library calls of rank 256 instead of 128 (faster per flop) but makes the diagonal block, factored on
+ * one thread with no overlap, a larger share of a small matrix; the two balance near order 3,500. Row cuts multiply the
+ * library calls and each repacks its operands: at width 256 they lost at every order. Double precision, Gflop/s, today's
+ * task graph -> width 128 -> width 256 without cuts: 3072 174 192 178; 4096 165 184 208; 6144 194 186 212; 8192 205
+ * 186 232; 11000 227 206 231; 14000 228 221 242; 16384 218 175 222 (single: 4096 336 392 417, 16384 399 419 498).
+ * Widths 384 and 512 and 8 strips instead of 4 gave no consistent gain (scan2.tsv, scan3.tsv). BRISK_FSNB, BRISK_FSNR fix
+ * them for tests. */
+static int FS_NB = 0, FS_NS = 0, FS_NR = 0, FS_MIN = 256, FS_TOP = 1 << 30, g_fs_on = 1;
+#define FS_WIDE 3584
+/* The strips are the dense Cholesky from order FS_MIN to below FS_TOP, the task graph (fd_dag) from FS_TOP up (9 December
+ * 2026, bench/strips_1209/micro/fl_*.log, every factorization timed inside the SDP solver, BRISK_FSLOG=1: the strips' time
+ * over the task graph's, mean per call, 0.32-0.41 at orders 800-1,200, 0.78-0.85 at 1,680-1,761, 0.84-0.94 at 3,280-3,379,
+ * 0.80 at 5,174, 0.87-0.93 at 6,187; at 14,026 (fap09) 1.03 in double and 1.14 in single precision, where the task graph's
+ * overlap of the diagonal block with the update pays and the strips' rank-256 updates gain nothing more; the routine alone
+ * gave the same ties at 11,000-16,384 (scan3.tsv). Since the look-ahead (below; 9 December, evening) the strips are faster at
+ * every order, so there is no upper limit any more (bench/strips_1209/scan4.tsv, the routine alone, four threads, medians of
+ * five rounds, Gflop/s, task graph -> strips with the look-ahead: double 1024 41 -> 99, 4096 167 -> 216, 8192 201 -> 245,
+ * 11000 234 -> 269, 14000 240 -> 271, 16384 227 -> 248; single 4096 346 -> 425, 11000 467 -> 584, 16384 443 -> 543; in the
+ * solver, fap09 (SDP, order 14,025), per call: single 1.85 -> 1.68-1.76 s, double 4.02-4.15 -> 3.31-3.83 s).
+ * BRISK_DENSECHOL=0: the task graph at every order; BRISK_FSTOP: an upper limit for tests. */
+#define FS_MAXR 16
+#define FS_MAXS 64
+/* The pieces of a trailing update of order m (columns and rows [0, m) of the trailing matrix): ns column strips of about
+ * equal area, each cut by rows into nr; sorted by area, the largest first. Fixed by m, ns and nr alone. Returns their number. */
+static int fs_pieces(int m, int ns, int nr, int *cut, int (*pc)[3], int *ord) {
+    cut[0] = 0;        /* (strip i: the columns [cut[i], cut[i + 1]) of the trailing matrix) */
+    for (int i = 1; i < ns; i++) {
+        int c = (int)(m * (1.0 - sqrt(1.0 - (double)i / ns))); c = (c + 7) / 8 * 8;
+        if (c < cut[i - 1]) c = cut[i - 1];
+        if (c > m) c = m;
+        cut[i] = c;
+    }
+    cut[ns] = m;
+    int npc = 0;       /* (a piece: its strip and its rows [r0, r1) of the trailing matrix) */
+    for (int i = 0; i < ns; i++) {
+        const int q0 = cut[i], q1 = cut[i + 1], cc = q1 - q0, rb = m - q1;
+        if (cc <= 0) continue;
+        /* the strip's diagonal block in nd pieces of equal area (trapezoids), the rows below it in nw of equal height */
+        int nd = nr, nw = 0, prev = q0;
+        if (rb > 0) { nd = (int)(nr * 0.5 * cc / (0.5 * cc + rb) + 0.5); if (nd > nr - 1) nd = nr - 1; if (nd < 1) nd = 1; nw = nr - nd < 1 ? 1 : nr - nd; }
+        for (int j = 1; j <= nd; j++) {
+            int r = j == nd ? q1 : q0 + (int)(cc * sqrt((double)j / nd)) / 8 * 8;
+            if (r < prev) r = prev;
+            if (r > prev) { pc[npc][0] = i; pc[npc][1] = prev; pc[npc][2] = r; npc++; }
+            prev = r;
+        }
+        for (int j = 1; j <= nw; j++) {
+            int r = j == nw ? m : q1 + (int)((double)rb * j / nw) / 8 * 8;
+            if (r < prev) r = prev;
+            if (r > prev) { pc[npc][0] = i; pc[npc][1] = prev; pc[npc][2] = r; npc++; }
+            prev = r;
+        }
+    }
+    /* the largest pieces first: the threads take them in turn, and a large piece taken last would be waited for (four strips
+     * whose diagonal blocks and rows below were taken in the strips' order: 189 Gflop/s at order 4,096 on four threads against 234) */
+    double pa[FS_MAXS * (FS_MAXR + 1)];
+    for (int a = 0; a < npc; a++) {
+        const int q0 = cut[pc[a][0]], q1 = cut[pc[a][0] + 1], r0 = pc[a][1], rr = pc[a][2] - r0;
+        const double ar = r0 >= q1 ? (double)rr * (q1 - q0) : (double)rr * (r0 - q0) + 0.5 * rr * rr;
+        int b = a;
+        while (b > 0 && pa[b - 1] < ar) { pa[b] = pa[b - 1]; ord[b] = ord[b - 1]; b--; }
+        pa[b] = ar; ord[b] = a;
+    }
+    return npc;
+}
+static int fs_ns(void) { return FS_NS > 0 ? (FS_NS > FS_MAXS ? FS_MAXS : FS_NS) : 4; }
+static int fs_nr(int nb, int m) { return FS_NR > 0 ? (FS_NR > FS_MAXR ? FS_MAXR : FS_NR) : nb >= 256 || m < 2048 ? 1 : m < 6144 ? 2 : 4; }
+/* one piece a of a trailing update: the rows [r0, r1) of strip i, A21s the solved rows (cb columns), A22s the trailing matrix */
+#define FS_PIECE(GEMM, SYRK, A21s, A22s, a)                                                         \
+    do { const int q0_ = cut[pc[a][0]], q1_ = cut[pc[a][0] + 1], r0_ = pc[a][1], rr_ = pc[a][2] - r0_, cc_ = q1_ - q0_, lc_ = r0_ - q0_; \
+        if (r0_ >= q1_) GEMM("N", "T", &rr_, &cc_, &cb, &mone, A21s + r0_, &ld, A21s + q0_, &ld, &one, A22s + r0_ + (size_t)q0_ * ld, &ld); \
+        else {      /* (inside the diagonal block: the columns of the strip left of the piece, then the piece's own triangle) */ \
+            if (lc_ > 0) GEMM("N", "T", &rr_, &lc_, &cb, &mone, A21s + r0_, &ld, A21s + q0_, &ld, &one, A22s + r0_ + (size_t)q0_ * ld, &ld); \
+            SYRK("L", "N", &rr_, &cb, &mone, A21s + r0_, &ld, &one, A22s + r0_ + (size_t)r0_ * ld, &ld); \
+        } } while (0)
+/* (9 December 2026) The step with a look-ahead (BRISK_FSLA, on by default): the next column block of nb2 columns is updated
+ * first, by its diagonal block (one dsyrk) and row chunks below it (one dgemm each); one thread factors its diagonal block as
+ * soon as that is updated, and each row chunk is solved as soon as both are done; meanwhile the other threads update the
+ * rest of the trailing matrix (columns nb2 on) by its own pieces, the largest first. The next step then starts with its
+ * column block done: the factorization of the diagonal block on one thread, the one part of a step that no other thread
+ * could share, overlaps the update. Which pieces and in which order every entry is updated depend on the sizes alone (the
+ * look-ahead is taken by the sizes, never by the thread count): the same bits at any thread count. */
+static int g_fs_la = 1;
+#define FD_STRIPS(NAME, T, POTRFK, TRSMK, SYRK, GEMM)                                               \
+static int NAME(T *A, int n, int ld, int par) {                                                     \
+    const T one = 1, mone = -1;                                                                      \
+    const int nb = FS_NB > 0 ? (FS_NB < 8 ? 8 : FS_NB) : n < FS_WIDE ? 128 : 256;                  \
+    int ready = 0;              /* (the column block at c0 is done: diagonal block factored, rows below solved) */ \
+    for (int c0 = 0; c0 < n; c0 += nb) {                                                             \
+        const int cb = n - c0 < nb ? n - c0 : nb;                                                    \
+        T *D = A + c0 + (size_t)c0 * ld;                                                             \
+        if (!ready && POTRFK(cb, D, ld)) return 1;                                                   \
+        const int m = n - c0 - cb;                                                                   \
+        if (m <= 0) break;                                                                           \
+        T *A21 = D + cb, *A22 = D + cb + (size_t)cb * ld;                                            \
+        /* the pieces of the step, by the rows left alone (BRISK_FSNS, BRISK_FSNR fix them): ns column strips, each cut by rows into nr */ \
+        const int ns = fs_ns(), nr = fs_nr(nb, m);                                                  \
+        const int team = par && (double)m * cb * ((double)cb + m) >= 8e6;   /* (a step's flops, by the sizes alone; at 4e6, the last step of order 256, two threads lost a tenth) */ \
+        if (!ready) {                                                                                \
+            int rc = ((m + ns * nr - 1) / (ns * nr) + 7) / 8 * 8; if (rc < 32) rc = 32;             \
+            const int nch = (m + rc - 1) / rc;                                                      \
+            _Pragma("omp parallel for schedule(dynamic, 1) if (team && nch > 1)")                   \
+            for (int i = 0; i < nch; i++) {                                                         \
+                const int r0 = i * rc, rr = m - r0 < rc ? m - r0 : rc;                              \
+                TRSMK(rr, cb, D, ld, A21 + r0, ld);                                                 \
+            }                                                                                       \
+        }                                                                                           \
+        ready = 0;                                                                                  \
+        int cut[FS_MAXS + 1], pc[FS_MAXS * (FS_MAXR + 1)][3], ord[FS_MAXS * (FS_MAXR + 1)];          \
+        const int nb2 = m < nb ? m : nb, m2 = m - nb2;                                              \
+        if (g_fs_la && m2 > 0 && (double)m * cb * ((double)cb + m) >= 8e6) {                         \
+            /* the next column block first (its diagonal block, then row chunks of the next step's solve), the rest by pieces */ \
+            const int ns2 = fs_ns(), nr2 = fs_nr(nb, m2);                                           \
+            int rc2 = ((m2 + ns2 * nr2 - 1) / (ns2 * nr2) + 7) / 8 * 8; if (rc2 < 32) rc2 = 32;     \
+            const int nch2 = (m2 + rc2 - 1) / rc2;                                                  \
+            const T *A21r = A21 + nb2; T *A22r = A22 + nb2 + (size_t)nb2 * ld, *L2 = A22;          \
+            const int npc = fs_pieces(m2, ns2, nr2, cut, pc, ord);                                  \
+            int bad = 0; char dtok = 0, tok[FS_MAXS * (FS_MAXR + 1)];                               \
+            (void)dtok; (void)tok;                                                                  \
+            _Pragma("omp parallel if (team)")                                                       \
+            _Pragma("omp single")                                                                   \
+            {   /* (the dependent tasks under one explicit task: the runtime frees its dependence table   \
+                 * when it ends; on the implicit task of the single its table outlived a failed solve,  \
+                 * 136-408 bytes, tools/alloc_fault_test.sh big_sdp, 9 December 2026) */                \
+              _Pragma("omp task shared(bad)")                                                       \
+              {                                                                                     \
+                _Pragma("omp task depend(out: dtok) shared(bad)")                                   \
+                {   SYRK("L", "N", &nb2, &cb, &mone, A21, &ld, &one, L2, &ld);                      \
+                    if (POTRFK(nb2, L2, ld)) bad = 1; }                                             \
+                for (int j = 0; j < nch2; j++) {                                                    \
+                    _Pragma("omp task depend(out: tok[j]) firstprivate(j)")                         \
+                    {   const int r0 = nb2 + j * rc2, rr = m - r0 < rc2 ? m - r0 : rc2;             \
+                        GEMM("N", "T", &rr, &nb2, &cb, &mone, A21 + r0, &ld, A21, &ld, &one, L2 + r0, &ld); } \
+                    _Pragma("omp task depend(in: tok[j], dtok) firstprivate(j) shared(bad)")        \
+                    {   const int r0 = nb2 + j * rc2, rr = m - r0 < rc2 ? m - r0 : rc2;             \
+                        if (!bad) TRSMK(rr, nb2, L2, ld, L2 + r0, ld); }                            \
+                }                                                                                   \
+                _Pragma("omp taskwait")                                                             \
+              }                                                                                     \
+                for (int a_ = 0; a_ < npc; a_++) {                                                  \
+                    _Pragma("omp task firstprivate(a_)")                                            \
+                    { const int a = ord[a_]; FS_PIECE(GEMM, SYRK, A21r, A22r, a); }                 \
+                }                                                                                   \
+            }                                                                                       \
+            if (bad) return 1;                                                                      \
+            ready = 1;                                                                              \
+            continue;                                                                               \
+        }                                                                                           \
+        const int npc = fs_pieces(m, ns, nr, cut, pc, ord);                                         \
+        _Pragma("omp parallel for schedule(dynamic, 1) if (team)")                                  \
+        for (int a_ = 0; a_ < npc; a_++) {                                                          \
+            const int a = ord[a_];                                                                  \
+            FS_PIECE(GEMM, SYRK, A21, A22, a);                                                      \
+        }                                                                                           \
+    }                                                                                                \
+    return 0;                                                                                        \
+}
+FD_STRIPS(fd_strips_d, double, sc_potrf, sc_trsm, BL(dsyrk_), BL(dgemm_))
+FD_STRIPS(fd_strips_s, float, sz_potrf, sz_trsm, sz_syrk, sz_gemm)
+static int g_fd_fixed = 0;
 /* 5.12: the task graph's tiles grow with the order: 128 x 512 below 4500, 192 x 1152 below
  * 11000, 256 x 1536 above (the inner dimension of the updates is the column block: 128 kept the
  * double updates at 150 GF/s where dgemm gives 215). They depend on n only: the same bits for any
@@ -3818,44 +4291,67 @@ static void fd_tiles(int n, int *nb, int *rb) {
     if (g_fd_fixed || n < 4500) { *nb = FB_NB; *rb = FD_RB; }
     else if (n < 11000) { *nb = 192; *rb = 1152; }
     else { *nb = 256; *rb = 1536; }
+    /* 8 December 2026: the task graph (FD_DAG) needs every column block inside one row group, i.e. the row group a
+     * multiple of the column block; test settings that are not (BRISK_FNB=48 or 96 with the row group 512) overlapped
+     * the diagonal block's solve with the next group's and broke the factorization at its first column */
+    if (*nb < 1) *nb = 1;
+    if (*rb % *nb) *rb += *nb - *rb % *nb;
 }
-int brisk_dpotrf(int n, double *A, int lda) {
+static int dpotrf_in(int n, double *A, int lda) {
     if (n <= 0) return 0;                      /* 4.25: m = 0 (LAPACK rejects lda = 0) */
     pd_env();
     int info = 0;
-    if (n < FB_DENSE_MIN) { BL(dpotrf_)("L", &n, A, &lda, &info); return info; }
+    const int fs_ = g_fs_on && n >= FS_MIN && n < FS_TOP;
+    if (n < FB_DENSE_MIN && !fs_) { BL(dpotrf_)("L", &n, A, &lda, &info); return info; }
     int nt = 1;
 #ifdef _OPENMP
     nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #endif
+    if (fs_) return fd_strips_d(A, n, lda, nt > 1);
     if (n < FD_PAR_MIN) return fpanel_tiled_ld(A, n, n, lda, 0);
-    if (g_fd_dag < 0) g_fd_dag = !ENV_ON("BRISK_FDNODAG");
     int fnb, frb; fd_tiles(n, &fnb, &frb);
-    if (nt <= 1) return g_fd_dag ? fd_dag_d(A, n, lda, fnb, frb) : fpanel_tiled_ld(A, n, n, lda, 0);   /* (the same tasks, in order: the same bits) */
+    if (nt <= 1) return fd_dag_d(A, n, lda, fnb, frb);   /* (the same tasks, in order: the same bits) */
     int bad = 0;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel
     #pragma omp single
-    bad = g_fd_dag ? fd_dag_d(A, n, lda, fnb, frb) : fpanel_tiled_ld(A, n, n, lda, 1);
+    bad = fd_dag_d(A, n, lda, fnb, frb);
+    if (brisk_par_failed(pm_)) schol_oom();     /* (8 December 2026, ISSUES 978: a failure in the region, raised on this thread) */
     return bad;
 }
-int brisk_spotrf(int n, float *A, int lda) {
+static int spotrf_in(int n, float *A, int lda) {
     if (n <= 0) return 0;
     pd_env();
     int info = 0;
-    if (n < FB_DENSE_MIN) { BL(spotrf_)("L", &n, A, &lda, &info); return info; }
+    const int fs_ = g_fs_on && n >= FS_MIN && n < FS_TOP;
+    if (n < FB_DENSE_MIN && !fs_) { SFTZ_IN; BL(spotrf_)("L", &n, A, &lda, &info); SFTZ_OUT; return info; }
     int nt = 1;
 #ifdef _OPENMP
     nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #endif
+    if (fs_) return fd_strips_s(A, n, lda, nt > 1);
     if (n < FD_PAR_MIN) return fpanel_tiled_s(A, n, n, lda, 0);
-    if (g_fd_dag < 0) g_fd_dag = !ENV_ON("BRISK_FDNODAG");
     int fnb, frb; fd_tiles(n, &fnb, &frb);
-    if (nt <= 1) return g_fd_dag ? fd_dag_s(A, n, lda, fnb, frb) : fpanel_tiled_s(A, n, n, lda, 0);   /* (the same tasks, in order: the same bits) */
+    if (nt <= 1) return fd_dag_s(A, n, lda, fnb, frb);   /* (the same tasks, in order: the same bits) */
     int bad = 0;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel
     #pragma omp single
-    bad = g_fd_dag ? fd_dag_s(A, n, lda, fnb, frb) : fpanel_tiled_s(A, n, n, lda, 1);
+    bad = fd_dag_s(A, n, lda, fnb, frb);
+    if (brisk_par_failed(pm_)) schol_oom();     /* (8 December 2026, ISSUES 978: a failure in the region, raised on this thread) */
     return bad;
+}
+/* (9 December 2026, a test: BRISK_FSLOG=1 prints the order, the precision and the time of every dense Cholesky to stderr) */
+static int g_fslog = -1;
+static void fslog(char p, int n, double t) {
+    if (g_fslog < 0) { const char *e = getenv("BRISK_FSLOG"); g_fslog = e && atoi(e) > 0; }
+    if (g_fslog && n >= 256) fprintf(stderr, "fslog %c %d %.4f %.1f\n", p, n, t, (double)n * n * n / 3e9 / (t > 0 ? t : 1e-9));
+}
+int brisk_dpotrf(int n, double *A, int lda) {
+    const double t0 = omp_get_wtime(); const int r = dpotrf_in(n, A, lda); fslog('d', n, omp_get_wtime() - t0); return r;
+}
+int brisk_spotrf(int n, float *A, int lda) {
+    const double t0 = omp_get_wtime(); const int r = spotrf_in(n, A, lda); fslog('s', n, omp_get_wtime() - t0); return r;
 }
 /* 18 October 2026: the Bunch-Kaufman factorization A = L D L' (lower) of LAPACK's dsytrf with its trailing updates
  * on the threads. dsytrf runs on one core here (OpenBLAS is single-threaded in BRISK, and its own threads would
@@ -3982,7 +4478,7 @@ int brisk_dsytrf(int n, double *A, int lda, int *ipiv) {
     nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #endif
     if (nb >= n) { int info = 0; BL(dsytf2_)("L", &n, A, &lda, ipiv, &info); return info; }
-    double *W = malloc(sizeof(double) * (size_t)n * nb);
+    double *W = brisk_try_malloc(sizeof(double) * (size_t)n * nb);
     if (!W) { int info = 0; BL(dsytf2_)("L", &n, A, &lda, ipiv, &info); return info; }
     int info = 0, k = 1;
     const double tsy = omp_get_wtime(); g_sy_t[1] = 0;
@@ -4051,17 +4547,19 @@ void brisk_dsytrs1(int n, const double *A, int lda, const int *ipiv, const doubl
  * OpenBLAS's level-2 solves run on one core (m = 6264: about 19 ms per pair). Here each sweep
  * goes over panels of FB_NB columns; the rows below a panel go in fixed chunks of PS_RB, summed
  * in chunk order: the same bits for any thread count (6 threads: 5.6 ms). Below 2 FB_DENSE_MIN
- * the two level-2 solves (BRISK_TRSV=1: always). Measured on a 4-core host
+ * the two level-2 solves. Measured on a 4-core host
  * (bench/threads_5.11/potrs_bench.c): 0.4-0.56 times the two trsv at four threads from n = 3,000,
  * 1.0-1.2 times on one thread; in the solver 2 % less time per iteration at four threads,
  * nothing measurable on one (REPORT_5.11 section 3). */
 #define PS_RB 256
 #define BRISK_POTRS1(NAME, T, TRSV, GEMV)                                                     \
 void NAME(int n, const T *L, int lda, T *x) {                                               \
-    if (n < 2 * FB_DENSE_MIN || ENV_ON("BRISK_TRSV")) {                                     \
+    if (n < 2 * FB_DENSE_MIN) {                                                             \
         TRSV("L", "N", "N", &n, L, &lda, x, &IONE); TRSV("L", "T", "N", &n, L, &lda, x, &IONE); return; } \
     const T one = 1, mone = -1, zero = 0;                                                   \
-    T *wk = malloc(sizeof(T) * (size_t)((n + PS_RB - 1) / PS_RB) * FB_NB);                  \
+    T *wk = brisk_try_malloc(sizeof(T) * (size_t)((n + PS_RB - 1) / PS_RB) * FB_NB);                  \
+    if (!wk) {   /* (8 December 2026, ISSUES 978: not checked before; the LAPACK solves instead, other bits) */ \
+        TRSV("L", "N", "N", &n, L, &lda, x, &IONE); TRSV("L", "T", "N", &n, L, &lda, x, &IONE); return; } \
     _Pragma("omp parallel if (!omp_in_parallel())")                                         \
     {                                                                                       \
         for (int j = 0; j < n; j += FB_NB) {                                                \
@@ -4098,9 +4596,10 @@ static void dtrsv1_d(int trans, const char *dg, int n, const double *L, int lda,
 void brisk_dtrsv1(int trans, int n, const double *L, int lda, double *x) { dtrsv1_d(trans, "N", n, L, lda, x); }
 /* (dg "U": L with a unit diagonal, the solves of brisk_dsytrs1) */
 static void dtrsv1_d(int trans, const char *dg, int n, const double *L, int lda, double *x) {
-    if (n < 2 * FB_DENSE_MIN || ENV_ON("BRISK_TRSV")) { BL(dtrsv_)("L", trans ? "T" : "N", dg, &n, L, &lda, x, &IONE); return; }
+    if (n < 2 * FB_DENSE_MIN) { BL(dtrsv_)("L", trans ? "T" : "N", dg, &n, L, &lda, x, &IONE); return; }
     const double one = 1, mone = -1, zero = 0;
     double *wk = trans ? malloc(sizeof(double) * (size_t)((n + PS_RB - 1) / PS_RB) * FB_NB) : NULL;
+    if (trans && !wk) { BL(dtrsv_)("L", "T", dg, &n, L, &lda, x, &IONE); return; }   /* (8 December 2026, ISSUES 978: not checked before; the LAPACK solve instead, other bits) */
     /* 5.12: the same panels inside a parallel region, on one thread there (it fell back to
      * dtrsv: other bits than at the top level) */
     #pragma omp parallel if (!omp_in_parallel())
@@ -4141,10 +4640,13 @@ void NAME(int n, int k, const T *L, int lda, T *X, int ldx) {                   
     if (k <= 0) return;                                                                     \
     if (k == 1) { POTRS1(n, L, lda, X); return; }                                           \
     const T one = 1, mone = -1, zero = 0;                                                   \
-    if (n < 2 * FB_DENSE_MIN || ENV_ON("BRISK_TRSV")) {                                     \
+    if (n < 2 * FB_DENSE_MIN) {                                                             \
         TRSM("L", "L", "N", "N", &n, &k, &one, L, &lda, X, &ldx);                           \
         TRSM("L", "L", "T", "N", &n, &k, &one, L, &lda, X, &ldx); return; }                 \
-    T *wk = malloc(sizeof(T) * (size_t)((n + PS_RB - 1) / PS_RB) * FB_NB * k);              \
+    T *wk = brisk_try_malloc(sizeof(T) * (size_t)((n + PS_RB - 1) / PS_RB) * FB_NB * k);              \
+    if (!wk) {   /* (8 December 2026, ISSUES 978: not checked before; the LAPACK solves instead, other bits) */ \
+        TRSM("L", "L", "N", "N", &n, &k, &one, L, &lda, X, &ldx);                           \
+        TRSM("L", "L", "T", "N", &n, &k, &one, L, &lda, X, &ldx); return; }                 \
     _Pragma("omp parallel if (!omp_in_parallel())")                                         \
     {                                                                                       \
         for (int j = 0; j < n; j += FB_NB) {                                                \
@@ -4188,7 +4690,7 @@ BRISK_POTRSK(brisk_spotrsk, float, BL(strsm_), BL(sgemm_), brisk_spotrs1)
  * agree to 3e-15 relative. A: the factor in the lower triangle on entry, the full inverse on
  * exit. Returns LAPACK's info (from dpotri below the threshold). */
 int brisk_dpotri_full(int n, double *A, int lda) {
-    if (n < 768 || lda != n || ENV_ON("BRISK_POTRI")) {
+    if (n < 768 || lda != n) {
         int info;
         BL(dpotri_)("L", &n, A, &lda, &info);
         if (info == 0) for (int j = 0; j < n; j++) for (int i = j + 1; i < n; i++) A[j + (size_t)i * lda] = A[i + (size_t)j * lda];
@@ -4202,9 +4704,9 @@ int brisk_dpotri_full(int n, double *A, int lda) {
     static _Thread_local double *Ws = NULL; static _Thread_local size_t wn = 0;   /* (per thread: two solves outside any parallel region on two threads, ISSUES 454) */
     const int inner = omp_in_parallel();
     double *W;
-    if (inner) { W = malloc(sizeof(double) * (size_t)n * n); if (!W) { int info; BL(dpotri_)("L", &n, A, &lda, &info); return info; } }
+    if (inner) { W = brisk_try_malloc(sizeof(double) * (size_t)n * n); if (!W) { int info; BL(dpotri_)("L", &n, A, &lda, &info); return info; } }
     else {
-        if ((size_t)n * n > wn) { free(Ws); wn = (size_t)n * n; Ws = malloc(sizeof(double) * wn); if (!Ws) { wn = 0; int info; BL(dpotri_)("L", &n, A, &lda, &info); return info; } }
+        if ((size_t)n * n > wn) { free(Ws); Ws = NULL; wn = 0; Ws = brisk_try_malloc(sizeof(double) * ((size_t)n * n)); brisk_persist(Ws); wn = (size_t)n * n; if (!Ws) { wn = 0; int info; BL(dpotri_)("L", &n, A, &lda, &info); return info; } }
         W = Ws;
     }
     const double one = 1.0;
@@ -4331,12 +4833,13 @@ int brisk_dsytrd_low(int n, double *A, int lda, double *d, double *e, double *ta
         int lwork = -1; double wq;
         BL(dsytrd_)("L", &n, A, &lda, d, e, tau, &wq, &lwork, &info);
         lwork = (int)wq + 1;
-        double *work = malloc(sizeof(double) * (size_t)lwork);
-        BL(dsytrd_)("L", &n, A, &lda, d, e, tau, work, &lwork, &info);
+        double *work = brisk_try_malloc(sizeof(double) * (size_t)lwork), w1_;
+        double *wuse = work ? work : &w1_; if (!work) lwork = 1;   /* (8 December 2026, ISSUES 978: not checked before; LAPACK's unblocked reduction then, other bits) */
+        BL(dsytrd_)("L", &n, A, &lda, d, e, tau, wuse, &lwork, &info);
         free(work);
         return info;
     }
-    double *W = malloc(sizeof(double) * (size_t)n * TRD_NB), *buf = malloc(sizeof(double) * (size_t)n * TRD_PMAX);
+    double *W = brisk_try_malloc(sizeof(double) * (size_t)n * TRD_NB), *buf = brisk_try_malloc(sizeof(double) * (size_t)n * TRD_PMAX);
     if (!W || !buf) { free(W); free(buf); return -1; }
     int iend = 0;
     #pragma omp parallel if (!omp_in_parallel())
@@ -4456,7 +4959,6 @@ static void mkl_single(void) {
         if (mkl_sym2("MKL_Set_Num_Threads_Local", "mkl_serv_set_num_threads_local", &f)) mkl_set_local = (int (*)(int))f;
         mkl_looked = 1;
     }
-    if (getenv("BRISK_NTDBG")) printf("   [threads: MKL's per-thread setting %s%s]\n", mkl_set_local ? "found" : "not found", mkl_unrepro ? "; its reproducible mode is off and could not be set" : "");
     if (!mkl_set_local) return;
     const int prev = mkl_set_local(1);
     if (mkl_host < 0) mkl_host = prev;
@@ -4510,10 +5012,18 @@ static void pd_env(void) {
     if (!__atomic_load_n(&done, __ATOMIC_RELAXED)) {
         const char *e;
         if ((e = getenv("BRISK_PDRB"))) PD_RB = atoi(e);
+        if ((e = getenv("BRISK_SPOTRFFTZ"))) g_sftz = atoi(e);      /* (0: off; 2: subnormal operands read as zero as well) */
         if ((e = getenv("BRISK_PDCB"))) { PD_CB = atoi(e); pd_cb_fixed = 1; }
         if ((e = getenv("BRISK_FNB"))) { FB_NB = atoi(e); g_fd_fixed = 1; }
         if ((e = getenv("BRISK_FDRB"))) { FD_RB = atoi(e); g_fd_fixed = 1; }
         if ((e = getenv("BRISK_FDPARMIN"))) FD_PAR_MIN = atoi(e);
+        if ((e = getenv("BRISK_DENSECHOL"))) g_fs_on = atoi(e) > 0;      /* (the dense Cholesky by column strips below FS_TOP, on by default since 9 December 2026; 0 the task graph everywhere) */
+        if ((e = getenv("BRISK_FSTOP")) && atoi(e) >= 1) FS_TOP = atoi(e);
+        if ((e = getenv("BRISK_FSLA"))) g_fs_la = atoi(e) > 0;   /* (the strips' look-ahead: 0 off, a test) */
+        if ((e = getenv("BRISK_FSNB")) && atoi(e) >= 8) FS_NB = atoi(e);
+        if ((e = getenv("BRISK_FSNS")) && atoi(e) >= 1) FS_NS = atoi(e);
+        if ((e = getenv("BRISK_FSNR")) && atoi(e) >= 1) FS_NR = atoi(e);
+        if ((e = getenv("BRISK_FSMIN")) && atoi(e) >= 1) FS_MIN = atoi(e);
         __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
     }
 }
@@ -4529,7 +5039,7 @@ static void pd_env(void) {
  * for three tiles). Two extra products per size and thread count; above 256 MB of result no
  * check (the reference). Side "R" products are cut in row tiles of PD_CB (512) since 5.12: with tiles of
  * PD_RB (2048) a product of order below 2048 was one tile, on one thread (maxG32: half of the
- * solve). BRISK_PDFIXED=1: always the reference; BRISK_PDDBG=1: the verdicts. */
+ * solve). BRISK_PDDBG=1: the verdicts. */
 /* 5.12: below 1024 columns the column tiles are 128 wide (were 512: a product of order 462 was one
  * tile, on one thread; bench/dense_5.12/trsm_blocked.txt). By the size only: the same bits for
  * any thread count. */
@@ -4610,8 +5120,8 @@ static int pd_verify(int symm, const char *a, const char *b, int m, int n, const
     const int k = symm ? (left ? m : n) : *k_;
     const size_t la = (size_t)lda * (symm ? k : (tA ? m : k)), lb = (size_t)ldb * (symm ? n : (tB ? k : n)), lc = (size_t)ldc * n;
     const size_t oa = (uintptr_t)pA % 64, ob = (uintptr_t)pB % 64, oc = (uintptr_t)pC % 64;
-    char *bA = malloc(sizeof(double) * la + 128), *bB = malloc(sizeof(double) * lb + 128);
-    char *bC = malloc(sizeof(double) * lc + 128), *bD = malloc(sizeof(double) * lc + 128);
+    char *bA = brisk_try_malloc(sizeof(double) * la + 128), *bB = brisk_try_malloc(sizeof(double) * lb + 128);
+    char *bC = brisk_try_malloc(sizeof(double) * lc + 128), *bD = brisk_try_malloc(sizeof(double) * lc + 128);
     if (!bA || !bB || !bC || !bD) { free(bA); free(bB); free(bC); free(bD); return 0; }
     double *A = (double *)(bA + (64 - (uintptr_t)bA % 64) % 64 + oa), *B = (double *)(bB + (64 - (uintptr_t)bB % 64) % 64 + ob);
     double *C1 = (double *)(bC + (64 - (uintptr_t)bC % 64) % 64 + oc), *C2 = (double *)(bD + (64 - (uintptr_t)bD % 64) % 64 + oc);
@@ -4631,15 +5141,15 @@ static int pd_verify(int symm, const char *a, const char *b, int m, int n, const
  * size and thread count, else the reference tiles */
 static void pd_run(int symm, const char *a, const char *b, int m, int n, const int *k_, const double *alpha, const double *A, const int *lda_,
                    const double *B, int ldb, const double *beta, double *C, int ldc) {
-    static int fixed = -1, dbg = -1;
-    if (fixed < 0) { fixed = getenv("BRISK_PDFIXED") != NULL; dbg = getenv("BRISK_PDDBG") != NULL; }
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("BRISK_PDDBG") != NULL;
     int T = 1;
 #ifdef _OPENMP
     T = omp_in_parallel() ? 0 : omp_get_max_threads();       /* inside a region: the reference, serially */
 #endif
     const int kind = (symm ? 8 : 0) + 2 * (a[0] == 'T' || a[0] == 't' || a[0] == 'R' || a[0] == 'r') + (b[0] == 'T' || b[0] == 't' || b[0] == 'U' || b[0] == 'u');
     const int k = symm ? 0 : *k_;
-    int v = (fixed || T == 0) ? 0 : pd_lookup(kind, m, n, k, T);
+    int v = T == 0 ? 0 : pd_lookup(kind, m, n, k, T);
     if (v < 0) {
         if (pd_nver >= PD_NV || (double)ldc * n * 8.0 > 256e6) v = 0;
         else {
@@ -4658,14 +5168,12 @@ void pdgemm(const char *ta, const char *tb, const int *m_, const int *n_, const 
             const double *A, const int *lda_, const double *B, const int *ldb_, const double *beta, double *C, const int *ldc_) {
     const int m = *m_, n = *n_, k = *k_;
     pd_env();
-    if ((double)m * n * k < PD_MIN || getenv_cached_pd()) {
+    if ((double)m * n * k < PD_MIN) {
         /* 27 October 2026: a small A'B ("T", "N") takes OpenBLAS's general path, which allocates its buffers under one lock
          * for all threads: 0.10 us a call on one thread and 1.7-1.8 us from four, against 0.03-0.05 for "NN", "NT" and
          * "TT", which its small-matrix kernels serve (orders 3-5). The NT scaling of 50,000 blocks of order 2-5 (tiny_lmi,
          * SDP) waited at that lock. A' is copied into a buffer on the stack and the product made as "NN" */
-        static int tn_env = -1;
-        if (tn_env < 0) { const char *e = getenv("BRISK_PDTN"); tn_env = !(e && atoi(e) == 0); }
-        if (tn_env && (ta[0] == 'T' || ta[0] == 't' || ta[0] == 'C' || ta[0] == 'c') && (tb[0] == 'N' || tb[0] == 'n')
+        if ((ta[0] == 'T' || ta[0] == 't' || ta[0] == 'C' || ta[0] == 'c') && (tb[0] == 'N' || tb[0] == 'n')
             && m > 0 && k > 0 && m * k <= 1024) {
             double At[1024];
             const int lda = *lda_;
@@ -4683,7 +5191,7 @@ void pdsymm(const char *side, const char *uplo, const int *m_, const int *n_, co
     const int m = *m_, n = *n_;
     const int left = side[0] == 'L' || side[0] == 'l', k = left ? m : n;
     pd_env();
-    if ((double)m * n * k < PD_MIN || getenv_cached_pd()) { BL(dsymm_)(side, uplo, m_, n_, alpha, A, lda_, B, ldb_, beta, C, ldc_); return; }
+    if ((double)m * n * k < PD_MIN) { BL(dsymm_)(side, uplo, m_, n_, alpha, A, lda_, B, ldb_, beta, C, ldc_); return; }
     pd_run(1, side, uplo, m, n, NULL, alpha, A, lda_, B, *ldb_, beta, C, *ldc_);
 }
 /* 5.12: triangular solves and products with many right-hand sides on the threads. The
@@ -4696,9 +5204,8 @@ void pdsymm(const char *side, const char *uplo, const int *m_, const int *n_, co
 /* 5.12: one panel by blocks of PT_NB: the triangle's diagonal blocks by dtrsm / dtrmm, the rest by
  * dgemm updates (L lower, non-unit). OpenBLAS's dtrsm on these shapes (order 462-792, 128 columns)
  * ran at 12-20 GF/s on one core, the blocked form at 25-34 (bench/dense_5.12/trsm_blocked.txt);
- * the blocks are fixed, so the bits do not depend on the thread count. BRISK_PTBLK0=1: dtrsm. */
+ * the blocks are fixed, so the bits do not depend on the thread count. */
 #define PT_NB 64
-static int g_ptblk = -1;
 static void pt_blocked(int solve, int left, int tr, int m, int n, double alpha, const double *L, int ldl, double *B, int ldb) {
     const double one = 1.0, mone = -1.0;
     const int k = left ? m : n, nbk = (k + PT_NB - 1) / PT_NB;
@@ -4739,7 +5246,7 @@ static void pdtri(int solve, const char *side, const char *uplo, const char *ta,
                   const double *alpha, const double *A, const int *lda_, double *B, const int *ldb_) {
     const int m = *m_, n = *n_, left = side[0] == 'L' || side[0] == 'l', k = left ? m : n;
     pd_env();
-    if ((double)m * n * k < PD_MIN || getenv_cached_pd() || (left ? n : m) <= PT_W) {
+    if ((double)m * n * k < PD_MIN || (left ? n : m) <= PT_W) {
         if (solve) BL(dtrsm_)(side, uplo, ta, diag, m_, n_, alpha, A, lda_, B, ldb_);
         else BL(dtrmm_)(side, uplo, ta, diag, m_, n_, alpha, A, lda_, B, ldb_);
         return;
@@ -4749,8 +5256,7 @@ static void pdtri(int solve, const char *side, const char *uplo, const char *ta,
 #ifdef _OPENMP
     nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #endif
-    if (g_ptblk < 0) g_ptblk = !ENV_ON("BRISK_PTBLK0");
-    const int blk = g_ptblk && (uplo[0] == 'L' || uplo[0] == 'l') && (diag[0] == 'N' || diag[0] == 'n') && k > 2 * PT_NB;
+    const int blk = (uplo[0] == 'L' || uplo[0] == 'l') && (diag[0] == 'N' || diag[0] == 'n') && k > 2 * PT_NB;
     #pragma omp parallel for schedule(dynamic, 1) if (nt > 1)
     for (int p = 0; p < np; p++) {
         const int r0 = p * PT_W, w = ((left ? n : m) - r0) < PT_W ? ((left ? n : m) - r0) : PT_W;
@@ -4789,86 +5295,6 @@ static int g_ftile_lp = -1;     /* (18 October 2026, LP/SOCP: the tiles of the L
                                  * 264: the LP's nodes are few and large (set covering 8,000 rows: factorizations 29 ->
                                  * 24 s against 132; min-cost flow 110,000 arcs: 107 -> 81 s; 396 no better). The LP's
                                  * rule comes first; the width rule above is for the other factorizations) */
-/* (8 November 2026, BRISK_LPTILESRC=1; off by default) the sources of each tile of node k, for the tile task graph below.
- * Without it every tile's update task searches every source of the node for its rows and columns in the tile: a root of
- * nrt x nct tiles fed by s sources costs about nrt nct s / 2 visits of two to four binary searches each, most of them for a
- * source that does not touch the tile (savsched1, LP: a dense root of 1,883 columns in 36 tiles, 64,270 sources, 2.3 million
- * visits of which 0.97 million touch their tile; the searches took about half of the root's update time). Here each
- * source's rows are walked once against the tile boundaries r0 (its row breakpoints lb[t], the first row at or below r0[t];
- * its columns are its first a rows, so the column breakpoints are the same ones capped at a), and each tile gets the list
- * (u, q0, q1, cc0, cc1) of the sources that touch it, in the order of the sources: the very values the searches find, so
- * every update and its order is the same (the same bits). The lists depend on the structure only and are kept with the
- * factor (S->tsrc[k]): block = { nvis, the offsets of the nrt x nct tiles (nrt nct + 1), the visits (5 ints each) }; a
- * node whose lists would exceed a quarter of the factor's storage gets nvis = -1 and keeps the searches.
- * (BRISK_LPTILESRC=2, rows) the lists per row of tiles instead (nrt lists): one update task per row of tiles, each source
- * one product over all its columns in the row (the SOCP developer's whole rows of tiles, 8 November 2026): fewer and larger
- * products. Each entry receives the same sources in the same order, but the library's product of a wider block may round
- * an entry differently: the results differ from the tiles' in the last bits (the same at any thread count) */
-static int *fdag_tile_sources(SChol *S, int k, const int *r0, int nrt, int nct, int *relind, int rows) {
-    const int nr = S->pnr[k];
-    const int *rw = S->prow + S->prp[k];
-    for (int q = 0; q < nr; q++) relind[rw[q]] = q;
-    const int ntl = rows ? nrt : nrt * nct, ua = S->ul_ptr[k], ub = S->ul_ptr[k + 1];
-    long *cnt = calloc((size_t)ntl + 1, sizeof(long));
-    int *lb = malloc(sizeof(int) * (size_t)(nrt + 2));
-    if (!cnt || !lb) { free(cnt); free(lb); return NULL; }
-    for (int pass = 0; pass < 2; pass++) {
-        int *blk = NULL, *vis = NULL; long *pos = NULL;
-        if (pass == 1) {
-            long tot = 0; for (int t = 0; t < ntl; t++) tot += cnt[t];
-            if (tot * 5.0 * sizeof(int) > 0.25 * sizeof(double) * (double)S->pansz || tot > 400000000L) {
-                free(cnt); free(lb); int *b = malloc(sizeof(int)); if (b) b[0] = -1; return b;
-            }
-            blk = malloc(sizeof(int) * ((size_t)ntl + 2 + 5 * (size_t)tot));
-            pos = malloc(sizeof(long) * ((size_t)ntl + 1));
-            if (!blk || !pos) { free(blk); free(pos); free(cnt); free(lb); return NULL; }
-            blk[0] = (int)tot; blk[1] = 0;
-            for (int t = 0; t < ntl; t++) blk[t + 2] = blk[t + 1] + (int)cnt[t];
-            for (int t = 0; t < ntl; t++) pos[t] = blk[t + 1];
-            vis = blk + ntl + 2;
-        }
-        for (int u = ua; u < ub; u++) {
-            const int j = S->ul_j[u], p = S->ul_p[u], a = S->ul_a[u];
-            const int tot = S->pnr[j] - p;
-            const int *rwj = S->prow + S->prp[j] + p;
-            if (tot <= 0 || a <= 0) continue;
-            /* the tiles of the first and last rows */
-            const int rf = relind[rwj[0]], rl = relind[rwj[tot - 1]];
-            int tf = 0; while (r0[tf + 1] <= rf) tf++;
-            int tl = tf; while (r0[tl + 1] <= rl) tl++;
-            /* lb[t - tf] for t = tf .. tl + 1: the first row q with relind[rwj[q]] >= r0[t] */
-            { int q = 0; for (int t = tf; t <= tl + 1; t++) { while (q < tot && relind[rwj[q]] < r0[t]) q++; lb[t - tf] = q; } }
-            if (rows) {
-                /* (BRISK_LPTILESRC=2) whole rows of tiles: row tile it, the source's columns left of its end (all of them
-                 * below the node's own columns), as fnode_upd_r's searches for C0 = 0 find them */
-                for (int it = tf; it <= tl; it++) {
-                    const int q0 = lb[it - tf], q1 = lb[it + 1 - tf];
-                    if (q1 <= q0) continue;
-                    const int ct = it < nct ? it : nct - 1, cc1 = lb[ct + 1 - tf] < a ? lb[ct + 1 - tf] : a;
-                    if (cc1 <= 0) continue;
-                    if (pass == 0) cnt[it]++;
-                    else { int *e = vis + 5 * pos[it]++; e[0] = u; e[1] = q0; e[2] = q1; e[3] = 0; e[4] = cc1; }
-                }
-                continue;
-            }
-            for (int jt = tf; jt <= tl && jt < nct; jt++) {
-                const int cc0 = lb[jt - tf] < a ? lb[jt - tf] : a, cc1 = lb[jt + 1 - tf] < a ? lb[jt + 1 - tf] : a;
-                if (cc1 <= cc0) continue;
-                for (int it = jt; it <= tl; it++) {
-                    const int q0 = lb[it - tf], q1 = lb[it + 1 - tf];
-                    if (q1 <= q0) continue;
-                    const int q0c = q0 > cc0 ? q0 : cc0;
-                    if (q1 - q0c <= 0) continue;
-                    const int t = it * nct + jt;
-                    if (pass == 0) cnt[t]++;
-                    else { int *e = vis + 5 * pos[t]++; e[0] = u; e[1] = q0; e[2] = q1; e[3] = cc0; e[4] = cc1; }
-                }
-            }
-        }
-        if (pass == 1) { free(pos); free(cnt); free(lb); return blk; }
-    }
-    return NULL;
-}
 static int fnode_dag(SChol *S, int k, int par) {
     if (fstop_now(S)) return 1;
     if (g_ftilew < 0) { const char *e = getenv("BRISK_FTILEW"); g_ftilew = e ? atoi(e) : 3; }
@@ -4885,65 +5311,49 @@ static int fnode_dag(SChol *S, int k, int par) {
     static int g_ftilew_lp = -1; if (g_ftilew_lp < 0) { const char *e = getenv("BRISK_LPFTILEW"); g_ftilew_lp = e ? atoi(e) : 6; }
     const int nb = S->tinydag && g_ftile_lp > 0 ? (g_ftilew_lp > 0 && w >= g_ftilew_lp * 2 * g_ftile_lp ? 2 * g_ftile_lp : g_ftile_lp) : g_ftilew > 0 && w >= g_ftilew * 2 * g_ftile ? 2 * g_ftile : g_ftile;
     double *Pk = S->pan + S->pbase[k];
-    const int nct = (w + nb - 1) / nb, nrt = nct + (nr - w + nb - 1) / nb;
-    int *r0 = malloc(sizeof(int) * (size_t)(nrt + 1));
-    for (int i = 0; i < nct; i++) r0[i] = i * nb;
+    /* (25 November 2026) a node whose columns are the positive ones and then the negative ones (schol_set_snmix): the
+     * tiles of each run apart, so that a tile has one sign. A negative tile: its diagonal block negated and factorized
+     * (-D = L L'), its rows below negated and solved (the true L, as the panel factorization of such a node keeps it), and
+     * its updates of the later tiles added instead of subtracted (C_ij -= A_ic s_c A_jc'). w1 = w: the node of one sign,
+     * tiles and arithmetic as before */
+    int w1 = w; if (S->sgn) { w1 = 0; while (w1 < w && S->sgn[S->ss[k] + w1] > 0) w1++; }
+    const int nct1 = (w1 + nb - 1) / nb, nct = nct1 + (w - w1 + nb - 1) / nb, nrt = nct + (nr - w + nb - 1) / nb;
+    int *r0 = brisk_try_malloc(sizeof(int) * (size_t)(nrt + 1));
+    if (!r0) { fprintf(stderr, "brisk: out of memory\n"); schol_oom(); S->stopped = 1; return 1; }   /* (8 December 2026, ISSUES 978: was not checked) */
+    for (int i = 0; i < nct1; i++) r0[i] = i * nb;
+    for (int i = nct1; i < nct; i++) r0[i] = w1 + (i - nct1) * nb;
     for (int i = nct; i < nrt; i++) r0[i] = w + (i - nct) * nb;
     r0[nrt] = nr;
     int bad = 0;
-    /* (BRISK_LPTILESRC=1, the LP method's graph only) each tile's sources listed once per factor structure; =2: by rows of
-     * tiles, one update task per row (fdag_tile_sources) */
-    static int g_lptilesrc = -1; if (g_lptilesrc < 0) { const char *e = getenv("BRISK_LPTILESRC"); g_lptilesrc = e ? atoi(e) : 0; }
-    const int *tsb = NULL;
-    if (g_lptilesrc > 0 && S->tinydag) {
-        if (!S->tsrc) {
-            #pragma omp critical(brisk_tsrc)
-            if (!S->tsrc) S->tsrc = calloc((size_t)S->ns, sizeof(int *));
-        }
-        if (S->tsrc) {
-            if (!S->tsrc[k]) S->tsrc[k] = fdag_tile_sources(S, k, r0, nrt, nct, fscr_get(S)->relind, g_lptilesrc == 2);
-            if (S->tsrc[k] && S->tsrc[k][0] >= 0) tsb = S->tsrc[k];
-        }
-    }
     #define FT(i, j) (Pk + (size_t)r0[j] * nr + r0[i])
-    if (tsb && g_lptilesrc == 2) {
-        /* (BRISK_LPTILESRC=2) one update task per row of tiles, the longest rows first; the row's other tiles are released by
-         * empty tasks (the panel's tasks wait on each tile) */
-        for (int i = nrt - 1; i >= 0; i--) {
-            double *Ci0 = FT(i, 0);
-            (void)Ci0;                                   /* (read by the depend clauses only) */
-            const int R0 = r0[i], R1 = r0[i + 1], C1 = i < nct ? r0[i + 1] : w;
-            #pragma omp task if(par) depend(out: Ci0[0]) firstprivate(R0, R1, C1, i)
-            fnode_upd_v(S, k, R0, R1, 0, C1, fscr_get(S), 0, 0, S->pan + S->pbase[k], tsb + nrt + 2 + 5 * (size_t)tsb[i + 1], tsb[i + 2] - tsb[i + 1]);
-            const int jm = i < nct ? i : nct - 1;
-            for (int j = 1; j <= jm; j++) {
-                double *Cij = FT(i, j);
-                (void)Cij;
-                #pragma omp task if(par) depend(in: Ci0[0]) depend(out: Cij[0])
-                { }
-            }
-        }
-    } else
     for (int j = 0; j < nct; j++)
         for (int i = j; i < nrt; i++) {
             double *Cij = FT(i, j);
             const int R0 = r0[i], R1 = r0[i + 1], C0 = r0[j], C1 = r0[j + 1];
             (void)Cij;                                   /* (read by the depend clause only) */
             #pragma omp task if(par) depend(out: Cij[0]) firstprivate(R0, R1, C0, C1)
-            if (tsb) { const int t_ = i * nct + j; fnode_upd_v(S, k, R0, R1, C0, C1, fscr_get(S), 0, 0, S->pan + S->pbase[k], tsb + nrt * nct + 2 + 5 * (size_t)tsb[t_ + 1], tsb[t_ + 2] - tsb[t_ + 1]); }
-            else fnode_upd(S, k, R0, R1, C0, C1, fscr_get(S));
+            fnode_upd(S, k, R0, R1, C0, C1, fscr_get(S));
         }
     for (int c = 0; c < nct; c++) {
         double *D = FT(c, c);
         const int cb = r0[c + 1] - r0[c];
+        const int tneg = c >= nct1;
+        if (tneg) {
+            #pragma omp task if(par) depend(inout: D[0]) firstprivate(D, cb) shared(bad)
+            { for (int q = 0; q < cb; q++) { double *col = D + (size_t)q * nr; for (int r = q; r < cb; r++) col[r] = -col[r]; }
+              FScr *sc_ = fscr_get(S);
+              if (panel_potrf_dyn(S, D, nr, cb, &sc_->sw, &sc_->swcap)) {
+                #pragma omp atomic write
+                bad = 1; } }
+        } else
         if (S->tinypiv > 0) {
-            /* (the LP's tiny-pivot rule, as chol_tiny_blocked: a pivot below 10 tinypiv of its original diagonal becomes
+            /* (the LP's tiny-pivot rule, as chol_tiny_blocked_f: a pivot below 10 tinypiv of its original diagonal becomes
              * 1e128 and its column of L is zero; the original diagonal of the tile from pmat) */
             const int ip0 = S->pan == S->pmat;          /* (in place: the saved diagonals) */
             const double *D0 = ip0 ? S->dg0 + S->ss[k] + r0[c] : S->pmat + S->pbase[k] + (size_t)r0[c] * nr + r0[c];
             const int d0s = ip0 ? 1 : nr + 1;
             #pragma omp task if(par) depend(inout: D[0]) firstprivate(D, D0, cb, d0s)
-            { const int nt = chol_tiny_blocked_f(cb, cb, D, nr, D0, d0s, 10.0 * S->tinypiv, S->tflag ? S->tflag + S->ss[k] + r0[c] : NULL, S->tinyreg, S->tinyfloor);
+            { const int nt = chol_tiny_blocked_f(cb, cb, D, nr, D0, d0s, tinywf_(S) * S->tinypiv, S->tflag ? S->tflag + S->ss[k] + r0[c] : NULL, S->tinyreg, S->tinyfloor);
               if (nt) {
                 #pragma omp atomic
                 S->ntiny += nt; } }
@@ -4956,9 +5366,11 @@ static int fnode_dag(SChol *S, int k, int par) {
         for (int i = c + 1; i < nrt; i++) {
             double *Ti = FT(i, c);
             const int rr = r0[i + 1] - r0[i];
-            #pragma omp task if(par) depend(in: D[0]) depend(inout: Ti[0]) firstprivate(D, Ti, rr, cb)
-            if (!fstop_now(S)) { const double t0 = g_ftime > 0 ? omp_get_wtime() : 0; sc_trsm(rr, cb, D, nr, Ti, nr);
-              if (S->tinypiv > 0) for (int q = 0; q < cb; q++) if (D[(size_t)q * nr + q] >= 1e63) { double *col = Ti + (size_t)q * nr; for (int r = 0; r < rr; r++) col[r] = 0; }
+            #pragma omp task if(par) depend(in: D[0]) depend(inout: Ti[0]) firstprivate(D, Ti, rr, cb, tneg)
+            if (!fstop_now(S)) { const double t0 = g_ftime > 0 ? omp_get_wtime() : 0;
+              if (tneg) for (int q = 0; q < cb; q++) { double *col = Ti + (size_t)q * nr; for (int r = 0; r < rr; r++) col[r] = -col[r]; }
+              sc_trsm(rr, cb, D, nr, Ti, nr);
+              if (S->tinypiv > 0 && !tneg) for (int q = 0; q < cb; q++) if (D[(size_t)q * nr + q] >= 1e63) { double *col = Ti + (size_t)q * nr; for (int r = 0; r < rr; r++) col[r] = 0; }
               if (g_ftime > 0) { const double t1 = omp_get_wtime();
                 #pragma omp atomic
                 g_ftd[0] += t1 - t0; } }
@@ -4970,11 +5382,11 @@ static int fnode_dag(SChol *S, int k, int par) {
                 double *Aic = FT(i, c), *Cij = FT(i, j);
                 const int rr = r0[i + 1] - r0[i];
                 if (i == j) {
-                    #pragma omp task if(par) depend(in: Ajc[0]) depend(inout: Cij[0]) firstprivate(Ajc, Cij, cj, cb)
-                    if (!fstop_now(S)) { const double mone = -1.0; BL(dsyrk_)("L", "N", &cj, &cb, &mone, Ajc, &nr, &DONE, Cij, &nr); }
+                    #pragma omp task if(par) depend(in: Ajc[0]) depend(inout: Cij[0]) firstprivate(Ajc, Cij, cj, cb, tneg)
+                    if (!fstop_now(S)) { const double mone = tneg ? 1.0 : -1.0; BL(dsyrk_)("L", "N", &cj, &cb, &mone, Ajc, &nr, &DONE, Cij, &nr); }
                 } else {
-                    #pragma omp task if(par) depend(in: Aic[0], Ajc[0]) depend(inout: Cij[0]) firstprivate(Aic, Ajc, Cij, rr, cj, cb)
-                    if (!fstop_now(S)) { const double mone = -1.0, t0 = g_ftime > 0 ? omp_get_wtime() : 0; BL(dgemm_)("N", "T", &rr, &cj, &cb, &mone, Aic, &nr, Ajc, &nr, &DONE, Cij, &nr);
+                    #pragma omp task if(par) depend(in: Aic[0], Ajc[0]) depend(inout: Cij[0]) firstprivate(Aic, Ajc, Cij, rr, cj, cb, tneg)
+                    if (!fstop_now(S)) { const double mone = tneg ? 1.0 : -1.0, t0 = g_ftime > 0 ? omp_get_wtime() : 0; BL(dgemm_)("N", "T", &rr, &cj, &cb, &mone, Aic, &nr, Ajc, &nr, &DONE, Cij, &nr);
                       if (g_ftime > 0) { const double t1 = omp_get_wtime();
                         #pragma omp atomic
                         g_ftd[1] += t1 - t0; } }
@@ -4987,22 +5399,355 @@ static int fnode_dag(SChol *S, int k, int par) {
     free(r0);
     return bad || S->stopped;
 }
+/* (25 November 2026, the SOCP developer) a node cut into a chain of pieces by the panel budget (schol_set_panel_budget), factored
+ * as the one dense matrix it is, stored in pieces. Factored piece by piece, each piece updated from the pieces before it as from any
+ * other source (fnode's row tiles, left-looking), the chain ran 1.24-1.37 times slower than the same node as one square panel
+ * (sparse lasso SOCPs): every piece's update gathers and scatters the earlier pieces' columns tile by tile, and the threads idle on
+ * the last pieces, which have few row tiles (lasso 40,000 x 12,000, SOCP, BRISK_FTIME=2: the 45 pieces of its root of 11,447 columns
+ * 4.1 s a factorization at 80-165 Gflop/s, the square panel 2.8 s at 179). Here, when the chain's first piece comes: (1) every piece
+ * receives its sources from outside the chain (fnode_upd's row tiles, a piece's rows cut by the work of those sources, all pieces'
+ * tiles in one team); (2) the chain is factored right-looking as one dense matrix, by the blocks and strips of chol_dyn_tiled with each
+ * block's columns and each strip's columns found in their piece: the diagonal block of 128 columns by the column loop, the rows below
+ * it by tiles of 128 rows (dtrsm), and every later column by strips of 128 (each strip's square by dsyrk, all the rows below it by one
+ * tall dgemm), in whichever piece they lie. A piece's rows are the node's rows from its first column on, so a strip's rows in its piece
+ * are the rows it has in the square panel and every product has the sizes it has in chol_dyn_tiled; the tiles depend only on the
+ * sizes, so the same bits at any thread count. The pivot rule is the one the square panel would use: mode 1, one sign, the dynamic
+ * pivots of chol_dyn_tiled; mode 2, positive with the tiny-pivot rule (the normal equations), that of chol_tiny_blocked_f; mode 3,
+ * both signs (the full system's dense root that holds a cone's extra unknowns beside the free variables), that of
+ * signed_chol_blocked, a negative column's products added instead of subtracted. The bits differ from one panel's in the last
+ * digits (the outside sources are summed by other tiles, and the square panel of both signs takes signed_chol_blocked's blocks).
+ * Taken only where the nodes are factored in their index order (schol_factor_'s sequential routes; the tree's subtrees keep a chain
+ * whole: a later piece's other children all come before its first piece). The ten lasso SOCPs (40,000 x 4,000 to 100,000 x 20,000),
+ * pieces forced, 4 threads: 0.81-0.99 of one square panel's total time, 0.92 in the geometric mean, the same iterations and
+ * objectives (piece by piece: 1.24-1.42). BRISK_PANCHAIN=0: off (each piece as a node) */
+/* (25 November 2026, the SOCP developer) the tiles of a large node's update in the SOCP solver's full system (fnode) and of a chain's
+ * outside sources (fnode_piece_chain): blocks of CT_TR target columns, each over its rows from its first column down (no entry of the
+ * lower triangle lies above), its rows cut into equal bands (multiples of 32) when the node would otherwise have fewer than CT_NT tiles.
+ * The row tiles of FB_RB rows that stood here gave each source's product only the source's rows within 256 target rows: on the
+ * separators of nonnegative least squares (SOCP; nodes of 420-880 columns and 1,700-2,700 rows fed by two or three wide child separators
+ * that meet about a third of the target's rows), products of 30-190 x 450-880 x 410-880 that ran at 30-45 Gflop/s a thread, the
+ * packing of the wide operand repeated for every tile. A column block over all its rows gives products of hundreds of rows by the
+ * source's columns in the block: 45-55 Gflop/s a thread, the update of those nodes 1.2-1.4 times faster. The tiles follow from the
+ * node's sizes alone and each writes its own entries, in the sources' order: the same bits at any thread count. Fills tl with
+ * (R0, R1, C0, C1) by decreasing area (the largest first, for the team's balance); nb: the bands of rows; returns the count */
+#define CT_NT 12
+static int cone_col_tiles(int nr, int w, int nb, int **tl) {
+    const int nc = (w + CT_TR - 1) / CT_TR, r0 = 0;
+    if (nb < 1) nb = 1;
+    const int h = ((nr - r0 + nb - 1) / nb + 31) / 32 * 32;
+    int *t = (int *)brisk_try_malloc(sizeof(int) * 4 * (size_t)(nc * nb + 1)); double *ar = (double *)brisk_try_malloc(sizeof(double) * (size_t)(nc * nb + 1));
+    if (!t || !ar) { free(t); free(ar); *tl = NULL; return -1; }
+    int n = 0;
+    for (int cb = 0; cb < nc; cb++) {
+        const int C0 = cb * CT_TR, C1 = C0 + CT_TR < w ? C0 + CT_TR : w;
+        for (int b = 0; b < nb; b++) {
+            int R0 = r0 + b * h, R1 = r0 + (b + 1) * h; if (R1 > nr) R1 = nr; if (R0 < C0) R0 = C0;
+            if (R0 >= R1) continue;
+            const double a = (double)(R1 - R0) * (C1 - C0);
+            int q = n; while (q > 0 && ar[q - 1] < a) { ar[q] = ar[q - 1]; memcpy(t + 4 * q, t + 4 * (q - 1), 4 * sizeof(int)); q--; }
+            ar[q] = a; t[4 * q] = R0; t[4 * q + 1] = R1; t[4 * q + 2] = C0; t[4 * q + 3] = C1; n++;
+        }
+    }
+    free(ar); *tl = t; return n;
+}
+static int g_colt = -1;     /* (BRISK_CONECOLTILES=0: the row tiles of before, a test switch) */
+static int g_panchain = -1;
+/* the chain's last piece, or -1 when the chain is factored piece by piece; *mode: 1 the dynamic pivots of chol_dyn_tiled (the full
+ * system, one sign), 2 the tiny-pivot rule of chol_tiny_blocked_f (the normal equations: positive pivots, a pivot below 10 tinypiv
+ * times its column's original diagonal replaced or its column dropped), 3 both signs with the dynamic pivots of signed_chol_blocked
+ * (the full system's dense root that holds a cone's extra unknowns beside the free variables: P = L S L', S = diag(+-1)) */
+static int piece_chain_end(const SChol *S, int k0, int *mode) {
+    if (!S->pch0 || !S->chain_ok || k0 < 0 || S->pch0[k0] != k0) return -1;
+    if (g_panchain < 0) { const char *e = getenv("BRISK_PANCHAIN"); g_panchain = e ? atoi(e) : 1; }
+    int k1 = k0; while (k1 + 1 < S->ns && S->pch0[k1 + 1] == k0) k1++;
+    const int J0 = S->ss[k0], NR = S->pnr[k0], W = S->ss[k1 + 1] - J0;
+    const int sg = panel_sign_uniform(S, J0, W);
+    const char *why = NULL;
+    if (!g_panchain) why = "off";
+    else if (!g_cone_tiles || S->lpdyn || S->lpmix) why = "not the SOCP solver's dense tiles";
+    else if (k1 == k0) why = "one piece";
+    else if (sg == 0) { if (S->dynpiv > 0) *mode = 3; else why = "mixed signs without dynamic pivots"; }
+    else if (S->tinypiv > 0 && sg > 0) *mode = 2;
+    else if (S->dynpiv > 0) *mode = 1;
+    else why = "no pivot rule";
+    for (int p = k0; !why && p <= k1; p++) {          /* (the rows nest: a piece's rows are the chain's from its first column on) */
+        if (S->pnr[p] != NR - (S->ss[p] - J0)) why = "rows do not nest";
+        else if (p < k1 && S->spar[p] != p + 1) why = "not a chain of the tree";
+    }
+    if (why) {
+        if (g_ftime > 1) { static int npr_ = 0; if (npr_++ < 3) printf("   [chain of %d pieces, %d columns, %d rows: piece by piece (%s)]\n", k1 - k0 + 1, W, NR, why); }
+        return -1;
+    }
+    return k1;
+}
+static int chain_piece(const SChol *S, int k0, int k1, int c) {     /* the piece holding the chain's column c (from its first) */
+    const int J = S->ss[k0] + c; int lo = k0, hi = k1;
+    while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (S->ss[mid] <= J) lo = mid; else hi = mid - 1; }
+    return lo;
+}
+static int fnode_piece_chain(SChol *S, int k0, int k1, double shift, int mode) {
+    if (fstop_now(S)) return 1;
+    const int J0 = S->ss[k0], W = S->ss[k1 + 1] - J0, NR = S->pnr[k0];
+    const double tq0 = g_ftime > 0 ? omp_get_wtime() : 0;
+    /* (1) the shift and the sources from outside the chain (each piece's sources before its own chain's: the update lists are in
+     * ascending order of the source, and the chain's pieces come after every other source of theirs) */
+    /* (the tiles of a piece's rows by the work of its outside sources, at least 2e8 flops a tile: a piece of the lasso 40,000 x 12,000,
+     * SOCP, receives about 8,400 small sources, 6e7 flops; by fnode's tiles of FB_RB rows, 23 tiles a piece each searching all 8,400
+     * sources, the outside sources took 0.36 s a factorization against about 0.06 s as one panel. The tiles depend on the problem
+     * alone: the same sums at any thread count) */
+    int ntile = 0; double wext = 0.0;
+    int *tpp = (int *)brisk_try_malloc(sizeof(int) * 2 * (size_t)(k1 - k0 + 1));
+    if (!tpp) return 1;
+    for (int p = k0; p <= k1; p++) {
+        const int w = S->ss[p + 1] - S->ss[p], nr = S->pnr[p];
+        double *Pp = S->pan + S->pbase[p];
+        if (shift != 0) for (int cc = 0; cc < w; cc++) { double *d = &Pp[(size_t)cc * nr + cc]; *d += shift * (fabs(*d) > 0 ? fabs(*d) : 1.0); }
+        int ux = S->ul_ptr[p]; double wp = 0.0;
+        while (ux < S->ul_ptr[p + 1] && S->ul_j[ux] < k0) { const int j = S->ul_j[ux]; wp += 2.0 * (double)(S->pnr[j] - S->ul_p[ux]) * S->ul_a[ux] * (S->ss[j + 1] - S->ss[j]); ux++; }
+        int nt_p = 0;
+        if (ux > S->ul_ptr[p]) { const int mx = (nr + FB_RB - 1) / FB_RB; nt_p = (int)ceil(wp / 2e8); if (nt_p < 1) nt_p = 1; if (nt_p > mx) nt_p = mx; }
+        tpp[2 * (p - k0)] = ux; tpp[2 * (p - k0) + 1] = nt_p; ntile += nt_p; wext += wp;
+    }
+    /* (25 November 2026, the SOCP developer) a piece that takes two row tiles or more (its outside sources' work) takes the column
+     * tiles of cone_col_tiles instead, the chain's tiles in one list by decreasing area, each piece's rows cut into bands when the chain
+     * would have fewer than CT_NT such tiles; the pieces of one tile keep it (the small sources of the lasso SOCPs' pieces) */
+    if (g_colt < 0) { const char *e = getenv("BRISK_CONECOLTILES"); g_colt = e ? atoi(e) : 1; }
+    int ncol_ = 0;
+    if (g_colt && g_cone_tiles && S->dynpiv > 0) for (int p = k0; p <= k1; p++) if (tpp[2 * (p - k0) + 1] >= 2) ncol_ += (S->ss[p + 1] - S->ss[p] + CT_TR - 1) / CT_TR;
+    if (ntile > 0 && ncol_ > 0) {
+        const int nb_ = (CT_NT + ncol_ - 1) / ncol_;
+        int cap = 0; for (int p = k0; p <= k1; p++) cap += tpp[2 * (p - k0) + 1] >= 2 ? ((S->ss[p + 1] - S->ss[p] + CT_TR - 1) / CT_TR) * nb_ : 1;
+        int *tl = (int *)brisk_try_malloc(sizeof(int) * 5 * (size_t)(cap + 1)); double *ar = (double *)brisk_try_malloc(sizeof(double) * (size_t)(cap + 1)); int nt_ = 0, bad_ = !tl || !ar;
+        for (int p = k0; p <= k1 && !bad_; p++) {
+            const int ntp = tpp[2 * (p - k0) + 1], nr = S->pnr[p], w = S->ss[p + 1] - S->ss[p];
+            if (!ntp) continue;
+            int *pt = NULL, np;
+            if (ntp >= 2) { np = cone_col_tiles(nr, w, nb_, &pt); if (np < 0) { bad_ = 1; break; } }
+            else { np = 1; pt = (int *)malloc(sizeof(int) * 4); if (!pt) { bad_ = 1; break; } pt[0] = 0; pt[1] = nr; pt[2] = 0; pt[3] = w; }
+            for (int i = 0; i < np; i++) {
+                const double a = (double)(pt[4 * i + 1] - pt[4 * i]) * (pt[4 * i + 3] - pt[4 * i + 2]);
+                int q = nt_; while (q > 0 && ar[q - 1] < a) { ar[q] = ar[q - 1]; memcpy(tl + 5 * q, tl + 5 * (q - 1), 5 * sizeof(int)); q--; }
+                ar[q] = a; tl[5 * q] = p; memcpy(tl + 5 * q + 1, pt + 4 * i, 4 * sizeof(int)); nt_++;
+            }
+            free(pt);
+        }
+        free(ar);
+        if (bad_) { free(tl); free(tpp); return 1; }
+        const int tn = panel_team(wext);
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1)
+        for (int t = 0; t < nt_; t++) {
+            const int p = tl[5 * t], ux = tpp[2 * (p - k0)];
+            fnode_upd_r(S, p, tl[5 * t + 1], tl[5 * t + 2], tl[5 * t + 3], tl[5 * t + 4], fscr_get(S), S->ul_ptr[p], ux, S->pan + S->pbase[p]);
+        }
+        free(tl); ntile = nt_;
+    } else
+    if (ntile > 0) {
+        int *tl = (int *)brisk_try_malloc(sizeof(int) * 2 * (size_t)ntile), nt_ = 0;
+        if (!tl) { free(tpp); return 1; }
+        for (int p = k0; p <= k1; p++) for (int b = 0; b < tpp[2 * (p - k0) + 1]; b++) { tl[2 * nt_] = p; tl[2 * nt_ + 1] = b; nt_++; }
+        const int tn = panel_team(wext);
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1)
+        for (int t = 0; t < nt_; t++) {
+            const int p = tl[2 * t], b = tl[2 * t + 1], ux = tpp[2 * (p - k0)], ntp = tpp[2 * (p - k0) + 1], nr = S->pnr[p], w = S->ss[p + 1] - S->ss[p];
+            const int rb = ((nr + ntp - 1) / ntp + 31) / 32 * 32, R0 = b * rb, R1 = (b + 1) * rb < nr ? (b + 1) * rb : nr;
+            if (R0 < R1) fnode_upd_r(S, p, R0, R1, 0, w, fscr_get(S), S->ul_ptr[p], ux, S->pan + S->pbase[p]);
+        }
+        free(tl);
+    }
+    free(tpp);
+    if (S->fail || fstop_now(S)) return 1;
+    const double tq1 = g_ftime > 0 ? omp_get_wtime() : 0;
+    /* (2) one sign over the chain: a negative chain is factored as the negated matrix, as fnode_factor does a negative panel */
+    if (mode == 1 && panel_sign_uniform(S, J0, W) < 0)
+        for (int p = k0; p <= k1; p++) {
+            const int w = S->ss[p + 1] - S->ss[p], nr = S->pnr[p]; double *Pp = S->pan + S->pbase[p];
+            for (int c = 0; c < w; c++) { double *col = Pp + (size_t)c * nr; for (int r = c; r < nr; r++) col[r] = -col[r]; }
+        }
+    /* (3) right-looking by the blocks and strips of chol_dyn_tiled (mode 2: of chol_tiny_blocked_f, its pivot rule), each in its piece */
+    const int nb = ct_nb(), CTR_ = ct_tr(); int nrep = 0, ntiny = 0;
+    const double mone = -1.0, piv = S->dynpiv, tpiv = tinywf_(S) * S->tinypiv;
+    const int ip0 = S->pan == S->pmat;              /* (in place: the original diagonal saved in dg0) */
+    int *sts = (int *)brisk_try_malloc(sizeof(int) * 2 * ((size_t)W / (CTR_ > 0 ? CTR_ : 1) + (size_t)(k1 - k0) + 4));
+    if (!sts) return 1;
+    for (int c0 = 0; c0 < W; ) {
+        const int p = chain_piece(S, k0, k1, c0), off = S->ss[p] - J0, ld = S->pnr[p], pend = S->ss[p + 1] - J0;
+        double *P = S->pan + S->pbase[p];
+        int b = W - c0 < nb ? W - c0 : nb; if (c0 + b > pend) b = pend - c0;      /* (a block never crosses a piece) */
+        const int cl = c0 - off;                                                     /* (the block's first column in its piece) */
+        if (mode == 2) {
+            const double *P0 = S->pmat + S->pbase[p];
+            for (int c = cl; c < cl + b; c++) {
+                double *col = P + (size_t)c * ld;
+                sc_colupd(col, P, ld, cl, c, c, cl + b);
+                double d = col[c];
+                const double dd = fabs(ip0 ? S->dg0[S->ss[p] + c] : P0[(size_t)c * ld + c]);
+                int tiny = 0;
+                if (!(d > tpiv * dd) || !(d > 0)) { ntiny++; tiny = tiny_replace(&d, dd, S->tinyreg, S->tinyfloor); if (!tiny && S->tflag) S->tflag[S->ss[p] + c] = 1; }
+                const double l = sqrt(d), il = 1.0 / l;
+                col[c] = l;
+                if (tiny) { for (int r = c + 1; r < cl + b; r++) col[r] = 0; }
+                else for (int r = c + 1; r < cl + b; r++) col[r] *= il;
+            }
+        } else if (mode == 3) {      /* (the column loop of signed_chol_blocked within the block) */
+            const signed char *sgp = S->sgn + S->ss[p];
+            for (int c = cl; c < cl + b; c++) {
+                double *col = P + (size_t)c * ld;
+                for (int k2 = cl; k2 < c; k2++) {
+                    const double *ck = P + (size_t)k2 * ld;
+                    const double f = ck[c] * sgp[k2];
+                    if (f == 0) continue;
+                    for (int r = c; r < cl + b; r++) col[r] -= f * ck[r];
+                }
+                double d = col[c]; const double sc = sgp[c];
+                if (!(d * sc > 0)) { d = sc * piv; nrep++; }
+                const double l = sqrt(fabs(d)), il = 1.0 / (l * sc);
+                col[c] = l;
+                for (int r = c + 1; r < cl + b; r++) col[r] *= il;
+            }
+        } else
+        for (int c = cl; c < cl + b; c++) {
+            double *col = P + (size_t)c * ld;
+            sc_colupd(col, P, ld, cl, c, c, cl + b);
+            double d = col[c];
+            if (!(d > 0)) { d = piv; nrep++; }
+            const double l = sqrt(d), il = 1.0 / l;
+            col[c] = l;
+            for (int r = c + 1; r < cl + b; r++) col[r] *= il;
+        }
+        const int below = NR - (c0 + b), tw = W - (c0 + b);
+        if (below > 0) {
+            const double *Ld = P + (size_t)cl * ld + cl;
+            double *L1 = P + (size_t)cl * ld + cl + b;           /* (the rows below the block: row c0 + b + i of the chain at L1[i]) */
+            const int nri = (below + CTR_ - 1) / CTR_;
+            const int tn = panel_team((double)below * (tw > 0 ? tw : 1) * b);
+            #pragma omp parallel for schedule(static) num_threads(tn) if (tn > 1 && nri > 1)
+            for (int I = 0; I < nri; I++) {
+                const int r0 = I * CTR_, rh = below - r0 < CTR_ ? below - r0 : CTR_;
+                sc_trsm(rh, b, Ld, ld, L1 + r0, ld);
+                if (mode == 3)       /* (L21 = P21 L11^-T S: the negative columns negated) */
+                    for (int c = 0; c < b; c++) if (S->sgn[S->ss[p] + cl + c] < 0) { double *col = L1 + (size_t)c * ld + r0; for (int r = 0; r < rh; r++) col[r] = -col[r]; }
+            }
+            if (mode == 2)       /* (a dropped column: exactly zero below, as chol_tiny_blocked_f) */
+                for (int c = cl; c < cl + b; c++)
+                    if (P[(size_t)c * ld + c] >= 1e63) { double *col = P + (size_t)c * ld + cl + b; for (int r = 0; r < below; r++) col[r] = 0; }
+            if (tw > 0) {
+                /* (mode 3: the block's positive columns subtract their products and its negative ones add them; a block of both signs,
+                 * rare (the cone's few unknowns), gets its two kinds of columns side by side in a copy, as signed_chol_blocked does) */
+                int npos = b, nneg = 0;
+                if (mode == 3) { npos = 0; for (int c = 0; c < b; c++) npos += S->sgn[S->ss[p] + cl + c] > 0; nneg = b - npos; }
+                const double al = npos == 0 ? 1.0 : -1.0, one = 1.0;
+                double *mb = NULL;
+                if (npos > 0 && nneg > 0) {
+                    mb = (double *)brisk_try_malloc(sizeof(double) * (size_t)below * b);
+                    if (!mb) { free(sts); return 1; }
+                    int a = 0, q = npos;
+                    for (int c = 0; c < b; c++) memcpy(mb + (size_t)(S->sgn[S->ss[p] + cl + c] > 0 ? a++ : q++) * below, L1 + (size_t)c * ld, sizeof(double) * (size_t)below);
+                }
+                int ns_ = 0;                                    /* (the strips, none crossing a piece) */
+                for (int s = c0 + b; s < W; ) {
+                    const int p2 = chain_piece(S, k0, k1, s), e2 = S->ss[p2 + 1] - J0;
+                    int cw = W - s < CTR_ ? W - s : CTR_; if (s + cw > e2) cw = e2 - s;
+                    sts[2 * ns_] = s; sts[2 * ns_ + 1] = p2; ns_++; s += cw;
+                }
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1 && ns_ > 1)
+                for (int J = 0; J < ns_; J++) {
+                    const int s = sts[2 * J], p2 = sts[2 * J + 1], e2 = S->ss[p2 + 1] - J0, off2 = S->ss[p2] - J0, ld2 = S->pnr[p2];
+                    int cw = W - s < CTR_ ? W - s : CTR_; if (s + cw > e2) cw = e2 - s;
+                    double *C = S->pan + S->pbase[p2] + (size_t)(s - off2) * ld2 + (s - off2);
+                    const int rest = NR - s - cw;
+                    if (!mb) {
+                        const double *A = L1 + (s - c0 - b);
+                        BL(dsyrk_)("L", "N", &cw, &b, &al, A, &ld, &DONE, C, &ld2);
+                        if (rest > 0) BL(dgemm_)("N", "T", &rest, &cw, &b, &al, A + cw, &ld, A, &ld, &DONE, C + cw, &ld2);
+                    } else {
+                        const double *Ap = mb + (s - c0 - b), *An = mb + (size_t)npos * below + (s - c0 - b);
+                        BL(dsyrk_)("L", "N", &cw, &npos, &mone, Ap, &below, &DONE, C, &ld2);
+                        BL(dsyrk_)("L", "N", &cw, &nneg, &one, An, &below, &DONE, C, &ld2);
+                        if (rest > 0) { BL(dgemm_)("N", "T", &rest, &cw, &npos, &mone, Ap + cw, &below, Ap, &below, &DONE, C + cw, &ld2);
+                                        BL(dgemm_)("N", "T", &rest, &cw, &nneg, &one, An + cw, &below, An, &below, &DONE, C + cw, &ld2); }
+                    }
+                }
+                free(mb);
+            }
+        }
+        c0 += b;
+    }
+    free(sts);
+    if (nrep) {
+#pragma omp atomic
+        S->ndyn += nrep;
+    }
+    if (ntiny) {
+#pragma omp atomic
+        S->ntiny += ntiny;
+    }
+    if (g_ftime > 0) {
+        const double tq2 = omp_get_wtime();
+        #pragma omp atomic
+        g_ft[2] += tq2 - tq1;
+        if (g_ftime > 1) { static int npr_ = 0; if (npr_++ < 2) printf("   [chain of %d pieces, %d columns, %d rows, mode %d: outside sources %.3fs (%d tiles, %.3g flops), the chain %.3fs (%.1f Gflop/s)]\n",
+            k1 - k0 + 1, W, NR, mode, tq1 - tq0, ntile, wext, tq2 - tq1, ((double)W * W * W / 3.0 + (double)(NR - W) * W * W) / (tq2 - tq1) / 1e9); }
+    }
+    return 0;
+}
 /* one node: shift, updates (row blocks, as tasks when par), panel factorization */
+/* (27 November 2026, the QP developer) BRISK_SNPROF=1, a measurement for every solver that uses this factorization:
+ * the time of each supernode (its updates received and its own factorization, as the route does them) by its width
+ * (columns) and its rows, in powers of two; at exit a table to stderr, or appended to the file BRISK_SNPROF_OUT. It only
+ * reads the clock around a node: the arithmetic and its order are unchanged. */
+static int g_snprof = -1;
+static long long g_snp_ns[11][11], g_snp_n[11][11], g_snp_tot_ns, g_snp_calls; static double g_snp_fl[11][11];
+static _Thread_local double g_snp_mark_t; static _Thread_local int g_snp_mark_k = -1; static _Thread_local SChol *g_snp_mark_S;
+static int snp_b(int x) { int b = 0; while (b < 10 && (2 << b) <= x) b++; return b; }
+static void snp_add(const SChol *S, int k, double dt) {
+    const int w = S->ss[k + 1] - S->ss[k], nr = S->pnr[k], a = snp_b(w), b = snp_b(nr);
+    const double fl = (double)w * w * w / 3.0 + (double)(nr - w) * w * w + (double)(nr - w) * (nr - w) * w;
+    __atomic_fetch_add(&g_snp_ns[a][b], (long long)(dt * 1e9), __ATOMIC_RELAXED); __atomic_fetch_add(&g_snp_n[a][b], 1LL, __ATOMIC_RELAXED);
+    #pragma omp atomic
+    g_snp_fl[a][b] += fl;
+}
+static void snp_print(void) {
+    FILE *f = stderr; const char *o = getenv("BRISK_SNPROF_OUT"); if (o && *o) { FILE *g = fopen(o, "a"); if (g) f = g; }
+    double tot = 0; for (int a = 0; a < 11; a++) for (int b = 0; b < 11; b++) tot += g_snp_ns[a][b] * 1e-9;
+    fprintf(f, "[snprof] factorizations %lld, their time %.6f s, in the nodes %.6f s\n", g_snp_calls, g_snp_tot_ns * 1e-9, tot);
+    fprintf(f, "[snprof] width_lo width_hi rows_lo rows_hi nodes seconds gflop\n");
+    for (int a = 0; a < 11; a++) for (int b = 0; b < 11; b++) if (g_snp_n[a][b])
+        fprintf(f, "[snprof] %d %d %d %d %lld %.6f %.6f\n", 1 << a, a == 10 ? -1 : (2 << a) - 1, 1 << b, b == 10 ? -1 : (2 << b) - 1, g_snp_n[a][b], g_snp_ns[a][b] * 1e-9, g_snp_fl[a][b] * 1e-9);
+    if (f != stderr) fclose(f);
+}
+static int snp_on(void) { if (g_snprof < 0) { g_snprof = getenv("BRISK_SNPROF") && atoi(getenv("BRISK_SNPROF")) > 0; if (g_snprof) atexit(snp_print); } return g_snprof; }
+/* (the left-looking route: the time from one node's start to the next's is the first node's) */
+static void snp_mark(SChol *S, int k) {
+    const double t = omp_get_wtime();
+    if (g_snp_mark_k >= 0 && g_snp_mark_S == S) snp_add(S, g_snp_mark_k, t - g_snp_mark_t);
+    g_snp_mark_k = k; g_snp_mark_t = t; g_snp_mark_S = S;
+}
+static void fnode_body(SChol *S, int k, double shift, int par);
 static void fnode(SChol *S, int k, double shift, int par) {
+    if (!snp_on()) { fnode_body(S, k, shift, par); return; }
+    const double t0 = omp_get_wtime(); fnode_body(S, k, shift, par); snp_add(S, k, omp_get_wtime() - t0);
+}
+static void fnode_body(SChol *S, int k, double shift, int par) {
     if (S->fail) return;
+    if (S->pch0 && S->pch0[k] >= 0) {          /* (a piece of a chain factored whole: at its first piece, nothing at the others) */
+        if (S->pch0[k] == k) {
+            int md_ = 0; const int k1_ = piece_chain_end(S, k, &md_);
+            for (int p_ = k; p_ < S->ns && S->pch0[p_] == k; p_++) S->pwhole[p_] = k1_ >= 0;
+            if (k1_ >= 0) { if (fnode_piece_chain(S, k, k1_, shift, md_)) S->fail = 1; return; }
+        } else if (S->pwhole[k]) return;
+    }
     const int w = S->ss[k + 1] - S->ss[k], nr = S->pnr[k];
     double *Pk = S->pan + S->pbase[k];
     if (shift != 0)
         for (int cc = 0; cc < w; cc++) { double *d = &Pk[(size_t)cc * nr + cc]; *d += shift * (fabs(*d) > 0 ? fabs(*d) : 1.0); }
-    /* (2 November 2026, the SOCP developer; BRISK_FURB=0: off) the cone solver's nodes keep whole rows of tiles (below), FB_RB rows
+    /* (2 November 2026, the SOCP developer) the cone solver's nodes keep whole rows of tiles (below), FB_RB rows
      * each; a node of few rows fed by many sources then had its whole update on one or two threads: CBLIB's beam7 (SOCP), the
      * root of about 470 rows (the 467 dense columns) receives about 218,000 one-column sources, two tiles of 256 rows, and the
      * profile at four threads found one thread working in most samples. Such a node (at least 1,024 sources, fewer than 8 FB_RB
      * rows) is cut into 8 tiles of rows (at least 32 rows, a multiple of 32): fixed by the node alone, so the same tiles, and the
      * same arithmetic, at any thread count */
-    if (g_furb < 0) { const char *e = getenv("BRISK_FURB"); g_furb = e ? atoi(e) : 1; }
     int rbw = FB_RB;
-    if (g_furb && S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6) {   /* (and work for 8 tiles: each at least the 4e6 flops from which panel_team starts a team; a small node cut into tiles only scans its sources 8 times) */
+    if (S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6) {   /* (and work for 8 tiles: each at least the 4e6 flops from which panel_team starts a team; a small node cut into tiles only scans its sources 8 times) */
         int t_ = (nr + 7) / 8; t_ = (t_ + 31) / 32 * 32; if (t_ < 32) t_ = 32; if (t_ < rbw) rbw = t_;
     }
     const int nblk = (nr + rbw - 1) / rbw;
@@ -5015,11 +5760,39 @@ static void fnode(SChol *S, int k, double shift, int par) {
     if (g_ftile < 0) { const char *e = getenv("BRISK_FTILE"); g_ftile = e ? atoi(e) : 132; }
     /* (every such node, not only those of the parallel part of the tree, which depends on the thread count: on the
      * others the tasks run in place, in the order made, so the arithmetic is the same) */
-    if (g_ftile > 0 && w > g_ftile && (!(S->dynpiv > 0) || S->lpdyn) && (!(S->tinypiv > 0) || S->tinydag)) {
+    /* (24 November 2026, the SOCP developer) the SOCP solver's factorizations (g_bigseq): the graph for a node of at least 1e8 flops,
+     * by the node alone, wherever it lies (with a team where one is free, in place inside the subtrees' region: the graph's order is
+     * fixed, so the same bits; schol_set_tinydag 2); the smaller nodes keep the tiles below. A choice by the team, or by the top of the tree, followed the
+     * thread count (mesh flow A283, SOCP: three iteration logs at 1, 2 and 4 threads); the graph for every node, run in place, made
+     * two small SOCPs 6-7 % slower (socp_socopf_1354_pegase, socp_riskinf_10000x50xnear) */
+    if (g_ftile > 0 && w > g_ftile && (!(S->dynpiv > 0) || S->lpdyn) && (!(S->tinypiv > 0) || S->tinydag == 1 || (S->tinydag == 2 && S->swk[k] >= 1e8))) {     /* (tinydag 2: the SOCP solver's, by the node's work alone) */
         int neg = 0;
         if (S->sgn) for (int c = 0; c < w; c++) if (S->sgn[S->ss[k] + c] < 0) { neg = 1; break; }
+        /* (25 November 2026) the LP method's nodes of both signs, the positive columns first (schol_set_snmix, schol_set_lpmix):
+         * the same graph with one sign a tile. A node of negative columns only stays with the panel factorization below */
+        if (neg && S->lpmix && S->lpsmall && S->sgn[S->ss[k]] > 0) {
+            int w1 = 0; while (w1 < w && S->sgn[S->ss[k] + w1] > 0) w1++;
+            int two = 1; for (int c = w1; two && c < w; c++) if (S->sgn[S->ss[k] + c] > 0) two = 0;
+            if (two) neg = 0;
+        }
         if (!neg) {
             const double tp0 = g_ftime > 0 ? omp_get_wtime() : 0;
+            /* (24 November 2026, the SOCP developer, with BRISK_CONENEDAG) a node of the top that the SOCP solver's tree loop calls
+             * outside any team (schol_set_bigseq): the graph on its own team (panel_team), OpenBLAS on one thread inside it and the
+             * master's per-thread setting given to the team, as in the subtrees' region; called without a team the graph's tasks
+             * ran in place, one after the other */
+            const int tnd_ = !par && g_bigseq && S->tinydag ? panel_team(S->swk[k]) : 1;
+            if (tnd_ > 1) {
+                int bprev_ = 0; const int tiles_ = g_cone_tiles; int bad_ = 0;
+                if (BL(openblas_get_num_threads) && BL(openblas_set_num_threads)) { bprev_ = BL(openblas_get_num_threads)(); if (bprev_ > 1) BL(openblas_set_num_threads)(1); }
+                #pragma omp parallel num_threads(tnd_)
+                {   const int own_ = g_cone_tiles; g_cone_tiles = tiles_;
+                    #pragma omp single
+                    bad_ = fnode_dag(S, k, 1);
+                    g_cone_tiles = own_; }
+                if (bprev_ > 1) BL(openblas_set_num_threads)(bprev_);
+                if (bad_) S->fail = 1;
+            } else
             if (fnode_dag(S, k, par)) S->fail = 1;
             if (g_ftime > 0) { const double tp1 = omp_get_wtime();
                 #pragma omp atomic
@@ -5027,29 +5800,48 @@ static void fnode(SChol *S, int k, double shift, int par) {
             return;
         }
     }
-    /* (3 November 2026, the SOCP developer; BRISK_FSRC=0: off) a node of few rows fed by many small sources, by chunks of its
+    /* (3 November 2026, the SOCP developer) a node of few rows fed by many small sources, by chunks of its
      * sources instead of tiles of its rows: each of FSRC_CH chunks (fixed by the sources' work, so the same at any thread count)
      * subtracts its sources' updates from its own zeroed copy of the node, and the copies are added to the node in chunk order
      * (the same bits at any thread count; the sums' order differs from the tiles'). With row tiles every source's inner loops
      * ran over its rows within one tile only: beam7 (SOCP), sources of about 68 entries into a root of about 470 rows, 8
      * tiles of 64 rows, inner loops of about 9 multiply-adds, the loop overhead several times the arithmetic. The copies cost
      * FSRC_CH times the node (at most 64 MB in all) */
-    if (g_fsrc < 0) { const char *e = getenv("BRISK_FSRC"); g_fsrc = e ? atoi(e) : 1; }
-    /* (15 November 2026, the SOCP developer, on the QP developer's finding; BRISK_FSRCWORK=0: the earlier rule) the chunked route also
+    /* (15 November 2026, the SOCP developer, on the QP developer's finding) the chunked route also
      * asks that the copies' entries (FSRC_CH x nr x w, zeroed and summed at each factorization) be at most the sources' work tot: on
      * NNLS_20 (QP) about 4,400 single-column sources of about 20 entries feed a dense root of about 1,000 rows, the copies (8e6
      * entries, 64 MB) cost several times the sources' few million multiply-adds (64 ms a factorization against 10 ms by the row
      * tiles); beam7 (SOCP), the case of the rule, has copies of 1.8e6 entries against a work of about 5e8 */
-    static int fsw = -1; if (fsw < 0) { const char *e = getenv("BRISK_FSRCWORK"); fsw = !(e && atoi(e) == 0); }
     double fs_tot = -1.0;
-    if (g_fsrc && fsw && S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6 && (double)nr * w * FSRC_CH * 8.0 <= 6.4e7) {
-        fs_tot = 0.0;
-        for (int u = S->ul_ptr[k]; u < S->ul_ptr[k + 1]; u++) { const int j = S->ul_j[u]; fs_tot += (double)(S->pnr[j] - S->ul_p[u]) * S->ul_a[u] * (S->ss[j + 1] - S->ss[j]); }
+    if (S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6 && (double)nr * w * FSRC_CH * 8.0 <= 6.4e7) {
+        fs_tot = 0.0; double fs_max = 0.0;
+        for (int u = S->ul_ptr[k]; u < S->ul_ptr[k + 1]; u++) { const int j = S->ul_j[u]; const double wu = (double)(S->pnr[j] - S->ul_p[u]) * S->ul_a[u] * (S->ss[j + 1] - S->ss[j]); fs_tot += wu; if (wu > fs_max) fs_max = wu; }
+        /* (25 November 2026, the SOCP developer; schol_set_cone_tiling) the chunks are cut at equal shares of the sources' work, so
+         * they balance only when no source holds more than a chunk's share: a source above it fills a chunk alone and the team waits
+         * for it. Such a node takes the row tiles instead. Nonnegative least squares on a 180 x 180 image (SOCP): nodes of about
+         * 1,600 rows fed by about 1,050 sources, two wide ones (the child separators) holding most of the work, updated on about one
+         * thread (0.025 s, 0.013 s by the row tiles); beam7 (SOCP), the case of the chunks, has only small sources */
+        if (S->conetile && fs_max * FSRC_CH > fs_tot) fs_tot = -1.0;
+        /* (10 December 2026, the QP developer) the copies replace the row tiles' many short calls: a source whose rows span the
+         * node's nblk row tiles is applied in up to nblk slices, each a call with its own searches and loops. The copies pay
+         * when those calls cost more than the copies' entries, each zeroed and summed once (a call costs about FSRC_PAIR
+         * entries); so the route also asks that the slices number at least the copies' entries over FSRC_PAIR. beam7
+         * (SOCP), the case of the route: about 218,000 sources of 68 rows over 8 tiles, 1.7e6 slices against 1.8e6 entries;
+         * CVXQP1_L (QP), a dense root of 792 rows fed by 2,239 sources of tens of columns: at most 15,700 slices against
+         * 5.0e6 entries, the copies 0.45 s against 0.31 s by the row tiles at one thread (10 factorizations), 0.29 s
+         * against 0.21 s at four. The QPs of the QP method's middle band have 0.001-0.005 slices an entry, the SOCPs that take
+         * the copies 0.10-0.98 (huber_2000, portfolio_10000, robustlp_400, svm_5000); BRISK_FSRCPAIR: the constant (0: off) */
+        static double pair_ = -1.0; if (pair_ < 0.0) { const char *e_ = getenv("BRISK_FSRCPAIR"); pair_ = e_ ? atof(e_) : FSRC_PAIR; if (!(pair_ >= 0.0)) pair_ = 0.0; }   /* (a test: the constant, 0 the rule off) */
+        if (fs_tot >= 0.0 && pair_ > 0.0) {
+            double pairs = 0.0;
+            for (int u = S->ul_ptr[k]; u < S->ul_ptr[k + 1]; u++) { const int t_ = S->pnr[S->ul_j[u]] - S->ul_p[u]; pairs += t_ < nblk ? t_ : nblk; }
+            if (pairs * pair_ < (double)FSRC_CH * nr * w) fs_tot = -1.0;
+        }
     }
-    if (g_fsrc && S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6 && (double)nr * w * FSRC_CH * 8.0 <= 6.4e7
-        && (!fsw || (double)FSRC_CH * nr * w <= fs_tot)) {
+    if (S->dynpiv > 0 && S->ul_ptr[k + 1] - S->ul_ptr[k] >= 1024 && nr < 8 * FB_RB && S->swk[k] >= 8 * 4e6 && (double)nr * w * FSRC_CH * 8.0 <= 6.4e7
+        && (double)FSRC_CH * nr * w <= fs_tot) {
         const int u0 = S->ul_ptr[k], u1 = S->ul_ptr[k + 1];
-        double *buf = (double *)malloc(sizeof(double) * (size_t)nr * w * FSRC_CH);
+        double *buf = (double *)brisk_try_malloc(sizeof(double) * (size_t)nr * w * FSRC_CH);
         if (buf) {
             int cbd[FSRC_CH + 1];
             double tot = 0.0;
@@ -5072,6 +5864,27 @@ static void fnode(SChol *S, int k, double shift, int par) {
             }
             for (size_t e = 0; e < nw; e++) { double v = Pk[e]; for (int c = 0; c < FSRC_CH; c++) v += buf[(size_t)c * nw + e]; Pk[e] = v; }
             free(buf);
+            goto fsrc_done;
+        }
+    }
+    /* (25 November 2026, the SOCP developer) the SOCP solver's full system: a node of at least CT_NT times the 4e6 flops from which
+     * panel_team starts a team, by the column tiles of cone_col_tiles (chosen by the node alone; smaller nodes keep the row tiles) */
+    if (g_colt < 0) { const char *e = getenv("BRISK_CONECOLTILES"); g_colt = e ? atoi(e) : 1; }
+    if (g_colt && S->conetile && S->dynpiv > 0 && !S->lpdyn && S->swk[k] >= CT_NT * 4e6) {
+        int *tl = NULL; const int nc_ = (w + CT_TR - 1) / CT_TR, nt = cone_col_tiles(nr, w, (CT_NT + nc_ - 1) / nc_, &tl);
+        if (nt > 0) {
+            if (par) {
+                for (int t = 0; t < nt; t++) {
+                    #pragma omp task firstprivate(t)
+                    fnode_upd(S, k, tl[4 * t], tl[4 * t + 1], tl[4 * t + 2], tl[4 * t + 3], fscr_get(S));
+                }
+                #pragma omp taskwait
+            } else {
+                const int tn = nt > 1 ? panel_team(S->swk[k]) : 1;
+                #pragma omp parallel for schedule(dynamic, 1) num_threads(tn) if (tn > 1)
+                for (int t = 0; t < nt; t++) fnode_upd(S, k, tl[4 * t], tl[4 * t + 1], tl[4 * t + 2], tl[4 * t + 3], fscr_get(S));
+            }
+            free(tl);
             goto fsrc_done;
         }
     }
@@ -5130,10 +5943,38 @@ static void fsubtree(SChol *S, int u, double shift) {
 static _Thread_local int g_solve_seq;       /* (defined with the solve routines) */
 static int schol_factor_(SChol *S, double shift);
 int schol_factor(SChol *S, double shift) {
+    {   /* (1 December 2026, the SOCP developer, a diagnostic: BRISK_SNSTAT=1) the supernodes by width, weighted by their own work
+         * (the dense block's factorization and the update it sends: w nr^2 - w^2 nr + w^3/3 with nr its rows), once per factor */
+        static int sns = -1; if (sns < 0) sns = getenv("BRISK_SNSTAT") ? 1 : 0;
+        static SChol *last_ = NULL;
+        if (sns && S != last_ && S->ss && S->pnr) { last_ = S; double cnt[8] = {0}, fl[8] = {0}, tot = 0; int wmax = 0;
+            for (int k = 0; k < S->ns; k++) { const double w = S->ss[k + 1] - S->ss[k], r = S->pnr[k];
+                const double f = w * r * r - w * w * r + w * w * w / 3.0; int b = w <= 1 ? 0 : w <= 4 ? 1 : w <= 16 ? 2 : w <= 64 ? 3 : w <= 256 ? 4 : w <= 1024 ? 5 : 6;
+                cnt[b]++; fl[b] += f; tot += f; if (w > wmax) wmax = (int)w; }
+            printf("   [supernodes %d (widest %d): by width 1 | 2-4 | 5-16 | 17-64 | 65-256 | 257-1024 | >1024: counts %.0f %.0f %.0f %.0f %.0f %.0f %.0f; work %% %.1f %.1f %.1f %.1f %.1f %.1f %.1f of %.3g]\n",
+                   S->ns, wmax, cnt[0], cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], 100 * fl[0] / tot, 100 * fl[1] / tot, 100 * fl[2] / tot, 100 * fl[3] / tot, 100 * fl[4] / tot, 100 * fl[5] / tot, 100 * fl[6] / tot, tot);
+            /* (8 December 2026, the SOCP developer) and the last 64 nodes: width x rows, a piece of a cut node marked p */
+            printf("   [the last nodes, width x rows:");
+            for (int k = S->ns > 64 ? S->ns - 64 : 0; k < S->ns; k++) printf(" %dx%d%s", S->ss[k + 1] - S->ss[k], S->pnr[k], S->pch0 && S->pch0[k] >= 0 ? "p" : "");
+            printf("]\n");
+            /* the trailing blocks: from each supernode's first column to the end, the density of L there and the share of the work */
+            { const double thr[3] = {0.6, 0.8, 0.95}; int best[3] = {-1, -1, -1}; double nz = 0, wk = 0, bw[3] = {0}, bd[3] = {0};
+              for (int k = S->ns - 1; k >= 0; k--) { const double w = S->ss[k + 1] - S->ss[k], r = S->pnr[k];
+                  nz += w * r - 0.5 * w * (w - 1); wk += w * r * r - w * w * r + w * w * w / 3.0;
+                  const double t = S->m - S->ss[k], d = nz / (0.5 * t * (t + 1));
+                  for (int q = 0; q < 3; q++) if (d >= thr[q]) { best[q] = S->ss[k]; bw[q] = wk / tot; bd[q] = d; } }
+              printf("   [trailing dense blocks: density >= 0.6: %d columns (%.1f %% of the work); >= 0.8: %d (%.1f %%); >= 0.95: %d (%.1f %%)]\n",
+                     best[0] < 0 ? 0 : S->m - best[0], 100 * bw[0], best[1] < 0 ? 0 : S->m - best[1], 100 * bw[1], best[2] < 0 ? 0 : S->m - best[2], 100 * bw[2]); (void)bd; } }
+    }
     if (g_ftime < 0) g_ftime = getenv("BRISK_FTIME") ? atoi(getenv("BRISK_FTIME")) : 0;
     const double t0 = g_ftime > 0 ? omp_get_wtime() : 0;
     S->tinyreg = g_tinyreg; S->tinyfloor = g_tinyfloor;      /* (the caller's setting, for every thread of the factorization: ISSUES 822) */
+    const int snp_ = snp_on(); const double ts_ = snp_ ? omp_get_wtime() : 0;
+    const int pm_ = brisk_par_mark();
     const int r = schol_factor_(S, shift);
+    if (brisk_par_failed(pm_)) schol_oom();     /* (8 December 2026, ISSUES 978) an allocation failed in the parallel regions (S stopped): the return point or the end of the process, on this thread */
+    if (snp_) { if (g_snp_mark_k >= 0 && g_snp_mark_S == S) snp_add(S, g_snp_mark_k, omp_get_wtime() - g_snp_mark_t); g_snp_mark_k = -1;
+        __atomic_fetch_add(&g_snp_tot_ns, (long long)((omp_get_wtime() - ts_) * 1e9), __ATOMIC_RELAXED); __atomic_fetch_add(&g_snp_calls, 1LL, __ATOMIC_RELAXED); }
     if (g_ftime > 0) g_ft[3] += omp_get_wtime() - t0;
     return r;
 }
@@ -5145,13 +5986,13 @@ static int schol_factor_(SChol *S, double shift) {
     if (fstop_now(S)) return 1;
     S->fgen++;
     if (g_fpar < 0) {
-        g_fpar = getenv("BRISK_FACTLL") == NULL; const char *e = getenv("BRISK_FCUT"); g_fcut = e ? atof(e) : 16.0;
+        g_fpar = 1; const char *e = getenv("BRISK_FCUT"); g_fcut = e ? atof(e) : 16.0;
         if ((e = getenv("BRISK_FRB"))) FB_RB = atoi(e);
         if ((e = getenv("BRISK_FNB"))) FB_NB = atoi(e);
     }
     /* 5.7: also for a caller that works sequentially (the LP method: schol_set_solve_seq): at one thread
      * the plain left-looking code is 25-30 % faster than the tree-parallel one on its patterns */
-    if (!g_fpar || g_solve_seq) return schol_factor_ll(S, shift);
+    if (g_solve_seq) return schol_factor_ll(S, shift);
     if (g_fstat < 0) g_fstat = getenv("BRISK_FSTAT") != NULL;
     const int ns = S->ns;
     S->mval_ok = 0;
@@ -5181,19 +6022,77 @@ static int schol_factor_(SChol *S, double shift) {
     int nt = 1;
 #ifdef _OPENMP
     nt = omp_get_max_threads();
+    if (g_bigseq > 1) nt = g_bigseq;     /* (the SOCP solver: its count passed here, OpenMP's own count left at one; changing that count
+                                          * around each factorization made the same calls twice as slow: socp_robustls_20000x2000, SOCP) */
     if (omp_in_parallel()) nt = 1;
 #endif
-    fscr_ensure(S, nt > g_panel_nt ? nt : g_panel_nt, S->m);
+    if (!fscr_ensure(S, nt > g_panel_nt ? nt : g_panel_nt, S->m)) { S->stopped = 1; return 1; }     /* (8 December 2026: as fscr_ensure) */
     const double tot = ns > 0 ? S->ssub[ns - 1] + 0.0 : 0.0;
     double totw = 0; for (int k = 0; k < ns; k++) if (S->spar[k] < 0) totw += S->ssub[k];
     (void)tot;
     if (g_ftime < 0) g_ftime = getenv("BRISK_FTIME") ? atoi(getenv("BRISK_FTIME")) : 0;
     if (g_ftime > 0) { static int once = 0; if (!once++) { double mx = 0; for (int k = 0; k < ns; k++) if (S->swk[k] > mx) mx = S->swk[k]; printf("   [sparse factor: nt %d, ns %d, totw %.3g, largest node work %.3g]\n", nt, ns, totw, mx); } }
+    if (g_ftime > 1) { static int lastns = -1; if (ns != lastns) { lastns = ns;      /* (BRISK_FTIME=2: the nodes' work by their width, once per analysis) */
+        static const int wb[7] = { 1, 4, 16, 64, 256, 1024, 1 << 30 }; double hw[7] = { 0 }; long hc[7] = { 0 }, hn[7] = { 0 };
+        for (int k = 0; k < ns; k++) { const int w = S->ss[k + 1] - S->ss[k]; int b = 0; while (w > wb[b]) b++; hw[b] += S->swk[k]; hc[b]++; hn[b] += w; }
+        printf("   [sparse factor: %d nodes; by width up to 1, 4, 16, 64, 256, 1024, more: nodes", ns); for (int b = 0; b < 7; b++) printf(" %ld", hc[b]);
+        printf("; columns"); for (int b = 0; b < 7; b++) printf(" %ld", hn[b]); printf("; work"); for (int b = 0; b < 7; b++) printf(" %.2g", hw[b]); printf("]\n"); } }
+    S->chain_ok = nt <= 1 || totw < 2e7 || g_bigseq;      /* (the routes below that factor the nodes in their index order: fnode_piece_chain) */
     if (nt <= 1 || totw < 2e7) {
         if (g_ftime > 0) {      /* (8 November 2026, the SOCP developer, a measurement: the nodes of work below 1e8 apart from the rest, wall seconds) */
             for (int k = 0; k < ns && !S->fail; k++) { const double t0_ = omp_get_wtime(); fnode(S, k, shift, 0); g_ftsm[S->swk[k] < 1e8 ? 0 : 1] += omp_get_wtime() - t0_; g_ftsm[S->swk[k] < 1e8 ? 2 : 3] += 1; }
         } else
         for (int k = 0; k < ns && !S->fail; k++) fnode(S, k, shift, 0);
+        return S->fail;
+    }
+    if (g_bigseq) {
+        /* (23 November 2026, the SOCP developer; schol_set_bigseq, set by the SOCP solver) the subtrees below the cut on the
+         * threads, each whole, as tasks; then the nodes above it one by one in their order, outside the parallel region, as
+         * the sequential loop does (a large node by the panel team, schol_set_panel_threads). Every node is factored by the
+         * same calls as in the sequential loop, in an order that respects the tree: the same factor bit for bit. The task
+         * route for the nodes above the cut (below) took socp_robustls_20000x2000 (SOCP: one root node of 2.7e9 of its
+         * 2.7e9 operations) from 0.6 to 2.5 s a solve's factorizations, beam7 (SOCP) 51 -> 217 s. Off: BRISK_CONETREEPAR2=0 */
+        const double cut = totw / (g_fcut * nt);
+        int nunit = 0; int *units = sx(sizeof(int) * (ns + 1));
+        /* (25 November 2026, fnode_piece_chain) a chain of pieces is wholly in a subtree below the cut or wholly above it: each piece
+         * counted with the subtree of the chain's last piece. A chain whose first pieces lay below the cut would be factored whole
+         * from a subtree's task while the later pieces' other children were still being factored by other threads */
+        double *ssc_ = sx(sizeof(double) * (ns + 1));
+        for (int k = ns - 1; k >= 0; k--) ssc_[k] = (S->pch0 && S->pch0[k] >= 0 && k + 1 < ns && S->pch0[k + 1] == S->pch0[k]) ? ssc_[k + 1] : S->ssub[k];
+        for (int k = 0; k < ns; k++) if (ssc_[k] < cut && (S->spar[k] < 0 || ssc_[S->spar[k]] >= cut)) units[nunit++] = k;
+        {   /* (the largest first, ties by the index: a sort of n log n steps; the insertion sort of the route below takes the
+             * square of the number of subtrees, 1.0 of 1.4 s on socp_robustls_20000x2000, SOCP) */
+            BigU *bu_ = (BigU *)brisk_try_malloc(sizeof(BigU) * ((size_t)nunit + 1));
+            if (bu_) { for (int i = 0; i < nunit; i++) { bu_[i].w = S->ssub[units[i]]; bu_[i].k = units[i]; } qsort(bu_, (size_t)nunit, sizeof(BigU), bigu_cmp); for (int i = 0; i < nunit; i++) units[i] = bu_[i].k; free(bu_); }
+        }
+        const double tpr0 = g_ftime > 0 ? omp_get_wtime() : 0;
+        if (nunit > 1) {
+            /* (the master's per-thread settings that the node factorization reads, given to every thread of the team for the region and
+             * then given back: the dense nodes by fixed tiles, schol_set_cone_tiles. Without it a subtree factored by the master took the
+             * tiled path and the same subtree on another thread did not, so the bits followed the schedule: mesh flow A283, SOCP, a
+             * different iteration log on every run, 23 November 2026) */
+            const int tiles_ = g_cone_tiles;
+            /* (OpenBLAS on one thread inside the region, as the task route below: several threads in OpenBLAS's own threading at once
+             * crashed in dsyrk under a node's factorization, image denoising P174, SOCP, through the library, 23 November 2026) */
+            int bprev_ = 0;
+            if (BL(openblas_get_num_threads) && BL(openblas_set_num_threads)) { bprev_ = BL(openblas_get_num_threads)(); if (bprev_ > 1) BL(openblas_set_num_threads)(1); }
+            #pragma omp parallel num_threads(nt)
+            {   const int own_ = g_cone_tiles; g_cone_tiles = tiles_;
+                #pragma omp for schedule(dynamic, 1)
+                for (int i = 0; i < nunit; i++) if (!S->fail) fsubtree(S, units[i], shift);
+                g_cone_tiles = own_; }
+            if (bprev_ > 1) BL(openblas_set_num_threads)(bprev_);
+        } else for (int i = 0; i < nunit; i++) fsubtree(S, units[i], shift);
+        if (g_ftime > 0) g_ft[4] += omp_get_wtime() - tpr0;
+        if (g_ftime > 1) {      /* (24 November 2026, the SOCP developer, a measurement: the top's nodes of work 1e9 and more, wall seconds, first factorization) */
+            static int nprint_ = 0; const int pr_ = nprint_++ == 0; double tsm_ = 0; int nsm_ = 0;
+            for (int k = 0; k < ns && !S->fail; k++) if (ssc_[k] >= cut) { const double t0_ = omp_get_wtime(); fnode(S, k, shift, 0); const double dt_ = omp_get_wtime() - t0_;
+                if (pr_ && S->swk[k] >= 1e9) printf("   [top node %d: %d columns, %d rows, %ld sources, work %.3g, %.3fs, %.1f Gflop/s]\n", k, S->ss[k + 1] - S->ss[k], S->pnr[k], (long)(S->ul_ptr[k + 1] - S->ul_ptr[k]), S->swk[k], dt_, S->swk[k] / dt_ / 1e9);
+                else { tsm_ += dt_; nsm_++; } }
+            if (pr_) printf("   [the top's other %d nodes %.3fs; the subtrees %.3fs]\n", nsm_, tsm_, omp_get_wtime() - tpr0 - tsm_);
+        } else
+        for (int k = 0; k < ns && !S->fail; k++) if (ssc_[k] >= cut) fnode(S, k, shift, 0);
+        free(units); free(ssc_);
         return S->fail;
     }
     int blas_prev = 0;
@@ -5211,8 +6110,12 @@ static int schol_factor_(SChol *S, double shift) {
     int nunit = 0;
     int *units = sx(sizeof(int) * (ns + 1));
     for (int k = 0; k < ns; k++) if (!big[k] && (S->spar[k] < 0 || big[S->spar[k]])) units[nunit++] = k;
-    /* largest units first */
-    for (int i = 1; i < nunit; i++) { int u = units[i], q = i; while (q > 0 && S->ssub[units[q - 1]] < S->ssub[u]) { units[q] = units[q - 1]; q--; } units[q] = u; }
+    /* largest units first (23 November 2026, the SOCP developer: by a sort of n log n steps, ties by the index as the insertion sort
+     * that stood here, which took the square of the number of units: about 1 s of 1.4 s in a solve's factorizations of
+     * socp_robustls_20000x2000, SOCP, on the route above) */
+    {   BigU *bu_ = (BigU *)brisk_try_malloc(sizeof(BigU) * ((size_t)nunit + 1));
+        if (bu_) { for (int i = 0; i < nunit; i++) { bu_[i].w = S->ssub[units[i]]; bu_[i].k = units[i]; } qsort(bu_, (size_t)nunit, sizeof(BigU), bigu_cmp); for (int i = 0; i < nunit; i++) units[i] = bu_[i].k; free(bu_); }
+        else for (int i = 1; i < nunit; i++) { int u = units[i], q = i; while (q > 0 && S->ssub[units[q - 1]] < S->ssub[u]) { units[q] = units[q - 1]; q--; } units[q] = u; } }
     /* big leaves (no children among the big nodes and no units below) start directly */
     const double tpr0 = g_ftime > 0 ? omp_get_wtime() : 0;
     #pragma omp parallel
@@ -5271,6 +6174,11 @@ static void sc_build_children(SChol *S) {
     for (int k = 0; k < ns; k++) if (S->spar[k] >= 0) S->sch_idx[f[S->spar[k]]++] = k;   /* ascending */
     free(f); free(cnt);
 }
+/* (8 December 2026, ISSUES 978) an allocation of the tree-parallel solve failed: inside a parallel region schol_oom records it
+ * and returns; the solve's remaining nodes are then skipped (tps_isbad, one test a node) and schol_solve_tp_ raises it on its
+ * own thread after the region. At level 0 schol_oom does not return (the return point or the end of the process, as before) */
+static void tps_fail(const SChol *S) { fprintf(stderr, "brisk: out of memory\n"); schol_oom(); __atomic_store_n(&S->wk->tps_bad, 1, __ATOMIC_RELAXED); }
+static inline int tps_isbad(const SChol *S) { return __atomic_load_n(&S->wk->tps_bad, __ATOMIC_RELAXED); }
 static double *spool_alloc(SPool *p, size_t n) {
     if (p->top + n > p->cap) return NULL;
     double *r = p->pool + p->top; p->top += n; return r;
@@ -5329,10 +6237,8 @@ static __attribute__((noinline)) double tps_dot(const double *a, const double *b
  * tree-parallel one calls it with par = 0). a1: the off-diagonal dots L21' t. */
 #define TPS_TB 128
 #define TPS_TB2 256
-static int g_solvepar = -1;
 static inline int tps_tri_node(int w) {
-    if (g_solvepar < 0) { const char *e = getenv("BRISK_SOLVEPAR"); g_solvepar = e ? atoi(e) : 1; }
-    return g_solvepar && w >= TPS_TB2;
+    return w >= TPS_TB2;
 }
 static void tps_bwd_tri(const double *P, int nr, int w, double *xs, const double *a1, int par) {
     double tl[TPS_TB];
@@ -5348,6 +6254,7 @@ static void tps_bwd_tri(const double *P, int nr, int w, double *xs, const double
     }
 }
 static inline __attribute__((always_inline)) void tps_fwd_node_i(const SChol *S, int k, double *xt, const int nr_, SPool *pool, int *relind) {
+    if (tps_isbad(S)) return;                          /* (8 December 2026: a node below may have no contribution) */
     const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
     const int *rw = S->prow + S->prp[k];
     const double *P = S->pan + S->pbase[k];
@@ -5357,7 +6264,7 @@ static inline __attribute__((always_inline)) void tps_fwd_node_i(const SChol *S,
         const size_t need = (size_t)rest * nr_;
         e = pool ? spool_alloc(pool, need) : NULL;
         S->wk->extp[k] = e != NULL;
-        if (!e) e = malloc(sizeof(double) * need);
+        if (!e) { e = brisk_try_malloc(sizeof(double) * need); if (!e) { tps_fail(S); return; } }
         memset(e, 0, sizeof(double) * need);
         for (int q = w; q < nr; q++) relind[rw[q]] = q - w;
     }
@@ -5445,17 +6352,18 @@ static inline __attribute__((always_inline)) void tps_bwd_node_i(const SChol *S,
  * larger part) is split by rows (forward: e = L21 x1) or by columns (backward: the dots L21' t) across the
  * threads; the diagonal triangle stays sequential. Every entry is formed by the same operations in the same order
  * as in tps_fwd_node_i / tps_bwd_node_i (e[q] adds lo[q] x_c over c ascending; the dots by tps_dot), so the
- * results are the same at any thread count and the same as the sequential code's. BRISK_SOLVEPAR=0 off. */
+ * results are the same at any thread count and the same as the sequential code's. */
 static int tps_par_node(const SChol *S, int k) {
     const int w = S->ss[k + 1] - S->ss[k], rest = S->pnr[k] - w;
-    return tps_tri_node(w) || (g_solvepar && rest >= 256 && (double)rest * w >= 65536.0);
+    return tps_tri_node(w) || (rest >= 256 && (double)rest * w >= 65536.0);
 }
 static void tps_fwd_node_par(const SChol *S, int k, double *xt, int *relind) {
     const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
     const int *rw = S->prow + S->prp[k];
     const double *P = S->pan + S->pbase[k];
     double *xs = xt + j0;
-    double *e = calloc((size_t)rest, sizeof(double));
+    double *e = brisk_try_calloc((size_t)rest ? (size_t)rest : 1, sizeof(double));
+    if (!e) { tps_fail(S); return; }
     S->wk->extp[k] = 0;
     for (int q = w; q < nr; q++) relind[rw[q]] = q - w;
     for (int u = S->sch_ptr[k]; u < S->sch_ptr[k + 1]; u++) {
@@ -5518,7 +6426,8 @@ static void tps_bwd_node_par(const SChol *S, int k, double *xt, double *t) {
     const double *P = S->pan + S->pbase[k];
     double *xs = xt + j0;
     for (int q = 0; q < rest; q++) t[q] = xt[rw[w + q]];
-    double *a1 = malloc(sizeof(double) * (size_t)w);
+    double *a1 = brisk_try_malloc(sizeof(double) * (size_t)w);
+    if (!a1) { tps_fail(S); return; }
     #pragma omp parallel for schedule(static)
     for (int c = 0; c < w; c++) a1[c] = tps_dot(P + (size_t)c * nr + w, t, rest);
     if (tps_tri_node(w)) { tps_bwd_tri(P, nr, w, xs, a1, 1); free(a1); return; }
@@ -5533,14 +6442,16 @@ static void tps_bwd_node_par(const SChol *S, int k, double *xt, double *t) {
     }
     free(a1);
 }
-static void tps_ensure(const SChol *S, int nt, int nr_) {
+static int tps_ensure(const SChol *S, int nt, int nr_) {
     struct SWk *W = S->wk;
     if (W->nspool < nt) {
         for (int t = 0; t < W->nspool; t++) free(W->spool[t].pool);
-        free(W->spool); W->spool = sx(sizeof(SPool) * nt); W->nspool = nt;
+        free(W->spool); W->spool = sx(sizeof(SPool) * nt); W->nspool = W->spool ? nt : 0;
     }
-    if (W->next < S->ns) { free(W->ext); W->ext = sx(sizeof(double *) * (S->ns + 1)); free(W->scnt); W->scnt = sx(sizeof(int) * (S->ns + 1)); free(W->extp); W->extp = sx(S->ns + 1); W->next = S->ns; }
+    if (W->next < S->ns) { free(W->ext); W->ext = sx(sizeof(double *) * (S->ns + 1)); free(W->scnt); W->scnt = sx(sizeof(int) * (S->ns + 1)); free(W->extp); W->extp = sx(S->ns + 1);
+        W->next = W->ext && W->scnt && W->extp ? S->ns : 0; }     /* (8 December 2026: a failure inside a parallel region returns, schol_oom) */
     (void)nr_;
+    return W->nspool >= nt && W->next >= S->ns;
 }
 /* unit: whole subtree of u, right-looking into x for rows inside the subtree (its columns
  * are the contiguous range [ss[sfd[u]], ss[u+1]) in postorder); rows outside go to the
@@ -5557,7 +6468,7 @@ static inline __attribute__((always_inline)) void tps_fwd_unit_i(const SChol *S,
         const int *rw = S->prow + S->prp[k];
         const double *P = S->pan + S->pbase[k];
         double *xs = xt + (size_t)j0 * nr_;
-        if ((size_t)rest * nr_ > tcap) { free(t); tcap = (size_t)rest * nr_ + 64; t = malloc(sizeof(double) * tcap); if (!g_tps_tp) { g_tps_tp = &t; tls_register(); } }
+        if ((size_t)rest * nr_ > tcap) { free(t); t = NULL; tcap = 0; t = malloc(sizeof(double) * ((size_t)rest * nr_ + 64)); brisk_persist(t); tcap = (size_t)rest * nr_ + 64; if (!g_tps_tp) { g_tps_tp = &t; tls_register(); } }
         if (rest > 0) memset(t, 0, sizeof(double) * (size_t)rest * nr_);
         for (int c = 0; c < w; c++) {
             const double *col = P + (size_t)c * nr;
@@ -5627,13 +6538,15 @@ static double tps_grain(void) { static double g = -1; if (g < 0) { const char *e
 #define TPS_GRAIN tps_grain()
 /* the children at positions [p0, p1) of node k's list that are units (not big), in turn */
 static void tps_bwd_kids(const SChol *S, int p0, int p1, double *xt, int nr_, const char *big, size_t tmax) {
-    double *tt = malloc(sizeof(double) * tmax);
+    double *tt = brisk_try_malloc(sizeof(double) * tmax);
+    if (!tt) { tps_fail(S); return; }
     for (int p = p0; p < p1; p++) { const int c = S->sch_idx[p]; if (!big[c]) tps_bwd_unit(S, c, xt, nr_, tt); }
     free(tt);
 }
 static void tps_bwd_task(const SChol *S, int k, double *xt, int nr_, const char *big, size_t tmax, const double *pw) {
     for (;;) {
-        double *t = malloc(sizeof(double) * tmax);
+        double *t = brisk_try_malloc(sizeof(double) * tmax);
+        if (!t) { tps_fail(S); return; }
         tps_bwd_node(S, k, xt, nr_, t);
         free(t);
         int next = -1, p0 = -1;
@@ -5695,9 +6608,11 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
 #ifdef _OPENMP
     nt = omp_in_parallel() ? 1 : omp_get_max_threads();
 #endif
-    fscr_ensure(S, nt, m);
-    tps_ensure(S, nt, nr_);
-    double *xt = malloc(sizeof(double) * (size_t)m * nr_);
+    if (!fscr_ensure(S, nt, m) || !tps_ensure(S, nt, nr_)) return;              /* (8 December 2026: inside an enclosing parallel region an allocation failed, schol_oom) */
+    __atomic_store_n(&S->wk->tps_bad, 0, __ATOMIC_RELAXED);
+    const int pm_ = brisk_par_mark();
+    double *xt = sxm(sizeof(double) * (size_t)m * nr_);
+    if (!xt) return;
     for (int r = 0; r < nr_; r++) for (int i = 0; i < m; i++) xt[(size_t)i * nr_ + r] = B[(size_t)S->perm[i] + (size_t)r * m];
     size_t tmax = 1;
     for (int k = 0; k < ns; k++) { const size_t rr = (size_t)(S->pnr[k] - (S->ss[k + 1] - S->ss[k])) * nr_; if (rr > tmax) tmax = rr; }
@@ -5705,16 +6620,16 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
     /* the units are fixed (not by the thread count): they define the order of additions */
     const double cut = totw / 256.0;
     char *big = sx(ns + 1);
+    if (!big) { free(xt); return; }
     for (int k = 0; k < ns; k++) { big[k] = S->ssub[k] >= cut; S->wk->scnt[k] = 0; }
     for (int k = 0; k < ns; k++) if (S->spar[k] >= 0 && big[S->spar[k]]) S->wk->scnt[S->spar[k]]++;
     static int tdbg = -1; if (tdbg < 0) tdbg = getenv("BRISK_TPSDBG") != NULL;
     double tt0 = tdbg ? omp_get_wtime() : 0, tt1 = 0, tt2 = 0;
     long ntk[4] = {0, 0, 0, 0};                         /* (BRISK_TPSDBG: units under big nodes, -, big nodes) */
-    static int tpser = -1; if (tpser < 0) tpser = getenv("BRISK_TPSERIAL") != NULL;
     /* 24 October 2026 (evening): the threads only when the factor holds two tasks' work (2 TPS_GRAIN) per thread; below
      * it the parallel regions cost more than they share (acopf_case118, SDP with SOCP: 78,320 panel entries, 0.071 s of
      * solves on one thread, 0.083 s at the best grain on four; case240_pserc_fr, 171,033: 0.113 and 0.106 s).
-     * BRISK_TPSMIN: the work per thread (entries; 0: always the threads), BRISK_TPSERIAL=1: never. */
+     * BRISK_TPSMIN: the work per thread (entries; 0: always the threads). */
     /* 8 November 2026: no longer serial below 64 supernodes; the tree's parallelism (tps_par, below) and the work per thread
      * decide alone, as they do above. The subtrees' path gives the serial path's bits (the units fix the order of the
      * additions): a user's unsteady Navier-Stokes model the same X and y at 1 and 4 threads and with the old rule. On 52
@@ -5732,7 +6647,8 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
      * order; dano3_3 1.06, qap15 1.10, dfl001 1.26, where dfl001's large root nodes keep their threads; rail01 4.3 and
      * irish-electricity 21.7 keep the subtrees on the threads). BRISK_TPSPAR=x: the threshold (0: always the threads) */
     if (S->tps_par <= 0) {
-        double *c = calloc((size_t)ns + 1, sizeof(double)), *cm = calloc((size_t)ns + 1, sizeof(double)), tot = 0, crit = 0;
+        double *c = sx(sizeof(double) * ((size_t)ns + 1)), *cm = sx(sizeof(double) * ((size_t)ns + 1)), tot = 0, crit = 0;
+        if (!c || !cm) { free(c); free(cm); free(big); free(xt); return; }
         for (int k = 0; k < ns; k++) { const double w = S->ss[k + 1] - S->ss[k], e = w * S->pnr[k] - w * (w - 1) / 2; tot += e; c[k] = e + cm[k];
             if (S->spar[k] >= 0) { if (c[k] > cm[S->spar[k]]) cm[S->spar[k]] = c[k]; } else if (c[k] > crit) crit = c[k]; }
         Sm->tps_par = crit > 0 ? tot / crit : 1.0;
@@ -5740,7 +6656,7 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
     }
     static double tpspar = -1; if (tpspar < 0) { const char *e = getenv("BRISK_TPSPAR"); tpspar = e ? atof(e) : 1.5; }
     if (tdbg) { int nbig = 0; for (int k = 0; k < ns; k++) nbig += big[k]; static int once = 0; if (!once++) printf("   [tps: %d big nodes of %d; parallelism %.2f]\n", nbig, ns, S->tps_par); }
-    if (nt <= 1 || ns < tpsns || tpser || pwt * nr_ < nt * tpsmin || S->tps_par < tpspar) {
+    if (nt <= 1 || ns < tpsns || pwt * nr_ < nt * tpsmin || S->tps_par < tpspar) {
         const int npar = nt > 1 && nr_ == 1;          /* (one right-hand side: the nodes' off-diagonal parts on the threads) */
         for (int k = 0; k < ns; k++) {
             if (!big[k] && (S->spar[k] < 0 || big[S->spar[k]])) tps_fwd_unit(S, k, xt, nr_);
@@ -5749,8 +6665,8 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
         if (S->sgn) for (int i = 0; i < m; i++) if (S->sgn[i] < 0) for (int r = 0; r < nr_; r++) xt[(size_t)i * nr_ + r] = -xt[(size_t)i * nr_ + r];
         if (mid) mid(mctx, xt);
         if (tdbg) tt1 = omp_get_wtime();
-        double *t = malloc(sizeof(double) * tmax);
-        for (int k = ns - 1; k >= 0; k--) { if (npar && tps_par_node(S, k)) tps_bwd_node_par(S, k, xt, t); else tps_bwd_node(S, k, xt, nr_, t); }
+        double *t = sxm(sizeof(double) * tmax);
+        if (t) for (int k = ns - 1; k >= 0; k--) { if (npar && tps_par_node(S, k)) tps_bwd_node_par(S, k, xt, t); else tps_bwd_node(S, k, xt, nr_, t); }
         free(t);
         if (tdbg) { tt2 = omp_get_wtime(); static int cnt = 0; if (cnt++ < 3) printf("   [tps serial: fwd %.1f ms bwd %.1f ms]\n", 1e3 * (tt1 - tt0), 1e3 * (tt2 - tt1)); }
         for (int k = 0; k < ns; k++) if (S->spar[k] < 0 && S->wk->ext[k]) { free(S->wk->ext[k]); S->wk->ext[k] = NULL; }
@@ -5762,8 +6678,9 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
          * microseconds of arithmetic (38 solves, 6.8 s of a 9.4 s run). The trees share no update, so the arithmetic and
          * its order are those of one task per tree */
         /* (24 October, evening: the units under big nodes too, in groups of TPS_GRAIN factor entries in postorder) */
-        double *pw = malloc(sizeof(double) * (ns + 1));
-        int *ub = malloc(sizeof(int) * (ns + 1)), nub = 0, u0 = 0;
+        double *pw = sxm(sizeof(double) * (ns + 1));
+        int *ub = sxm(sizeof(int) * (ns + 1)), nub = 0, u0 = 0;
+        if (!pw || !ub) { free(pw); free(ub); free(big); free(xt); return; }
         double uw = 0;
         pw[0] = 0; for (int k = 0; k < ns; k++) pw[k + 1] = pw[k] + (double)S->pnr[k] * (S->ss[k + 1] - S->ss[k]);
         #pragma omp parallel
@@ -5809,6 +6726,7 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
             }
         }
         for (int k = 0; k < ns; k++) if (S->spar[k] < 0 && S->wk->ext[k]) { free(S->wk->ext[k]); S->wk->ext[k] = NULL; }
+        if (brisk_par_failed(pm_)) { free(pw); free(ub); free(big); free(xt); schol_oom(); return; }    /* (8 December 2026, ISSUES 978: on this thread, after the region) */
         if (S->sgn) for (int i = 0; i < m; i++) if (S->sgn[i] < 0) for (int r = 0; r < nr_; r++) xt[(size_t)i * nr_ + r] = -xt[(size_t)i * nr_ + r];
         if (mid) mid(mctx, xt);
         if (tdbg) tt1 = omp_get_wtime();
@@ -5827,7 +6745,7 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
                     if (bw >= cut) {
                         const int lo = b0, hi = k;
                         #pragma omp task firstprivate(lo, hi)
-                        { double *tt = malloc(sizeof(double) * tmax); for (int u = lo; u <= hi; u++) if (S->spar[u] < 0 && !big[u]) tps_bwd_unit(S, u, xt, nr_, tt); free(tt); }
+                        { double *tt = brisk_try_malloc(sizeof(double) * tmax); if (!tt) tps_fail(S); else for (int u = lo; u <= hi; u++) if (S->spar[u] < 0 && !big[u]) tps_bwd_unit(S, u, xt, nr_, tt); free(tt); }
                         b0 = -1; bw = 0;
                     }
                 }
@@ -5835,11 +6753,12 @@ static void schol_solve_tp_(const SChol *S, double *B, int nr_, void (*mid)(void
             if (b0 >= 0) {
                 const int lo = b0, hi = ns - 1;
                 #pragma omp task firstprivate(lo, hi)
-                { double *tt = malloc(sizeof(double) * tmax); for (int u = lo; u <= hi; u++) if (S->spar[u] < 0 && !big[u]) tps_bwd_unit(S, u, xt, nr_, tt); free(tt); }
+                { double *tt = brisk_try_malloc(sizeof(double) * tmax); if (!tt) tps_fail(S); else for (int u = lo; u <= hi; u++) if (S->spar[u] < 0 && !big[u]) tps_bwd_unit(S, u, xt, nr_, tt); free(tt); }
             }
         }
         free(pw); free(ub);
     }
+    if (brisk_par_failed(pm_)) { free(big); free(xt); schol_oom(); return; }    /* (8 December 2026, ISSUES 978: on this thread, after the regions) */
     if (tdbg && !(nt <= 1 || ns < tpsns)) {
         tt2 = omp_get_wtime(); static int cnt = 0;
         if (cnt++ < 3) { size_t nz = 0; for (int k = 0; k < ns; k++) nz += (size_t)S->pnr[k] * (S->ss[k + 1] - S->ss[k]);
@@ -5868,9 +6787,21 @@ static _Thread_local int g_solve_nt = 0;     /* (the large supernodes' solve: th
 #define SBIG_R 512
 static int g_solve_big = -1;
 static size_t g_solve_big_min = 0;
+/* (17 November 2026, the SOCP developer) every supernode whose first block has two chunks of rows below it, not only the widest.
+ * A solve with one right-hand side reads each entry of the factor once and runs at the memory's speed for one core whatever
+ * the supernode's width (truss design, SOCP, 34,560 rows, the normal equations under nested dissection: 0.57-0.61 ns an entry
+ * in the supernodes of 65 to 511 columns, which held half of the entries and took 2.2 s of the solves' 4.0 s, the same at 1, 2
+ * and 4 threads; the tree has no subtrees to divide, three quarters of the entries in its 30 top supernodes). A chunk holds
+ * about SBIG_B * SBIG_R entries of the block whatever the block's width (sbig_rows: SBIG_R rows for a full block, more for a
+ * narrower one), so a region on the threads has the same work to share for narrow and wide blocks. The chunks depend on the
+ * supernode's shape only. BRISK_SOLVEBIG=2: the rule of 10 November (512 columns and 2e6 entries) */
+static inline int sbig_rows(int cb) { const int r = (SBIG_B * SBIG_R + cb - 1) / cb; return (r + SBIG_R - 1) / SBIG_R * SBIG_R; }
 static int sbig_on(size_t w, size_t nr) {
     if (g_solve_big < 0) { const char *e = getenv("BRISK_SOLVEBIG"); g_solve_big = e ? atoi(e) : 1; const char *f = getenv("BRISK_SOLVEBIGMIN"); g_solve_big_min = f ? (size_t)atol(f) : (size_t)2000000; }
-    return g_solve_big > 0 && g_solve_nt > 0 && w >= 2 * SBIG_B && w * nr >= g_solve_big_min;     /* (only for a caller that passed its thread count: the other solvers' bits unchanged) */
+    if (g_solve_big <= 0 || g_solve_nt <= 0) return 0;     /* (only for a caller that passed its thread count: the other solvers' bits unchanged) */
+    if (g_solve_big == 2) return w >= 2 * SBIG_B && w * nr >= g_solve_big_min;
+    const size_t cb = w < SBIG_B ? w : SBIG_B;
+    return w >= 16 && nr >= cb + 2 * (size_t)sbig_rows((int)cb);
 }
 static void sbig_fwd(const double *P, int nr, int w, double *z) {
     int nt = 1;
@@ -5883,11 +6814,11 @@ static void sbig_fwd(const double *P, int nr, int w, double *z) {
         BL(dtrsv_)("L", "N", "N", &cb, P + (size_t)c0 * nr + c0, &nr, z + c0, &IONE);
         const int r0 = c0 + cb, R = nr - r0;
         if (R <= 0) continue;
-        const int nch = (R + SBIG_R - 1) / SBIG_R;
+        const int rc = g_solve_big == 2 ? SBIG_R : sbig_rows(cb), nch = (R + rc - 1) / rc;
         const double mone = -1.0;
         #pragma omp parallel for schedule(dynamic, 1) num_threads(nt) if (nt > 1 && nch > 1)
         for (int ch = 0; ch < nch; ch++) {
-            const int a = r0 + ch * SBIG_R; int rr = nr - a < SBIG_R ? nr - a : SBIG_R;
+            const int a = r0 + ch * rc; int rr = nr - a < rc ? nr - a : rc;
             BL(dgemv_)("N", &rr, &cb, &mone, P + (size_t)c0 * nr + a, &nr, z + c0, &IONE, &DONE, z + a, &IONE);
         }
     }
@@ -5902,10 +6833,10 @@ static void sbig_bwd(const double *P, int nr, int w, double *z, double *part) {
         int cb = w - c0 < SBIG_B ? w - c0 : SBIG_B;
         const int r0 = c0 + cb, R = nr - r0;
         if (R > 0) {
-            const int nch = (R + SBIG_R - 1) / SBIG_R;
+            const int rc = g_solve_big == 2 ? SBIG_R : sbig_rows(cb), nch = (R + rc - 1) / rc;
             #pragma omp parallel for schedule(dynamic, 1) num_threads(nt) if (nt > 1 && nch > 1)
             for (int ch = 0; ch < nch; ch++) {
-                const int a = r0 + ch * SBIG_R; int rr = nr - a < SBIG_R ? nr - a : SBIG_R;
+                const int a = r0 + ch * rc; int rr = nr - a < rc ? nr - a : rc;
                 BL(dgemv_)("T", &rr, &cb, &DONE, P + (size_t)c0 * nr + a, &nr, z + a, &IONE, &DZERO, part + (size_t)ch * SBIG_B, &IONE);
             }
             for (int ch = 0; ch < nch; ch++) { const double *pp = part + (size_t)ch * SBIG_B; for (int c = 0; c < cb; c++) z[c0 + c] -= pp[c]; }
@@ -5917,11 +6848,32 @@ static _Thread_local double *g_sbig_z = NULL, *g_sbig_part = NULL; static _Threa
 static int sbig_buf(const SChol *S, int nr) {     /* (per thread: z and the chunks' partial sums; kept between solves, sized up only) */
     (void)S;
     if ((size_t)nr <= g_sbig_n) return 1;
-    free(g_sbig_z); free(g_sbig_part);
-    g_sbig_z = (double *)malloc(sizeof(double) * (size_t)nr);
-    g_sbig_part = (double *)malloc(sizeof(double) * ((size_t)(nr / SBIG_R + 2) * SBIG_B));
+    free(g_sbig_z); free(g_sbig_part); g_sbig_z = g_sbig_part = NULL; g_sbig_n = 0;
+    /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
+    g_sbig_z = (double *)brisk_try_malloc(sizeof(double) * (size_t)nr); brisk_persist(g_sbig_z);
+    g_sbig_part = (double *)brisk_try_malloc(sizeof(double) * ((size_t)(nr / SBIG_R + 2) * SBIG_B)); brisk_persist(g_sbig_part);
     if (!g_sbig_z || !g_sbig_part) { free(g_sbig_z); free(g_sbig_part); g_sbig_z = g_sbig_part = NULL; g_sbig_n = 0; return 0; }
     g_sbig_n = (size_t)nr; return 1;
+}
+/* one supernode of a solve by the kernel above: 1 when done, 0 when the supernode is not one of its (or no memory) */
+static int sbig_node_fwd(const SChol *S, int k, double *x) {
+    const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
+    if (!sbig_on((size_t)w, (size_t)nr) || !sbig_buf(S, nr)) return 0;
+    const int *rw = S->prow + S->prp[k]; double *xs = x + j0, *z = g_sbig_z;
+    memcpy(z, xs, sizeof(double) * (size_t)w); memset(z + w, 0, sizeof(double) * (size_t)rest);
+    sbig_fwd(S->pan + S->pbase[k], nr, w, z);
+    memcpy(xs, z, sizeof(double) * (size_t)w);
+    for (int q = 0; q < rest; q++) x[rw[w + q]] += z[w + q];
+    return 1;
+}
+static int sbig_node_bwd(const SChol *S, int k, double *x) {
+    const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
+    if (!sbig_on((size_t)w, (size_t)nr) || !sbig_buf(S, nr)) return 0;
+    const int *rw = S->prow + S->prp[k]; double *xs = x + j0, *z = g_sbig_z;
+    memcpy(z, xs, sizeof(double) * (size_t)w); for (int q = 0; q < rest; q++) z[w + q] = x[rw[w + q]];
+    sbig_bwd(S->pan + S->pbase[k], nr, w, z, g_sbig_part);
+    memcpy(xs, z, sizeof(double) * (size_t)w);
+    return 1;
 }
 /* solve M x = b in place (original indexing) */
 /* 1: single right-hand sides by the sequential supernode loops (the cone solver: 1.2 to 1.5 times faster on one thread) */
@@ -5935,14 +6887,14 @@ void schol_set_solve_nt(int nt) { g_solve_nt = nt; }
  * caller makes its own sweeps) */
 int schol_solve_mid(const SChol *S, double *b, void (*mid)(void *, double *), void *ctx) {
     if (!S->pan || S->sgn) return 0;
-    if (g_tps < 0) g_tps = getenv("BRISK_SOLVEOLD") == NULL;
+    if (g_tps < 0) g_tps = 1;
     if (!(g_tps && S->spar && !g_solve_seq)) return 0;
     double t0 = omp_get_wtime(); schol_solve_tp_(S, b, 1, mid, ctx); g_tmv[1] += omp_get_wtime() - t0; g_nmv[1] += 1;
     return 1;
 }
 void schol_solve(const SChol *S, double *b, double *work) {
     if (!S->pan) { static int w = 0; if (!w++) fprintf(stderr, "brisk: internal: sparse solve without a factor\n"); memset(b, 0, sizeof(double) * S->m); return; }
-    if (g_tps < 0) g_tps = getenv("BRISK_SOLVEOLD") == NULL;
+    if (g_tps < 0) g_tps = 1;
     if (g_tps && S->spar && !g_solve_seq) { schol_solve_tp(S, b, 1); return; }
     const int m = S->m;
     double *x = work;
@@ -6040,11 +6992,17 @@ void schol_solve(const SChol *S, double *b, double *work) {
  * each node is the sequential solve's, so the bits are the same at any thread count (not the sequential solve's: the top's
  * rows get their updates summed by tasks). */
 #define SP_NTASK 64
-typedef struct SPart { int ok, ntask, *tlo, *thi, *order, ntop, *top, ntc, *topidx; double *buf; int maxrest, nta; double *tacc; } SPart;
+typedef struct SPart { int ok, ntask, *tlo, *thi, *order, ntop, *top, ntc, *topidx; double *buf; int maxrest, nta; double *tacc;
+    double *xm, *tm, *bm; size_t xmn, tmn, bmn; int mrest; int *tcp, *tci; double *acc; } SPart;      /* (tcp, tci: each task's top columns, ascending; acc: their sums) */      /* (xm, tm, bm: the work of schol_solve_block) */
 void schol_part_free(SChol *S) {
     SPart *P = S->part; if (!P) return;
-    free(P->tlo); free(P->thi); free(P->order); free(P->top); free(P->topidx); free(P->buf); free(P->tacc); free(P); S->part = NULL;
+    free(P->tlo); free(P->thi); free(P->order); free(P->top); free(P->topidx); free(P->buf); free(P->tacc); free(P->xm); free(P->tm); free(P->bm); free(P->tcp); free(P->tci); free(P->acc); free(P); S->part = NULL;
 }
+typedef struct { double w; int a; } SpTaskW;
+static int sp_taskw_cmp(const void *x_, const void *y_) { const SpTaskW *x = (const SpTaskW *)x_, *y = (const SpTaskW *)y_; return x->w > y->w ? -1 : x->w < y->w ? 1 : (x->a > y->a) - (x->a < y->a); }
+static int cmp_int_asc(const void *a, const void *b);
+static _Thread_local double g_part_topmax = 0;
+void schol_set_part_topmax(double f) { g_part_topmax = f; }
 static void sp_build(SChol *S) {
     SPart *P = (SPart *)calloc(1, sizeof(SPart)); S->part = P; if (!P) return;
     const int ns = S->ns, m = S->m;
@@ -6085,7 +7043,13 @@ static void sp_build(SChol *S) {
         for (int a = 0; a < n2; a++) { P->tlo[a] = lo2[a]; P->thi[a] = hi2[a]; tw[a] = w2[a]; }
         ntask = n2; free(ord); free(lo2); free(hi2); free(w2);
     }
-    if (post && ntask >= 4 && wtop <= 0.5 * tot) {
+    /* (23 November 2026, the SOCP developer) the largest share of the work in the top: one half by default; the SOCP solver sets no
+     * limit for its own factors (schol_set_part_topmax): METIS's orders put most of the work in the top (truss design, SOCP: 75 %),
+     * whose large supernodes are solved on the threads anyway, and the subtrees' quarter then runs in parallel too (52 SOCPs and
+     * mesh-like ones: 0.978, truss design's solves 3.3 -> 2.0 s; bench/socp_1123/threads/NOTES.md). BRISK_SPARTTOP=f: f for all */
+    static double topenv = -2; if (topenv < -1) { const char *e_ = getenv("BRISK_SPARTTOP"); topenv = e_ ? atof(e_) : -1.0; }
+    const double topmax = topenv >= 0 ? topenv : g_part_topmax > 0 ? g_part_topmax : 0.5;
+    if (post && ntask >= 4 && wtop <= topmax * tot) {
         P->top = (int *)malloc(sizeof(int) * (size_t)(ntop + 1)); int t = 0;
         for (int k = 0; k < ns; k++) if (istop[k]) P->top[t++] = k;
         P->topidx = (int *)malloc(sizeof(int) * (size_t)m); for (int i = 0; i < m; i++) P->topidx[i] = -1;
@@ -6093,10 +7057,44 @@ static void sp_build(SChol *S) {
         int maxrest = 1; for (int k = 0; k < ns; k++) { const int r = S->pnr[k] - (S->ss[k + 1] - S->ss[k]); if (r > maxrest) maxrest = r; }
         P->order = (int *)malloc(sizeof(int) * (size_t)(ntask + 1));
         for (int a = 0; a < ntask; a++) P->order[a] = a;
-        for (int a = 1; a < ntask; a++) { const int v = P->order[a]; int b = a; while (b > 0 && tw[P->order[b - 1]] < tw[v]) { P->order[b] = P->order[b - 1]; b--; } P->order[b] = v; }
+        /* (16 November 2026, the SOCP developer) the tasks by decreasing work, equal ones in their order: a sort of n log n steps for many
+         * tasks (the insertion sort is quadratic; the same line of the SOCP solver's column factorization took 23.5 s on a tree whose
+         * top is one long chain, 272,580 subtrees). The same order as before. */
+        int sorted_ = 0;
+        if (ntask > 64) { SpTaskW *tq_ = (SpTaskW *)brisk_try_malloc(sizeof(SpTaskW) * (size_t)ntask);
+            if (tq_) { sorted_ = 1; for (int a = 0; a < ntask; a++) { tq_[a].w = tw[a]; tq_[a].a = a; } qsort(tq_, (size_t)ntask, sizeof(SpTaskW), sp_taskw_cmp); for (int a = 0; a < ntask; a++) P->order[a] = tq_[a].a; free(tq_); } }
+        if (!sorted_) for (int a = 1; a < ntask; a++) { const int v = P->order[a]; int b = a; while (b > 0 && tw[P->order[b - 1]] < tw[v]) { P->order[b] = P->order[b - 1]; b--; } P->order[b] = v; }
         P->ntask = ntask; P->ntop = ntop; P->ntc = ntc; P->maxrest = maxrest;
-        P->buf = (double *)malloc(sizeof(double) * ((size_t)ntask * (ntc ? ntc : 1)));
+        P->buf = (double *)brisk_try_malloc(sizeof(double) * ((size_t)ntask * (ntc ? ntc : 1)));
         P->ok = P->buf != NULL && (double)ntask * ntc <= 5e7;
+        /* (23 November 2026, the SOCP developer) each task's top columns: the rows of its supernodes that lie in the top, ascending. The
+         * solve clears and sums only these: clearing and summing the whole buffer cost ntask x ntc a solve (socp_manysmall, SOCP: 1,038
+         * tasks and 8,829 top columns, 27 ms a solve against 3 ms sequential). The sums still run in task order over each column,
+         * the omitted terms being exact zeros: the same bits */
+        if (P->ok) {
+            int *mk = (int *)brisk_try_malloc(sizeof(int) * ((size_t)ntc + 1)); size_t tot_ = 0, cap_ = (size_t)ntask * 16 + 64;
+            P->tcp = (int *)brisk_try_malloc(sizeof(int) * ((size_t)ntask + 1)); P->tci = (int *)brisk_try_malloc(sizeof(int) * cap_); P->acc = (double *)brisk_try_malloc(sizeof(double) * ((size_t)ntc + 1));
+            if (!mk || !P->tcp || !P->tci || !P->acc) { free(mk); free(P->tcp); free(P->tci); free(P->acc); P->tcp = P->tci = NULL; P->acc = NULL; }
+            else {
+                for (int c = 0; c < ntc; c++) mk[c] = -1;
+                P->tcp[0] = 0;
+                for (int a = 0; a < ntask && P->tci; a++) {
+                    const size_t st_ = tot_;
+                    for (int k = P->tlo[a]; k <= P->thi[a]; k++) {
+                        const int *rw = S->prow + S->prp[k]; const int nr = S->pnr[k];
+                        for (int q = 0; q < nr; q++) { const int c = P->topidx[rw[q]]; if (c < 0 || mk[c] == a) continue; mk[c] = a;
+                            if (tot_ == cap_) { cap_ *= 2; int *t_ = (int *)brisk_try_realloc(P->tci, sizeof(int) * cap_); if (!t_) { free(P->tci); P->tci = NULL; break; } P->tci = t_; }
+                            P->tci[tot_++] = c; }
+                        if (!P->tci) break;
+                    }
+                    if (!P->tci) break;
+                    qsort(P->tci + st_, tot_ - st_, sizeof(int), cmp_int_asc);
+                    P->tcp[a + 1] = (int)tot_;
+                }
+                if (!P->tci) { free(P->tcp); free(P->acc); P->tcp = NULL; P->acc = NULL; }
+                free(mk);
+            }
+        }
     }
     if (getenv("BRISK_SPARTDBG")) fprintf(stderr, "[the solve by subtrees: %d tasks, %d top supernodes of %d (%d columns), the top's work %.1f %%, postorder %d, %s]\n", ntask, ntop, ns, P->ntc, 100.0 * wtop / fmax(tot, 1), post, P->ok ? "used" : "not used");
     free(w); free(tw); free(cnt); free(head); free(nxt); free(stk); free(istask); free(istop);
@@ -6173,7 +7171,7 @@ int schol_solve_part(SChol *S, double *b, double *work, int nt) {
     SPart *P = S->part;
     if (!P || !P->ok) return 1;
     if (nt < 1) nt = 1;
-    if (P->nta < nt) { free(P->tacc); P->tacc = (double *)malloc(sizeof(double) * (size_t)nt * (P->maxrest + 1)); P->nta = P->tacc ? nt : 0; if (!P->tacc) return 1; }
+    if (P->nta < nt) { free(P->tacc); P->tacc = (double *)brisk_try_malloc(sizeof(double) * (size_t)nt * (P->maxrest + 1)); P->nta = P->tacc ? nt : 0; if (!P->tacc) return 1; }
     const int m = S->m;
     double *x = work;
     for (int i = 0; i < m; i++) x[i] = b[S->perm[i]];
@@ -6187,9 +7185,15 @@ int schol_solve_part(SChol *S, double *b, double *work, int nt) {
         const int me = 0;
 #endif
         double *tb = P->buf + (size_t)tk * ntc, *ta = P->tacc + (size_t)me * (P->maxrest + 1);
-        memset(tb, 0, sizeof(double) * (size_t)ntc);
+        if (P->tcp) for (int q = P->tcp[tk]; q < P->tcp[tk + 1]; q++) tb[P->tci[q]] = 0.0;
+        else memset(tb, 0, sizeof(double) * (size_t)ntc);
         for (int k = P->tlo[tk]; k <= P->thi[tk]; k++) sp_fwd(S, k, x, ta, P->topidx, tb);
     }
+    if (P->tcp) {       /* (the tasks' updates of each top column summed in task order, over the columns each task touches) */
+        double *acc = P->acc; for (int c = 0; c < ntc; c++) acc[c] = 0.0;
+        for (int tk = 0; tk < P->ntask; tk++) { const double *tb = P->buf + (size_t)tk * ntc; for (int q = P->tcp[tk]; q < P->tcp[tk + 1]; q++) acc[P->tci[q]] += tb[P->tci[q]]; }
+        for (int a = 0; a < P->ntop; a++) { const int k = P->top[a]; for (int j = S->ss[k]; j < S->ss[k + 1]; j++) x[j] -= acc[P->topidx[j]]; }
+    } else
     for (int a = 0; a < P->ntop; a++) {
         const int k = P->top[a];
         for (int j = S->ss[k]; j < S->ss[k + 1]; j++) {      /* (the tasks' updates of this column, in task order) */
@@ -6198,9 +7202,11 @@ int schol_solve_part(SChol *S, double *b, double *work, int nt) {
             x[j] -= u;
         }
     }
-    for (int a = 0; a < P->ntop; a++) sp_fwd(S, P->top[a], x, P->tacc, NULL, NULL);
+    /* (17 November 2026, the SOCP developer) the top's supernodes on the threads inside them (sbig_*: the same bits at any thread
+     * count), for a caller that passed its thread count (schol_set_solve_nt); they ran on one thread */
+    for (int a = 0; a < P->ntop; a++) if (!sbig_node_fwd(S, P->top[a], x)) sp_fwd(S, P->top[a], x, P->tacc, NULL, NULL);
     if (S->sgn) for (int i = 0; i < m; i++) if (S->sgn[i] < 0) x[i] = -x[i];
-    for (int a = P->ntop - 1; a >= 0; a--) sp_bwd(S, P->top[a], x, P->tacc);
+    for (int a = P->ntop - 1; a >= 0; a--) if (!sbig_node_bwd(S, P->top[a], x)) sp_bwd(S, P->top[a], x, P->tacc);
     #pragma omp parallel for schedule(dynamic, 1) num_threads(nt) if (nt > 1)
     for (int a = 0; a < P->ntask; a++) {
         const int tk = P->order[a];
@@ -6216,85 +7222,201 @@ int schol_solve_part(SChol *S, double *b, double *work, int nt) {
     return 0;
 }
 
-/* Two right-hand sides at once (b1, b2 in original ordering, overwritten), reading L once:
- * the solves are memory-bound on L (4.22; the paired Schur solves of the embedding were
- * two full passes). work: 2 m doubles; S->acc must hold 2 * max rest (allocated here). */
-void schol_solve2(const SChol *S, double *b1, double *b2, double *work) {
-    if (!S->pan) { static int w = 0; if (!w++) fprintf(stderr, "brisk: internal: sparse solve without a factor\n"); memset(b1, 0, sizeof(double) * S->m); memset(b2, 0, sizeof(double) * S->m); return; }
-    if (g_tps < 0) g_tps = getenv("BRISK_SOLVEOLD") == NULL;
-    if (g_tps && S->spar) {
-        const int m = S->m;
-        double *B2 = malloc(sizeof(double) * 2 * (size_t)m);
-        memcpy(B2, b1, sizeof(double) * m); memcpy(B2 + m, b2, sizeof(double) * m);
-        schol_solve_tp(S, B2, 2);
-        memcpy(b1, B2, sizeof(double) * m); memcpy(b2, B2 + m, sizeof(double) * m);
-        free(B2); return;
-    }
-    const int m = S->m;
-    double *x = work, *y = work + m;
-    for (int i = 0; i < m; i++) { x[i] = b1[S->perm[i]]; y[i] = b2[S->perm[i]]; }
-    if (!g_solve_blas) { const char *e = getenv("BRISK_SOLVEBLAS"); g_solve_blas = e ? (size_t)atol(e) : 4096; }
-    SChol *Sm = (SChol *)S;
-    {
-        size_t need = 0;
-        for (int k = 0; k < S->ns; k++) { size_t r = (size_t)(S->pnr[k] - (S->ss[k + 1] - S->ss[k])); if (r > need) need = r; }
-        need = 2 * need + 2;
-        if (need > Sm->t2cap) { free(Sm->t2); Sm->t2 = sx(sizeof(double) * need); Sm->t2cap = need; }
-    }
-    double *restrict t = Sm->t2;
-    const int two = 2;
-    for (int k = 0; k < S->ns; k++) {                                /* forward */
-        const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
-        const int *rw = S->prow + S->prp[k];
-        const double *restrict Pk = S->pan + S->pbase[k];
-        double *restrict xs = x + j0, *restrict ys = y + j0;
-        if ((size_t)w * nr > g_solve_blas) {
-            BL(dtrsm_)("L", "L", "N", "N", &w, &two, &DONE, Pk, &nr, xs, &m);
-            if (rest > 0) {
-                BL(dgemm_)("N", "N", &rest, &two, &w, &DONE, Pk + w, &nr, xs, &m, &DZERO, t, &rest);
-                for (int q = 0; q < rest; q++) { x[rw[w + q]] -= t[q]; y[rw[w + q]] -= t[rest + q]; }
-            }
-            continue;
+/* (16 November 2026, the SOCP developer) nb right-hand sides through the factor together: schol_solve_block.
+ * The work of several solves with one factor is arranged by what limits each part of the elimination tree:
+ * - the subtrees of schol_solve_part's cut (many small supernodes: index loads and scattered updates) hold the right-hand sides
+ *   interleaved (x[i nb + b]: entry i of right-hand side b), so that each supernode's entries and row indices are read once and
+ *   applied to all of them by loops whose innermost index is b (contiguous, unrolled for nb = 2, 3, 4); the subtrees side by side
+ *   on the threads, their updates of the top's rows summed in task order;
+ * - the top of the tree (few large dense blocks: arithmetic) takes each right-hand side on its own thread, with the
+ *   sequential solve's kernels on a contiguous vector. A factor without a cut (a dense one) is all top.
+ * The operations and their order for a right-hand side depend on the tree and on nb only, never on the thread count.
+ * B: m x nb, column-major, original ordering, solved in place. Returns 0 when done, 1 when not (no factor, no memory). */
+static inline __attribute__((always_inline)) void spb_fwd_(const SChol *S, int k, double *restrict x, const int nb, double *restrict t, const int *topidx, double *tb) {
+    const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
+    const int *rw = S->prow + S->prp[k];
+    const double *restrict Pk = S->pan + S->pbase[k];
+    double *restrict xs = x + (size_t)j0 * nb;
+    if ((size_t)w * nr > g_solve_blas) {
+        BL(dtrsm_)("R", "L", "T", "N", &nb, &w, &DONE, Pk, &nr, xs, &nb);
+        if (rest > 0) BL(dgemm_)("N", "T", &nb, &rest, &w, &DONE, xs, &nb, Pk + w, &nr, &DZERO, t, &nb);
+    } else if (w == 1) {
+        const double d = Pk[0];
+        for (int b = 0; b < nb; b++) xs[b] /= d;
+        const double *restrict lo = Pk + 1; const int *restrict rwr = rw + 1;
+        for (int q = 0; q < rest; q++) {
+            const int r = rwr[q]; const double l = lo[q];
+            if (tb && topidx[r] >= 0) { double *restrict o = tb + (size_t)topidx[r] * nb; for (int b = 0; b < nb; b++) o[b] += l * xs[b]; }
+            else { double *restrict o = x + (size_t)r * nb; for (int b = 0; b < nb; b++) o[b] -= l * xs[b]; }
         }
-        double *restrict t1 = t, *restrict t2 = t + rest;
-        for (int q = 0; q < rest; q++) { t1[q] = 0; t2[q] = 0; }
+        return;
+    } else {
         for (int c = 0; c < w; c++) {
-            const double *restrict col = Pk + (size_t)c * nr;
-            const double ic = 1.0 / col[c];
-            const double xc = xs[c] * ic, yc = ys[c] * ic;
-            xs[c] = xc; ys[c] = yc;
-            for (int r = c + 1; r < w; r++) { xs[r] -= col[r] * xc; ys[r] -= col[r] * yc; }
-            const double *restrict lo = col + w;
-            for (int q = 0; q < rest; q++) { t1[q] += lo[q] * xc; t2[q] += lo[q] * yc; }
+            const double *restrict col = Pk + (size_t)c * nr; double *restrict xc = xs + (size_t)c * nb;
+            for (int b = 0; b < nb; b++) xc[b] /= col[c];
+            for (int r = c + 1; r < w; r++) { const double l = col[r]; double *restrict xr = xs + (size_t)r * nb; for (int b = 0; b < nb; b++) xr[b] -= l * xc[b]; }
         }
-        for (int q = 0; q < rest; q++) { x[rw[w + q]] -= t1[q]; y[rw[w + q]] -= t2[q]; }
-    }
-    if (S->sgn) for (int i = 0; i < m; i++) if (S->sgn[i] < 0) { x[i] = -x[i]; y[i] = -y[i]; }
-    for (int k = S->ns - 1; k >= 0; k--) {                           /* backward */
-        const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
-        const int *rw = S->prow + S->prp[k];
-        const double *restrict Pk = S->pan + S->pbase[k];
-        double *restrict xs = x + j0, *restrict ys = y + j0;
-        double *restrict t1 = t, *restrict t2 = t + rest;
-        for (int q = 0; q < rest; q++) { t1[q] = x[rw[w + q]]; t2[q] = y[rw[w + q]]; }
-        if ((size_t)w * nr > g_solve_blas) {
-            double mone = -1.0;
-            if (rest > 0) BL(dgemm_)("T", "N", &w, &two, &rest, &mone, Pk + w, &nr, t, &rest, &DONE, xs, &m);
-            BL(dtrsm_)("L", "L", "T", "N", &w, &two, &DONE, Pk, &nr, xs, &m);
-            continue;
-        }
-        for (int c = w - 1; c >= 0; c--) {
-            const double *restrict col = Pk + (size_t)c * nr;
-            double v1 = xs[c], v2 = ys[c];
-            const double *restrict lo = col + w;
-            for (int q = 0; q < rest; q++) { v1 -= lo[q] * t1[q]; v2 -= lo[q] * t2[q]; }
-            for (int r = c + 1; r < w; r++) { v1 -= col[r] * xs[r]; v2 -= col[r] * ys[r]; }
-            const double ic = 1.0 / col[c];
-            xs[c] = v1 * ic; ys[c] = v2 * ic;
+        if (rest > 0) {
+            memset(t, 0, sizeof(double) * (size_t)rest * nb);
+            for (int c = 0; c < w; c++) {
+                const double *restrict lo = Pk + (size_t)c * nr + w; const double *restrict xc = xs + (size_t)c * nb;
+                for (int q = 0; q < rest; q++) { const double l = lo[q]; double *restrict tq = t + (size_t)q * nb; for (int b = 0; b < nb; b++) tq[b] += l * xc[b]; }
+            }
         }
     }
-    for (int i = 0; i < m; i++) { b1[S->perm[i]] = x[i]; b2[S->perm[i]] = y[i]; }
+    for (int q = 0; q < rest; q++) {
+        const int r = rw[w + q]; const double *restrict tq = t + (size_t)q * nb;
+        if (tb && topidx[r] >= 0) { double *restrict o = tb + (size_t)topidx[r] * nb; for (int b = 0; b < nb; b++) o[b] += tq[b]; }
+        else { double *restrict o = x + (size_t)r * nb; for (int b = 0; b < nb; b++) o[b] -= tq[b]; }
+    }
 }
+static inline __attribute__((always_inline)) void spb_bwd_(const SChol *S, int k, double *restrict x, const int nb, double *restrict t) {
+    const int j0 = S->ss[k], w = S->ss[k + 1] - j0, nr = S->pnr[k], rest = nr - w;
+    const int *rw = S->prow + S->prp[k];
+    const double *restrict Pk = S->pan + S->pbase[k];
+    double *restrict xs = x + (size_t)j0 * nb;
+    if (w == 1 && (size_t)nr <= g_solve_blas) {
+        const double *restrict lo = Pk + 1; const int *restrict rwr = rw + 1;
+        double v[8]; for (int b = 0; b < nb; b++) v[b] = xs[b];
+        for (int q = 0; q < rest; q++) { const double l = lo[q]; const double *restrict xr = x + (size_t)rwr[q] * nb; for (int b = 0; b < nb; b++) v[b] -= l * xr[b]; }
+        const double d = Pk[0];
+        for (int b = 0; b < nb; b++) xs[b] = v[b] / d;
+        return;
+    }
+    for (int q = 0; q < rest; q++) { const double *restrict xr = x + (size_t)rw[w + q] * nb; double *restrict tq = t + (size_t)q * nb; for (int b = 0; b < nb; b++) tq[b] = xr[b]; }
+    if ((size_t)w * nr > g_solve_blas) {
+        const double mone = -1.0;
+        if (rest > 0) BL(dgemm_)("N", "N", &nb, &w, &rest, &mone, t, &nb, Pk + w, &nr, &DONE, xs, &nb);
+        BL(dtrsm_)("R", "L", "N", "N", &nb, &w, &DONE, Pk, &nr, xs, &nb);
+        return;
+    }
+    for (int c = w - 1; c >= 0; c--) {
+        const double *restrict col = Pk + (size_t)c * nr; double *restrict xc = xs + (size_t)c * nb;
+        const double *restrict lo = col + w;
+        double v[8]; for (int b = 0; b < nb; b++) v[b] = xc[b];
+        for (int q = 0; q < rest; q++) { const double l = lo[q]; const double *restrict tq = t + (size_t)q * nb; for (int b = 0; b < nb; b++) v[b] -= l * tq[b]; }
+        for (int r = c + 1; r < w; r++) { const double l = col[r]; const double *restrict xr = xs + (size_t)r * nb; for (int b = 0; b < nb; b++) v[b] -= l * xr[b]; }
+        for (int b = 0; b < nb; b++) xc[b] = v[b] / col[c];
+    }
+}
+/* the supernodes lo..hi forward, hi..lo backward, with the loops over the right-hand sides unrolled for the usual counts */
+static void spb_fwd_range(const SChol *S, int lo, int hi, double *x, int nb, double *t, const int *topidx, double *tb) {
+    switch (nb) {
+    case 2: for (int k = lo; k <= hi; k++) spb_fwd_(S, k, x, 2, t, topidx, tb); break;
+    case 3: for (int k = lo; k <= hi; k++) spb_fwd_(S, k, x, 3, t, topidx, tb); break;
+    case 4: for (int k = lo; k <= hi; k++) spb_fwd_(S, k, x, 4, t, topidx, tb); break;
+    default: for (int k = lo; k <= hi; k++) spb_fwd_(S, k, x, nb, t, topidx, tb);
+    }
+}
+static void spb_bwd_range(const SChol *S, int lo, int hi, double *x, int nb, double *t) {
+    switch (nb) {
+    case 2: for (int k = hi; k >= lo; k--) spb_bwd_(S, k, x, 2, t); break;
+    case 3: for (int k = hi; k >= lo; k--) spb_bwd_(S, k, x, 3, t); break;
+    case 4: for (int k = hi; k >= lo; k--) spb_bwd_(S, k, x, 4, t); break;
+    default: for (int k = hi; k >= lo; k--) spb_bwd_(S, k, x, nb, t);
+    }
+}
+/* (24 November 2026, the SOCP developer) the solve with a factor that is diagonal (every supernode one column of one entry: the
+ * normal equations of a problem whose rows meet only through columns kept apart, such as a factor model's risk cone in the dual
+ * form), for nb right-hand sides B0 (stride ld) into B: each entry divided by its pivot, its sign applied, divided again, as the
+ * general solve does it, entry by entry on nt threads (the same bits at any count and as the general solve). Entries of a column
+ * beyond the factor's order are copied. Returns 1 when the factor is not diagonal (nothing done). */
+int schol_solve_diag_cols(const SChol *S, const double *B0, double *B, int nb, size_t ld, int nt) {
+    if (!S || !S->pan || S->ns != S->m || nb < 1 || ld < (size_t)S->m) return 1;
+    const int m = S->m;
+    for (int k = 0; k < m; k++) if (S->ss[k] != k || S->pnr[k] != 1) return 1;
+    if (nt < 1) nt = 1;
+#ifdef _OPENMP
+    if (omp_in_parallel()) nt = 1;
+#endif
+    #pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1)
+    for (int i = 0; i < m; i++) {
+        const size_t o = (size_t)S->perm[i]; const double d = S->pan[S->pbase[i]]; const int neg = S->sgn && S->sgn[i] < 0;
+        for (int b = 0; b < nb; b++) { double v = B0[o + (size_t)b * ld] / d; if (neg) v = -v; B[o + (size_t)b * ld] = v / d; }
+    }
+    if (ld > (size_t)m) for (int b = 0; b < nb; b++) memcpy(B + (size_t)b * ld + m, B0 + (size_t)b * ld + m, sizeof(double) * (ld - (size_t)m));
+    return 0;
+}
+int schol_solve_block(SChol *S, double *B, int nb, int nt) {
+    if (!S->pan || nb < 1 || nb > 8) return 1;
+    if (!g_solve_blas) { const char *e = getenv("BRISK_SOLVEBLAS"); g_solve_blas = e ? (size_t)atol(e) : 4096; }
+    if (!S->part) sp_build(S);
+    SPart *P = S->part;
+    if (!P) return 1;
+    if (nt < 1) nt = 1;
+#ifdef _OPENMP
+    if (omp_in_parallel()) nt = 1;
+#endif
+    const int m = S->m, ns = S->ns, cut = P->ok, ntc = P->ntc, ntb = nt < nb ? nt : nb;
+    if (!P->mrest) { int mr = 1; for (int k = 0; k < ns; k++) { const int r = S->pnr[k] - (S->ss[k + 1] - S->ss[k]); if (r > mr) mr = r; } P->mrest = mr; }
+    const size_t tsz = ((size_t)P->mrest + 1) * nb;
+    { const size_t nx = 2 * (size_t)m * nb + 8, ntm = ((size_t)nt + nb) * tsz + 8, nbm = cut ? (size_t)P->ntask * (ntc ? ntc : 1) * nb + 8 : 0;
+      if (P->xmn < nx) { free(P->xm); P->xm = (double *)brisk_try_malloc(sizeof(double) * nx); P->xmn = P->xm ? nx : 0; }
+      if (P->tmn < ntm) { free(P->tm); P->tm = (double *)brisk_try_malloc(sizeof(double) * ntm); P->tmn = P->tm ? ntm : 0; }
+      if (P->bmn < nbm) { free(P->bm); P->bm = (double *)brisk_try_malloc(sizeof(double) * nbm); P->bmn = P->bm ? nbm : 0; }
+      if (!P->xm || !P->tm || (cut && !P->bm)) return 1; }
+    double *x = P->xm, *xb = P->xm + (size_t)m * nb;      /* (x: interleaved; xb: one contiguous vector for each right-hand side, the top's rows) */
+    if (!cut) {      /* (no cut: each right-hand side by the sequential solve's kernels, on its own thread) */
+        #pragma omp parallel for schedule(static, 1) num_threads(ntb) if (ntb > 1)
+        for (int b = 0; b < nb; b++) {
+            double *restrict xv = xb + (size_t)b * m, *restrict t = P->tm + (size_t)b * tsz, *restrict Bb = B + (size_t)b * m;
+            for (int i = 0; i < m; i++) xv[i] = Bb[S->perm[i]];
+            for (int k = 0; k < ns; k++) sp_fwd(S, k, xv, t, NULL, NULL);
+            if (S->sgn) for (int i = 0; i < m; i++) if (S->sgn[i] < 0) xv[i] = -xv[i];
+            for (int k = ns - 1; k >= 0; k--) sp_bwd(S, k, xv, t);
+            for (int i = 0; i < m; i++) Bb[S->perm[i]] = xv[i];
+        }
+        return 0;
+    }
+    #pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1 && m >= 65536)
+    for (int i = 0; i < m; i++) { const size_t o = (size_t)S->perm[i]; double *xi = x + (size_t)i * nb; for (int b = 0; b < nb; b++) xi[b] = B[o + (size_t)b * m]; }
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nt) if (nt > 1)
+    for (int a = 0; a < P->ntask; a++) {
+        const int tk = P->order[a];
+#ifdef _OPENMP
+        const int me = omp_get_thread_num();
+#else
+        const int me = 0;
+#endif
+        double *tb = P->bm + (size_t)tk * ntc * nb, *ta = P->tm + (size_t)(nb + me) * tsz;
+        memset(tb, 0, sizeof(double) * (size_t)ntc * nb);
+        spb_fwd_range(S, P->tlo[tk], P->thi[tk], x, nb, ta, P->topidx, tb);
+    }
+    /* the top: each right-hand side's rows gathered (the tasks' updates summed in task order), solved forward and backward by one
+     * thread, and put back */
+    #pragma omp parallel for schedule(static, 1) num_threads(ntb) if (ntb > 1)
+    for (int b = 0; b < nb; b++) {
+        double *restrict xv = xb + (size_t)b * m, *restrict t = P->tm + (size_t)b * tsz;
+        for (int a = 0; a < P->ntop; a++) {
+            const int k = P->top[a];
+            for (int j = S->ss[k]; j < S->ss[k + 1]; j++) {
+                const int c = P->topidx[j]; double u = 0;
+                for (int tk = 0; tk < P->ntask; tk++) u += P->bm[((size_t)tk * ntc + c) * nb + b];
+                xv[j] = x[(size_t)j * nb + b] - u;
+            }
+        }
+        for (int a = 0; a < P->ntop; a++) sp_fwd(S, P->top[a], xv, t, NULL, NULL);
+        if (S->sgn) for (int a = 0; a < P->ntop; a++) { const int k = P->top[a]; for (int j = S->ss[k]; j < S->ss[k + 1]; j++) if (S->sgn[j] < 0) xv[j] = -xv[j]; }
+        for (int a = P->ntop - 1; a >= 0; a--) sp_bwd(S, P->top[a], xv, t);
+        for (int a = 0; a < P->ntop; a++) { const int k = P->top[a]; for (int j = S->ss[k]; j < S->ss[k + 1]; j++) x[(size_t)j * nb + b] = xv[j]; }
+    }
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(nt) if (nt > 1)
+    for (int a = 0; a < P->ntask; a++) {
+        const int tk = P->order[a];
+#ifdef _OPENMP
+        const int me = omp_get_thread_num();
+#else
+        const int me = 0;
+#endif
+        double *ta = P->tm + (size_t)(nb + me) * tsz;
+        if (S->sgn) for (int k = P->tlo[tk]; k <= P->thi[tk]; k++) for (int j = S->ss[k]; j < S->ss[k + 1]; j++) if (S->sgn[j] < 0) { double *xj = x + (size_t)j * nb; for (int b = 0; b < nb; b++) xj[b] = -xj[b]; }
+        spb_bwd_range(S, P->tlo[tk], P->thi[tk], x, nb, ta);
+    }
+    #pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1 && m >= 65536)
+    for (int i = 0; i < m; i++) { const size_t o = (size_t)S->perm[i]; const double *xi = x + (size_t)i * nb; for (int b = 0; b < nb; b++) B[o + (size_t)b * m] = xi[b]; }
+    return 0;
+}
+
 
 /* 5.12: M Y = B for many right-hand sides held as rows: T is nrow x m (column-major, leading
  * dimension ldt) and its column i is row i of B (original indexing); on return column i of T
@@ -6469,7 +7591,7 @@ static int sr_top_factor(SChol *S, int kt, int kt2) {
     const int m0 = S->ss[kt], mt = S->ss[kt2] - m0;
     if (!S->tl || S->tl_kt != kt || S->tl_kt2 != kt2) {
         free(S->tl); S->tl = NULL;
-        if (posix_memalign((void **)&S->tl, 64, sizeof(double) * (size_t)mt * mt)) { S->tl = NULL; return 0; }
+        if (brisk_try_memalign((void **)&S->tl, 64, sizeof(double) * (size_t)mt * mt)) { S->tl = NULL; return 0; }
         S->tl_kt = kt; S->tl_kt2 = kt2;
     }
     double *Lt = S->tl;
@@ -6493,7 +7615,7 @@ static int sr_top_inverse(SChol *S, int kt, int kt2) {
     const int mt = S->ss[kt2] - S->ss[kt];
     if (!S->tinv || S->tinv_kt != kt || S->tinv_kt2 != kt2) {
         free(S->tinv); S->tinv = NULL;
-        if (posix_memalign((void **)&S->tinv, 64, sizeof(double) * (size_t)mt * mt)) { S->tinv = NULL; return 0; }
+        if (brisk_try_memalign((void **)&S->tinv, 64, sizeof(double) * (size_t)mt * mt)) { S->tinv = NULL; return 0; }
         S->tinv_kt = kt; S->tinv_kt2 = kt2;
     }
     memcpy(S->tinv, S->tl, sizeof(double) * (size_t)mt * mt);
@@ -6505,10 +7627,32 @@ static int sr_top_inverse(SChol *S, int kt, int kt2) {
  * as rows): X <- X L^{-T} L^{-1}, blocked by 128 columns: a triangular solve on the diagonal
  * block and a product with the rows below it (most of the flops in dgemm; backward stable,
  * unlike a product with the explicit inverse, which cost thetaG51 two iterations at the end) */
-static int g_sr_nb = 0;
+static int g_sr_nb = 0, g_sr_rec = -1;
+/* (8 December 2026, a test: BRISK_SRREC=1) the same two solves by recursion on the columns: the left half, one product with the
+ * rows of the right half (k = half the columns, where the library's product runs at its best), the right half; the leaves of
+ * BRISK_SRNB columns by dtrsm. The blocked form above makes every product with k = 128 over the whole rest of the panel
+ * (G55mc, SDP: 45 Gflop/s a thread in its products, 16 in its dtrsm). Fixed by the sizes: the same bits at any thread count */
+static void sr_top_fwd_rec(const double *Lt, int mt, double *X, int pw, int j0, int n, int nb) {
+    const double one = 1.0, mone = -1.0;
+    if (n <= nb) { BL(dtrsm_)("R", "L", "T", "N", &pw, &n, &one, Lt + j0 + (size_t)j0 * mt, &mt, X + (size_t)j0 * pw, &pw); return; }
+    const int n1 = ((n / nb + 1) / 2) * nb, n2 = n - n1;
+    sr_top_fwd_rec(Lt, mt, X, pw, j0, n1, nb);
+    BL(dgemm_)("N", "T", &pw, &n2, &n1, &mone, X + (size_t)j0 * pw, &pw, Lt + (j0 + n1) + (size_t)j0 * mt, &mt, &one, X + (size_t)(j0 + n1) * pw, &pw);
+    sr_top_fwd_rec(Lt, mt, X, pw, j0 + n1, n2, nb);
+}
+static void sr_top_bwd_rec(const double *Lt, int mt, double *X, int pw, int j0, int n, int nb) {
+    const double one = 1.0, mone = -1.0;
+    if (n <= nb) { BL(dtrsm_)("R", "L", "N", "N", &pw, &n, &one, Lt + j0 + (size_t)j0 * mt, &mt, X + (size_t)j0 * pw, &pw); return; }
+    const int n1 = ((n / nb + 1) / 2) * nb, n2 = n - n1;
+    sr_top_bwd_rec(Lt, mt, X, pw, j0 + n1, n2, nb);
+    BL(dgemm_)("N", "N", &pw, &n1, &n2, &mone, X + (size_t)(j0 + n1) * pw, &pw, Lt + (j0 + n1) + (size_t)j0 * mt, &mt, &one, X + (size_t)j0 * pw, &pw);
+    sr_top_bwd_rec(Lt, mt, X, pw, j0, n1, nb);
+}
 static void sr_top_solve(const double *Lt, int mt, double *X, int pw) {
     if (!g_sr_nb) { const char *e = getenv("BRISK_SRNB"); g_sr_nb = e && atoi(e) > 0 ? atoi(e) : 128; }
+    if (g_sr_rec < 0) { const char *e = getenv("BRISK_SRREC"); g_sr_rec = e ? atoi(e) : 0; }
     const int NB = g_sr_nb;
+    if (g_sr_rec) { sr_top_fwd_rec(Lt, mt, X, pw, 0, mt, NB); sr_top_bwd_rec(Lt, mt, X, pw, 0, mt, NB); return; }
     const double one = 1.0, mone = -1.0;
     for (int j0 = 0; j0 < mt; j0 += NB) {                  /* X <- X L^{-T} */
         const int nb = j0 + NB < mt ? NB : mt - j0, rest = mt - j0 - nb;
@@ -6592,12 +7736,13 @@ void schol_solve_rows(const SChol *S, double *T, int ldt, int nrow) {
     double *XT = NULL, *XF = NULL;       /* the top rows by panels; the other rows by chunks (contiguous) */
     if (kt < ns) {
         const size_t need = (size_t)m * nrp;
-        if (need > S->wk->sr_xtcap) { free(S->wk->sr_xt); S->wk->sr_xt = NULL; S->wk->sr_xtcap = 0; if (!posix_memalign((void **)&S->wk->sr_xt, 64, sizeof(double) * need)) S->wk->sr_xtcap = need; }
+        if (need > S->wk->sr_xtcap) { free(S->wk->sr_xt); S->wk->sr_xt = NULL; S->wk->sr_xtcap = 0; if (!brisk_try_memalign((void **)&S->wk->sr_xt, 64, sizeof(double) * need)) S->wk->sr_xtcap = need; }
         if (S->wk->sr_xt) { XT = S->wk->sr_xt; XF = XT + (size_t)mt * nrp; } else kt = kt2 = ns;
     }
     const int *iperm = S->iperm;
     static int srt = -1; if (srt < 0) srt = getenv("BRISK_SRTIME") != NULL;
     double tq[4] = { omp_get_wtime(), 0, 0, 0 };
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (nch > 1 && !outer)
     {
         /* per-thread buffers kept between calls: a fresh 0.5 MB block per call and thread was
@@ -6612,15 +7757,18 @@ void schol_solve_rows(const SChol *S, double *T, int ldt, int nrow) {
             const size_t need = (size_t)m * CB + (size_t)wmax * CB;
             if (need > S->wk->sr_cap[tid]) {
                 free(S->wk->sr_buf[tid]); S->wk->sr_buf[tid] = NULL; S->wk->sr_cap[tid] = 0;
-                if (!posix_memalign((void **)&S->wk->sr_buf[tid], 64, sizeof(double) * need)) S->wk->sr_cap[tid] = need;
+                if (!brisk_try_memalign((void **)&S->wk->sr_buf[tid], 64, sizeof(double) * need)) S->wk->sr_cap[tid] = need;
                 else S->wk->sr_buf[tid] = NULL;
             }
             if (S->wk->sr_buf[tid]) { Wc = S->wk->sr_buf[tid]; A = Wc + (size_t)m * CB; }
         }
         double *own = NULL;
         if (!Wc) { own = sx(sizeof(double) * ((size_t)m * CB + (size_t)wmax * CB)); Wc = own; A = own + (size_t)m * CB; }
+        /* (8 December 2026, ISSUES 978) Wc null: an allocation failed in the region (schol_oom recorded it); this thread skips
+         * its chunks, every construct still reached, and the caller's thread raises it after the region */
         #pragma omp for schedule(dynamic, 1)
         for (int c = 0; c < nch; c++) {
+            if (!Wc) continue;
             const int r0 = c * CB, cb = nrow - r0 < CB ? nrow - r0 : CB;
             double ti0 = srt ? omp_get_wtime() : 0;
             for (int j = 0; j < m; j++) {                       /* (T's columns in order: its pages in order) */
@@ -6663,6 +7811,7 @@ void schol_solve_rows(const SChol *S, double *T, int ldt, int nrow) {
             tq[2] = omp_get_wtime();
             #pragma omp for schedule(dynamic, 1)
             for (int c = 0; c < nch; c++) {                     /* the backward solve below the top */
+                if (!Wc) continue;
                 const int r0 = c * CB, cb = nrow - r0 < CB ? nrow - r0 : CB;
                 const double *xf = XF + (size_t)c * (m - mt) * CB;
                 memcpy(Wc, xf, sizeof(double) * (size_t)m0 * CB);
@@ -6680,6 +7829,7 @@ void schol_solve_rows(const SChol *S, double *T, int ldt, int nrow) {
         }
         free(own);
     }
+    if (brisk_par_failed(pm_)) schol_oom();     /* (8 December 2026, ISSUES 978: on this thread, after the region) */
     if (srt && kt < ns) { fprintf(stderr, "   [solve_rows top %d of %d: forward %.1f ms, top %.1f ms, backward %.1f ms; thread 0 forward: gather %.1f, solve %.1f, store %.1f ms, %.0f chunks]\n", mt, m, 1e3 * (tq[1] - tq[0]), 1e3 * (tq[2] - tq[1]), 1e3 * (omp_get_wtime() - tq[2]), 1e3 * g_srti[0], 1e3 * g_srti[1], 1e3 * g_srti[2], g_srti[3]); memset(g_srti, 0, sizeof g_srti); }
 }
 
@@ -6703,6 +7853,7 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
     int wmax = 1;
     for (int k = 0; k < ns; k++) { if (S->ss[k + 1] - S->ss[k] > wmax) wmax = S->ss[k + 1] - S->ss[k]; if (S->pnr[k] > wmax) wmax = S->pnr[k]; }
     int *par = sx(sizeof(int) * (size_t)ns);
+    if (!par) return;            /* (8 December 2026, ISSUES 978: inside an enclosing parallel region a failure returns, schol_oom; that region's thread raises it) */
     for (int k = 0; k < ns; k++) par[k] = parent_sn(S, k);
     const int *perm = S->perm, *iperm = S->iperm;
     const int outer = omp_in_parallel();
@@ -6718,13 +7869,14 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
     if (kt < kt2 && !sr_top_inverse((SChol *)S, kt, kt2)) kt = kt2 = ns;
     if (kt < ns) {
         const size_t need = (size_t)m * (((size_t)S->ss[kt] + CB - 1) / CB * CB);
-        if (need > S->wk->sr_xtcap) { free(S->wk->sr_xt); S->wk->sr_xt = NULL; S->wk->sr_xtcap = 0; if (!posix_memalign((void **)&S->wk->sr_xt, 64, sizeof(double) * need)) S->wk->sr_xtcap = need; }
+        if (need > S->wk->sr_xtcap) { free(S->wk->sr_xt); S->wk->sr_xt = NULL; S->wk->sr_xtcap = 0; if (!brisk_try_memalign((void **)&S->wk->sr_xt, 64, sizeof(double) * need)) S->wk->sr_xtcap = need; }
         if (!S->wk->sr_xt) kt = kt2 = ns;
     }
     const int top = kt < ns, m0 = S->ss[kt], m1 = S->ss[kt2], mt = m1 - m0;
     const int nf = (m0 + CB - 1) / CB, nch = nf + (m - m1 + CB - 1) / CB;
     const int PR = g_sr_pr > CB ? g_sr_pr / CB * CB : CB, nrp = nf * CB, npan = (nrp + PR - 1) / PR;
     double *XT = top ? S->wk->sr_xt : NULL, *XF = top ? S->wk->sr_xt + (size_t)mt * nrp : NULL;
+    const int pm_ = brisk_par_mark();
     #pragma omp parallel if (nch > 1 && !outer)
     {
 #ifdef _OPENMP
@@ -6737,7 +7889,7 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
             const size_t need = (size_t)m * CB + (size_t)wmax * CB;
             if (need > S->wk->sr_cap[tid]) {
                 free(S->wk->sr_buf[tid]); S->wk->sr_buf[tid] = NULL; S->wk->sr_cap[tid] = 0;
-                if (!posix_memalign((void **)&S->wk->sr_buf[tid], 64, sizeof(double) * need)) S->wk->sr_cap[tid] = need;
+                if (!brisk_try_memalign((void **)&S->wk->sr_buf[tid], 64, sizeof(double) * need)) S->wk->sr_cap[tid] = need;
                 else S->wk->sr_buf[tid] = NULL;
             }
             if (S->wk->sr_buf[tid]) { Wc = S->wk->sr_buf[tid]; A = Wc + (size_t)m * CB; }
@@ -6745,9 +7897,11 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
         double *own = NULL;
         if (!Wc) { own = sx(sizeof(double) * ((size_t)m * CB + (size_t)wmax * CB)); Wc = own; A = own + (size_t)m * CB; }
         int *mk = sx(sizeof(int) * (size_t)ns);
-        for (int k = 0; k < ns; k++) mk[k] = -1;
+        if (mk) for (int k = 0; k < ns; k++) mk[k] = -1;
+        const int ok_ = Wc && mk;     /* (8 December 2026, ISSUES 978: as schol_solve_rows, the thread skips its chunks) */
         #pragma omp for schedule(dynamic, 1)
         for (int c = 0; c < nch; c++) {
+            if (!ok_) continue;
             const int a = c < nf ? c * CB : m1 + (c - nf) * CB, e = c < nf ? (a + CB < m0 ? a + CB : m0) : (a + CB < m ? a + CB : m);
             const int cb = e - a, i0 = S->ss[S->snof[a]];
             for (int i = a; i < e; i++)                         /* the ancestors of the chunk's indices */
@@ -6779,6 +7933,7 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
             }
             #pragma omp for schedule(dynamic, 1)
             for (int c = 0; c < nf; c++) {                      /* backward below the top */
+                if (!ok_) continue;
                 const int a = c * CB, e = a + CB < m0 ? a + CB : m0, cb = e - a;
                 const double *xf = XF + (size_t)c * (m - mt) * CB;
                 memcpy(Wc, xf, sizeof(double) * (size_t)m0 * CB);
@@ -6805,6 +7960,7 @@ void schol_inverse(const SChol *S, double *Zi, int ldz) {
         free(own);
     }
     free(par);
+    if (brisk_par_failed(pm_)) { schol_oom(); return; }     /* (8 December 2026, ISSUES 978: on this thread, after the region) */
     /* the other half: entry (r, c) is set iff iperm[r] >= iperm[c]; tiles of 64 x 64 */
     const int TB = 64, nt = (m + TB - 1) / TB;
     #pragma omp parallel for schedule(dynamic, 1) if (nt > 4 && !outer)
@@ -6971,7 +8127,7 @@ void schol_ltsolve(const SChol *S, double *x) {
  * by column paid the per-supernode call overhead n times over. */
 void schol_solve_many(const SChol *S, double *Bm, int nrhs, double *work) {
     if (!S->pan) { static int w = 0; if (!w++) fprintf(stderr, "brisk: internal: sparse solve without a factor\n"); memset(Bm, 0, sizeof(double) * S->m * (size_t)nrhs); return; }
-    if (g_tps < 0) g_tps = getenv("BRISK_SOLVEOLD") == NULL;
+    if (g_tps < 0) g_tps = 1;
     if (g_tps && S->spar) { schol_solve_tp(S, Bm, nrhs); return; }
     /* The right-hand sides are held transposed (work = X', nrhs x m, column i = row i of
      * X), so the updates between supernodes are contiguous vectors of length nrhs instead
@@ -7039,7 +8195,10 @@ void schol_solve_many(const SChol *S, double *Bm, int nrhs, double *work) {
  * outside the pattern of L.                                                            */
 static int cmp_pi(const void *a, const void *b) { const int *x = a, *y = b; return x[0] - y[0]; }
 int schol_clique_offsets(const SChol *S, int nl, const int *con, size_t *pos, size_t *soff, int *sidx) {
-    int *pc = malloc(sizeof(int) * 2 * (nl + 1));
+    /* (8 December 2026, ISSUES 978) its allocations checked (they were not; it runs on the threads of schur_pos_setup):
+     * -1 when one fails, and the caller keeps no offsets for the block */
+    int *pc = brisk_try_malloc(sizeof(int) * 2 * (nl + 1));
+    if (!pc) return -1;
     for (int a = 0; a < nl; a++) { pc[2 * a] = S->iperm[con[a]]; pc[2 * a + 1] = a; }
     qsort(pc, nl, 2 * sizeof(int), cmp_pi);
     /* 4.23: the row map persists (all -1 between calls; only the rows of the supernodes
@@ -7047,7 +8206,10 @@ int schol_clique_offsets(const SChol *S, int nl, const int *con, size_t *pos, si
      * case6468 (20,000 cliques, m = 76,000) */
     static __thread int *pm = NULL; static __thread int pm_m = 0;
     if (pm_m < S->m) {
-        pm = realloc(pm, sizeof(int) * (S->m + 1));
+        int *pm2 = brisk_try_realloc(pm, sizeof(int) * (S->m + 1));
+        if (!pm2) { free(pc); return -1; }
+        brisk_persist(pm2);   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
+        pm = pm2;
         for (int i = pm_m; i <= S->m; i++) pm[i] = -1;
         pm_m = S->m;
     }
@@ -7081,20 +8243,25 @@ int schol_clique_offsets(const SChol *S, int nl, const int *con, size_t *pos, si
  * positions per supernode the clique's columns fall in, and a base per column. NULL if an entry is outside the
  * pattern of L (as schol_clique_offsets's 1). */
 CliqueTab *schol_clique_table(const SChol *S, int nl, const int *con) {
-    int *pc = malloc(sizeof(int) * 2 * (nl + 1));
+    /* (8 December 2026, ISSUES 978) every allocation checked (none was; it runs on the threads of schur_pos_setup): one
+     * that fails gives no table, as a pattern that does not cover the block does (rc), and the block is assembled without */
+    int *pc = brisk_try_malloc(sizeof(int) * 2 * (nl + 1));
+    if (!pc) return NULL;
     for (int a = 0; a < nl; a++) { pc[2 * a] = S->iperm[con[a]]; pc[2 * a + 1] = a; }
     qsort(pc, nl, 2 * sizeof(int), cmp_pi);
     int ns = 0;
     for (int bb = 0; bb < nl; bb++) if (bb == 0 || S->snof[pc[2 * bb]] != S->snof[pc[2 * bb - 2]]) ns++;
     CliqueTab *T = calloc(1, sizeof(CliqueTab));
+    if (!T) { free(pc); return NULL; }
     T->nl = nl; T->nslot = ns;
-    T->e = malloc(sizeof(CliqueEnt) * (nl + 1)); T->rp = malloc(sizeof(int) * ((size_t)ns * nl + 1));
+    T->e = brisk_try_malloc(sizeof(CliqueEnt) * (nl + 1)); T->rp = brisk_try_malloc(sizeof(int) * ((size_t)ns * nl + 1));
     static __thread int *pm = NULL; static __thread int pm_m = 0;   /* (as in schol_clique_offsets) */
     if (pm_m < S->m) {
-        pm = realloc(pm, sizeof(int) * (S->m + 1));
-        for (int i = pm_m; i <= S->m; i++) pm[i] = -1;
-        pm_m = S->m;
+        int *pm2 = brisk_try_realloc(pm, sizeof(int) * (S->m + 1));
+        brisk_persist(pm2);   /* (8 December 2026, ISSUES 978: kept across solves, out of the registry of the solve's allocations, alloc.h) */
+        if (pm2) { pm = pm2; for (int i = pm_m; i <= S->m; i++) pm[i] = -1; pm_m = S->m; }
     }
+    if (!T->e || !T->rp || pm_m < S->m) { free(pc); clique_tab_free(T); return NULL; }
     int cur = -1, slot = -1, rc = 0;
     for (int bb = 0; bb < nl && !rc; bb++) {
         const int j = pc[2 * bb], b = pc[2 * bb + 1];
@@ -7120,6 +8287,11 @@ CliqueTab *schol_clique_table(const SChol *S, int nl, const int *con) {
 }
 void clique_tab_free(CliqueTab *T) { if (T) { free(T->e); free(T->rp); free(T); } }
 double schol_flops(const SChol *S) { return S ? S->flops : 0; }
+/* (25 November 2026) the entries of the updates between supernodes: the sum over the supernodes of (rows below its own
+ * columns)^2, the entries its update writes into later supernodes. With the operation count it gives a cost in time: a
+ * supernode of w columns and r rows below does about w r^2 operations at the rate of the dense kernels and r^2 additions
+ * into its targets at the rate of memory, so narrow supernodes cost several times their operations */
+double schol_upd_entries(const SChol *S) { if (!S) return 0; double u = 0; for (int k = 0; k < S->ns; k++) { const double r = (double)(S->pnr[k] - (S->ss[k + 1] - S->ss[k])); u += r * r; } return u; }
 
 /* factorization cost in cost units: flops in wide supernodes (>= 16 columns) run as
  * dgemm/dpotrf panels (c_wide per flop), the rest at the scalar rate c_narrow */
@@ -7132,6 +8304,23 @@ double schol_cost(const SChol *S, double c_narrow, double c_wide) {
         for (int j = j0; j < j1; j++) { double l = S->cp[j + 1] - S->cp[j]; f += l * l; }
         c += f * (j1 - j0 >= 16 ? c_wide : c_narrow);
     }
+    return c;
+}
+
+/* (1 December 2026, the SOCP developer) the factorization's time in units of the dense kernels' flop: each supernode's own work
+ * (its dense block's factorization and the update it sends, the sum of its columns' squared counts) at 1 + (g - 1) min(1, 64 / w)
+ * for a width w, the rate model of the dense switch (BRISK_DENSESW): narrow supernodes update each other at about a third of
+ * the dense rate (quay_loading Q020, SOCP: 39 supernodes of at most 64 columns, 22 against 58 Gflop/s a thread), wide ones run
+ * at it. *nnz_out: the factor's entries */
+double schol_time_cost(const SChol *S, double g, double *nnz_out) {
+    if (!S) return -1;
+    double c = 0, nz = 0;
+    for (int k = 0; k < S->ns; k++) {
+        const double w = S->ss[k + 1] - S->ss[k], r = S->pnr[k];
+        const double wk = w * r * r - r * w * (w - 1) + (w - 1) * w * (2 * w - 1) / 6.0;
+        c += wk * (1.0 + (g - 1.0) * fmin(1.0, 64.0 / w)); nz += w * r - 0.5 * w * (w - 1);
+    }
+    if (nnz_out) *nnz_out = nz;
     return c;
 }
 
@@ -7177,12 +8366,14 @@ int schol_tiny_rows(const SChol *S, int *rows, int kmax) {
 void schol_set_tinydag(SChol *S, int on) { S->tinydag = on; }
 void schol_set_lpsmall(SChol *S, int on) { S->lpsmall = on; }
 void schol_set_cone_small(SChol *S, int on) { S->conesmall = on; }
+void schol_set_cone_tiling(SChol *S, int on) { S->conetile = on; }
 void schol_set_small_first(SChol *S, int maxwork) { S->smallfirst = maxwork; }
 void schol_set_dynpiv(SChol *S, double p) { S->dynpiv = p; S->ndyn = 0; }
 void schol_set_lpdyn(SChol *S, int on) { S->lpdyn = on; }
 void schol_set_lpmix(SChol *S, int on) { S->lpmix = on; }
 int schol_ndyn(const SChol *S) { return S->ndyn; }
 int schol_ntiny(const SChol *S) { return S->ntiny; }
+void schol_set_tinywide(SChol *S, double f) { S->tinywf = f; }
 size_t schol_nnz(const SChol *S) { return S ? S->nnz : 0; }
 int schol_nsuper(const SChol *S) { return S ? S->ns : 0; }
 /* off-diagonal entries of the matrix pattern (lower triangle), as given to the analysis */
@@ -7256,7 +8447,7 @@ void schol_pivots(const SChol *S, double *d) {
         for (int cc = 0; cc < w; cc++) { const double l = Pk[(size_t)cc * nr + cc]; d[S->perm[j0 + cc]] = l * l; }
     }
 }
-/* 20 October 2026: schol_solve_many by the transposed right-hand sides (the path BRISK_SOLVEOLD selects), whatever the
+/* 20 October 2026: schol_solve_many by the transposed right-hand sides, whatever the
  * default: many right-hand sides on a factor with a few large supernodes (the presolve's dependent constraints: 276 on
  * a dense factor of order 2,304, 1.0 -> 0.2 s). Single-threaded callers only (it switches the path for the call). */
 void schol_solve_many_t(const SChol *S, double *Bm, int nrhs, double *work) {

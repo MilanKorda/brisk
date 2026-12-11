@@ -9,12 +9,10 @@ This file contains functions dealing with error reporting and termination
 \version\verbatim $Id: error.c 10711 2011-08-31 22:23:04Z karypis $ \endverbatim
 */
 
-
 #define _GK_ERROR_C_  /* this is needed to properly declare the gk_jub* variables
                          as an extern function in GKlib.h */
 
 #include <GKlib.h>
-
 
 /* These are the jmp_buf for the graceful exit in case of severe errors.
    Multiple buffers are defined to allow for recursive invokation. */
@@ -34,18 +32,6 @@ static __thread gksighandler_t old_SIGERR_handlers[MAX_JBUFS];  /* Custom signal
 /* The following is used to control if the gk_errexit() will actually abort or not.
    There is always a single copy of this variable */
 static int gk_exit_on_error = 1;
-
-
-/*************************************************************************/
-/*! This function sets the gk_exit_on_error variable 
- */
-/*************************************************************************/
-void gk_set_exit_on_error(int value)
-{
-  gk_exit_on_error = value;
-}
-
-
 
 /*************************************************************************/
 /*! This function prints an error message and exits  
@@ -69,7 +55,6 @@ void errexit(char *f_str,...)
   /* abort(); */
 }
 
-
 /*************************************************************************/
 /*! This function prints an error message and raises a signum signal
  */
@@ -88,7 +73,6 @@ void gk_errexit(int signum, char *f_str,...)
   if (gk_exit_on_error)
     raise(signum);
 }
-
 
 /***************************************************************************/
 /*! This function sets a number of signal handlers and sets the return point 
@@ -135,80 +119,4 @@ int gk_siguntrap()
 void gk_sigthrow(int signum)
 {
   longjmp(gk_jbufs[gk_cur_jbufs], signum);
-}
-  
-
-/***************************************************************************
-* This function sets a number of signal handlers and sets the return point 
-* of a longjmp
-****************************************************************************/
-void gk_SetSignalHandlers() 
-{
-  old_SIGMEM_handler = signal(SIGMEM,  gk_NonLocalExit_Handler);
-  old_SIGERR_handler = signal(SIGERR,  gk_NonLocalExit_Handler);
-}
-  
-
-/***************************************************************************
-* This function sets the handlers for the signals to their default handlers
-****************************************************************************/
-void gk_UnsetSignalHandlers() 
-{
-  signal(SIGMEM,  old_SIGMEM_handler);
-  signal(SIGERR,  old_SIGERR_handler);
-}
-  
-
-/*************************************************************************
-* This function is the handler for SIGUSR1 that implements the cleaning up 
-* process prior to a non-local exit.
-**************************************************************************/
-void gk_NonLocalExit_Handler(int signum)
-{
-  longjmp(gk_jbuf, signum);
-}
-  
-
-/*************************************************************************/
-/*! \brief Thread-safe implementation of strerror() */
-/**************************************************************************/
-char *gk_strerror(int errnum)
-{
-#if defined(WIN32) || defined(__MINGW32__)
-  return strerror(errnum);
-#else 
-#ifndef SUNOS
-  static __thread char buf[1024];
-
-  strerror_r(errnum, buf, 1024);
-
-  buf[1023] = '\0';
-  return buf;
-#else
-  return strerror(errnum);
-#endif
-#endif
-}
-
-
-
-/*************************************************************************
-* This function prints a backtrace of calling functions
-**************************************************************************/
-void PrintBackTrace()
-{
-#ifdef HAVE_EXECINFO_H
-  void *array[10];
-  int i, size;
-  char **strings;
-
-  size = backtrace(array, 10);
-  strings = backtrace_symbols(array, size);
-  
-  printf("Obtained %d stack frames.\n", size);
-  for (i=0; i<size; i++) {
-    printf("%s\n", strings[i]);
-  }
-  free(strings);
-#endif
 }

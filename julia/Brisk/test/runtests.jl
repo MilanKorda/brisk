@@ -122,7 +122,8 @@ end
     @test r.x ≈ [0.5, -0.5, 0] atol = 1e-6
     r = Brisk.solve_sedumi([0.0 1.0 0.0], [0.0], [1.0, 0, 2.0], (q = [3],); output = :silent)
     @test r.status == 2
-    @test r.x[1] + 2r.x[3] ≈ -1 atol = 1e-8    # unbounded along (1, 0, -1): x is the ray
+    @test r.primal_kind == 2 && r.x === nothing    # (no primal point: the certificate is in ray, ISSUES 978)
+    @test r.ray[1] + 2r.ray[3] ≈ -1 atol = 1e-8    # unbounded along (1, 0, -1)
     # a semidefinite block: lambda_min of a symmetric matrix
     M = [2.0 1 0; 1 2 1; 0 1 2]
     r = Brisk.solve_sedumi(reshape(vec([1.0 0 0; 0 1 0; 0 0 1]), 1, 9), [1.0], vec(M), (s = [3],); output = :silent)
@@ -523,6 +524,11 @@ end
     @test r3.status == 0 && isapprox(r3.objective, rc.objective; atol = 1e-7) && isapprox(r3.x, rc.x; atol = 1e-6)
     @test_throws BoundsError Brisk.set_var_bounds!(mdl, 3, 0.0, 1.0)
     @test_throws DimensionMismatch Brisk.set_cost!(mdl, [1.0])
+    Brisk.update!(mdl; c = [0.0, 1.0], l = [20.0], lb = [2.0, -50.0])
+    r4 = Brisk.solve!(mdl)
+    rc4 = Brisk.solve_qp(H, [0.0, 1.0], A, [20.0], nothing, [2.0, -50], ub; c0 = -100, output = :silent)
+    @test r4.status == 0 && isapprox(r4.objective, rc4.objective; atol = 1e-7) && isapprox(r4.x, rc4.x; atol = 1e-6)
+    @test_throws DimensionMismatch Brisk.update!(mdl; c = [1.0])
     Brisk.free!(mdl)
     @test_throws ArgumentError Brisk.solve!(mdl)
     mdl = Brisk.QpModel(H, c, A, [10.0], nothing, lb, ub; c0 = -100, qpipm = true)
@@ -536,6 +542,93 @@ end
     @test rf isa Brisk.QpResult && rf.status == 0 && isapprox(rf.objective, -99.96; atol = 1e-7) && isapprox(rf.x, [2, 0]; atol = 1e-7)
     rs = Brisk.solve_file(joinpath(ex, "theta1.dat-s"); output = :silent)
     @test rs isa Brisk.Result && rs.status == 0
+end
+
+@testset "MPC model: brisk_mpc against solve_qp on the problem in all its variables" begin
+    # (9 December 2026) two masses, 10 stages, hard input bounds, soft position bounds; 5 steps; both methods
+    dt = 0.2
+    A = [1 0 dt 0; 0 1 0 dt; -2dt dt 1 0; dt -2dt 0 1]; B = [0 0; 0 0; dt 0; -dt dt]
+    N, w = 10, 100.0; Q = Diagonal([1.0, 1, 0.1, 0.1]); R = 0.1 * Matrix(1.0I, 2, 2)
+    for as in (true, false)
+        mdl = Brisk.MpcModel(N, 4, 2; active_set = as, tol = 1e-10)
+        for (f, v) in (("A", A), ("B", B), ("Q", Matrix(Q)), ("R", R), ("ul", -0.5ones(2)), ("uu", 0.5ones(2)),
+                       ("xl", [-0.8, -0.8, -Inf, -Inf]), ("xu", [0.8, 0.8, Inf, Inf]), ("zl", [w, w, w, w, 0, 0]), ("zu", [w, w, w, w, 0, 0]))
+            Brisk.set!(mdl, f, v)
+        end
+        x = [0.7, -0.6, 0.3, 0.0]
+        for st in 1:5
+            u0, info = Brisk.solve!(mdl, x)
+            @test info.status_str == "OPTIMAL" && info.method in ("active-set (condensed)", "stage-wise interior-point") && length(info.errors) == 3
+            @test info.status == 0
+            nX, nU, ns = 4N, 2N, 4N; n = nX + nU + ns
+            H = zeros(n, n); c = vcat(zeros(nX + nU), fill(w, ns))
+            for k in 1:N
+                H[4k-3:4k, 4k-3:4k] = Q; H[nX+2k-1:nX+2k, nX+2k-1:nX+2k] = R
+            end
+            Ae = zeros(nX, n); be = zeros(nX)
+            for k in 1:N
+                Ae[4k-3:4k, 4k-3:4k] = I(4); Ae[4k-3:4k, nX+2k-1:nX+2k] = -B
+                k > 1 ? (Ae[4k-3:4k, 4k-7:4k-4] = -A) : (be[1:4] = A * x)
+            end
+            Ai = zeros(2N, n); s0 = nX + nU
+            for k in 1:N, i in 1:2
+                r = 2(k - 1) + i; Ai[r, 4(k-1)+i] = 1; Ai[r, s0+2r-1] = 1; Ai[r, s0+2r] = -1
+            end
+            lb = vcat(fill(-Inf, nX), fill(-0.5, nU), zeros(ns)); ub = vcat(fill(Inf, nX), fill(0.5, nU), fill(Inf, ns))
+            r = Brisk.solve_qp(H, c, vcat(Ae, Ai), vcat(be, fill(-0.8, 2N)), vcat(be, fill(0.8, 2N)), lb, ub; output = :silent, tol = 1e-10)
+            @test r.status == 0
+            @test isapprox(u0, r.x[nX+1:nX+2]; atol = 1e-5)
+            @test abs(info.obj - (r.objective + 0.5 * x' * Q * x)) <= 1e-6 * (1 + abs(r.objective))
+            @test isapprox(get(mdl, "x", 1), r.x[1:4]; atol = 1e-5)
+            x = A * x + B * u0 + 0.05 * [0, 0, 1, -1] * (-1)^st
+        end
+        @test_throws DimensionMismatch Brisk.set!(mdl, "A", Matrix(1.0I, 3, 3))
+        @test_throws ArgumentError Brisk.set!(mdl, "Y", A)
+        Brisk.free!(mdl)
+    end
+end
+
+@testset "MPC model: values passed as they are and copied give the same bits" begin
+    # (10 December 2026) Brisk.set! and set_stages! pass a Vector{Float64} or Matrix{Float64} of the right size to the
+    # library as it is and copy any other value: both give the same model
+    function mk()
+        m = Brisk.MpcModel(10, 2, 1; tol = 1e-10)
+        Brisk.set!(m, "A", [1 0.1; 0 1]); Brisk.set!(m, "B", reshape([0.005, 0.1], 2, 1)); Brisk.set!(m, "Q", [1.0 0; 0 1])
+        Brisk.set!(m, "R", fill(0.1, 1, 1)); Brisk.set!(m, "ul", [-1.0]); Brisk.set!(m, "uu", [1.0]); m
+    end
+    ref = collect(range(-0.5, 0.5, length = 11))
+    a = mk(); b = mk(); c = mk()
+    Brisk.set_stages!(a, "xl", vcat([[r, -2.0] for r in ref]...)); Brisk.set_stages!(b, "xl", [[r, -2] for r in ref])
+    Brisk.set_stages!(c, "xl", hcat([[r, -2.0] for r in ref]...))
+    for m in (a, c); Brisk.set!(m, "xu", [5.0, 2.0]; k = 3); Brisk.set!(m, "Q", [2.0 0.1; 0.1 1.0]; k = 4); end
+    Brisk.set!(b, "xu", [5, 2]; k = 3); Brisk.set!(b, "Q", [2 0.1; 0.1 1]; k = 4)
+    x = [0.3, 0.1]; ua, ia = Brisk.solve!(a, x); ub, ib = Brisk.solve!(b, x); uc, ic = Brisk.solve!(c, x)
+    @test ua == ub == uc && ia.obj == ib.obj == ic.obj && x == [0.3, 0.1]
+    @test ia.status_str == "OPTIMAL" && isapprox(Brisk.solve!(a, view([0.0, 0.3, 0.1], 2:3))[1], ua; atol = 1e-9)
+    @test_throws DimensionMismatch Brisk.set!(a, "xl", [1.0, 2.0, 3.0]; k = 2)
+    @test_throws DimensionMismatch Brisk.set_stages!(a, "xl", zeros(5))
+end
+
+@testset "MPC model: values in another layout refused" begin
+    # (10 December 2026) a value of the right number of entries in another layout (a transposed matrix, a matrix with one
+    # row per stage, a list entry of another shape) was taken silently in the wrong order; the accepted forms agree
+    m = Brisk.MpcModel(5, 4, 2; ng = 1); B = reshape(collect(1.0:8.0), 4, 2)
+    @test_throws DimensionMismatch Brisk.set!(m, "B", collect(B'))
+    @test_throws DimensionMismatch Brisk.set!(m, "q", ones(2, 2))
+    @test_throws DimensionMismatch Brisk.set_stages!(m, "q", zeros(6, 4))
+    @test_throws DimensionMismatch Brisk.set_stages!(m, "r", zeros(5, 2))
+    @test_throws DimensionMismatch Brisk.set_stages!(m, "B", fill(collect(B'), 5))
+    @test_throws DimensionMismatch Brisk.set_stages!(m, "q", fill(ones(2, 2), 6))
+    @test_throws DimensionMismatch Brisk.set_stages!(m, "q", fill(ones(4), 5))
+    Brisk.set!(m, "A", [i == j ? 1.0 : 0.0 for i in 1:4, j in 1:4]); Brisk.set!(m, "B", B); Brisk.set!(m, "Q", [i == j ? 1.0 : 0.0 for i in 1:4, j in 1:4])
+    Brisk.set!(m, "R", [1.0 0; 0 1]); Brisk.set!(m, "C", ones(4)); Brisk.set!(m, "ul", -ones(2)); Brisk.set!(m, "uu", ones(2))
+    q = reshape(collect(0.0:23.0), 4, 6) / 10; x0 = [0.3, -0.2, 0.1, 0.0]; us = Vector{Vector{Float64}}()
+    for v in (q, vec(q), [q[:, k] for k in 1:6])
+        Brisk.set_stages!(m, "q", v); push!(us, first(Brisk.solve!(m, x0)))
+    end
+    for k in 0:5; Brisk.set!(m, "q", q[:, k + 1]; k = k); end; push!(us, first(Brisk.solve!(m, x0)))
+    @test all(u -> u == us[1], us)
+    Brisk.free!(m)
 end
 
 @testset "LP without JuMP" begin

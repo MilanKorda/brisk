@@ -15,7 +15,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************/
 /*! This function is the entry point for the multilevel nested dissection 
     ordering code. At each bisection, a node-separator is computed using
@@ -80,8 +79,23 @@ static void brisk_nd_unclone(ctrl_t **c2)
   gk_free((void **)c2, LTERM);
 }
 
+static int brisk_nodend(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
+          idx_t *options, idx_t *perm, idx_t *iperm, idx_t seplim, idx_t *topsep, int *stopped);
 int METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
           idx_t *options, idx_t *perm, idx_t *iperm) 
+{
+  return brisk_nodend(nvtxs, xadj, adjncy, vwgt, options, perm, iperm, 0, NULL, NULL);
+}
+/* (BRISK) METIS_NodeND that reports the weight of the first separator (the number of vertices of the graph in it) and,
+   with seplim > 0, stops after the first bisection when that weight is above seplim: *stopped is then 1 and perm, iperm
+   hold a valid order that is not a dissection */
+int BRISK_METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
+          idx_t *options, idx_t *perm, idx_t *iperm, idx_t seplim, idx_t *topsep, int *stopped)
+{
+  return brisk_nodend(nvtxs, xadj, adjncy, vwgt, options, perm, iperm, seplim, topsep, stopped);
+}
+static int brisk_nodend(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
+          idx_t *options, idx_t *perm, idx_t *iperm, idx_t seplim, idx_t *topsep, int *stopped)
 {
   int sigrval=0, renumber=0;
   idx_t i, ii, j, l, nnvtxs=0;
@@ -98,7 +112,6 @@ int METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
 
   if ((sigrval = gk_sigcatch()) != 0) 
     goto SIGTHROW;
-
 
   /* set up the run time parameters */
   ctrl = SetupCtrl(METIS_OP_OMETIS, options, 1, 3, NULL, NULL);
@@ -161,6 +174,7 @@ int METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
 
   /* allocate workspace memory */
   AllocateWorkSpace(ctrl, graph);
+  ctrl->brisk_seplim = seplim; ctrl->brisk_topsep = 0; ctrl->brisk_top = 1; ctrl->brisk_stop = 0;
 
   /* do the nested dissection ordering  */
   if (ctrl->ccorder) 
@@ -174,7 +188,6 @@ int METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
   }
   else
     MlevelNestedDissection(ctrl, graph, iperm, graph->nvtxs);
-
 
   if (ctrl->pfactor > 0.0) { /* Order any prunned vertices */
     icopy(nnvtxs, iperm, perm);  /* Use perm as an auxiliary array */
@@ -203,6 +216,8 @@ int METIS_NodeND(idx_t *nvtxs, idx_t *xadj, idx_t *adjncy, idx_t *vwgt,
 
   IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->TotalTmr));
   IFSET(ctrl->dbglvl, METIS_DBG_TIME, PrintTimers(ctrl));
+  if (topsep) *topsep = ctrl->brisk_topsep;
+  if (stopped) *stopped = ctrl->brisk_stop;
 
   /* clean up */
   FreeCtrl(&ctrl);
@@ -217,7 +232,6 @@ SIGTHROW:
 
   return metis_rcode(sigrval);
 }
-
 
 /*************************************************************************/
 /*! This is the driver for the recursive tri-section of a graph into the
@@ -238,11 +252,19 @@ void MlevelNestedDissection(ctrl_t *ctrl, graph_t *graph, idx_t *order,
 
   if (brisk_nd_nt >= 1) brisk_nd_reseed(graph, lastvtx);
   MlevelNodeBisectionMultiple(ctrl, graph);
+  if (ctrl->brisk_top) {     /* (BRISK) the first separator: reported; above the limit, the vertices get the positions left in any order and the ordering ends */
+    ctrl->brisk_top = 0; ctrl->brisk_topsep = graph->pwgts[2];
+    if (ctrl->brisk_seplim > 0 && graph->pwgts[2] > ctrl->brisk_seplim) {
+      ctrl->brisk_stop = 1;
+      for (i=0; i<nvtxs; i++) order[graph->label[i]] = --lastvtx;
+      FreeGraph(&graph);
+      return;
+    }
+  }
 
   IFSET(ctrl->dbglvl, METIS_DBG_SEPINFO, 
       printf("Nvtxs: %6"PRIDX", [%6"PRIDX" %6"PRIDX" %6"PRIDX"]\n", 
         graph->nvtxs, graph->pwgts[0], graph->pwgts[1], graph->pwgts[2]));
-
 
   /* Order the nodes in the separator */
   nbnd   = graph->nbnd;
@@ -283,7 +305,6 @@ void MlevelNestedDissection(ctrl_t *ctrl, graph_t *graph, idx_t *order,
     FreeGraph(&rgraph);
   }
 }
-
 
 /*************************************************************************/
 /*! This routine is similar to its non 'CC' counterpart. The difference is
@@ -352,7 +373,6 @@ void MlevelNestedDissectionCC(ctrl_t *ctrl, graph_t *graph, idx_t *order,
   gk_free((void **)&sgraphs, LTERM);
 }
 
-
 /*************************************************************************/
 /*! This function performs multilevel node bisection (i.e., tri-section).
     It performs multiple bisections and selects the best. */
@@ -396,7 +416,6 @@ void MlevelNodeBisectionMultiple(ctrl_t *ctrl, graph_t *graph)
 
   WCOREPOP;
 }
-
 
 /*************************************************************************/
 /*! This function performs multilevel node bisection (i.e., tri-section).
@@ -448,7 +467,6 @@ void MlevelNodeBisectionL2(ctrl_t *ctrl, graph_t *graph, idx_t niparts)
 
 }
 
-
 /*************************************************************************/
 /*! The top-level routine of the actual multilevel node bisection */
 /*************************************************************************/
@@ -470,7 +488,6 @@ void MlevelNodeBisectionL1(ctrl_t *ctrl, graph_t *graph, idx_t niparts)
 
   Refine2WayNode(ctrl, graph, cgraph);
 }
-
 
 /*************************************************************************/
 /*! This function takes a graph and a tri-section (left, right, separator)
@@ -589,7 +606,6 @@ void SplitGraphOrder(ctrl_t *ctrl, graph_t *graph, graph_t **r_lgraph,
   WCOREPOP;
 }
 
-
 /*************************************************************************/
 /*! This function takes a graph and generates a set of graphs, each of 
     which is a connected component in the original graph.
@@ -707,7 +723,6 @@ graph_t **SplitGraphOrderCC(ctrl_t *ctrl, graph_t *graph, idx_t ncmps,
   return sgraphs;
 }
 
-
 /*************************************************************************/
 /*! This function uses MMD to order the graph. The vertices are numbered
     from lastvtx downwards. */
@@ -754,8 +769,4 @@ void MMDOrder(ctrl_t *ctrl, graph_t *graph, idx_t *order, idx_t lastvtx)
 
   WCOREPOP;
 }
-
-
-
-
 

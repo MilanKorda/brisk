@@ -10,20 +10,9 @@
 
 #include <GKlib.h>
 
-
 /*************************************************************************/
 /*! Create the various random number functions */
 /*************************************************************************/
-GK_MKRANDOM(gk_c,   size_t, char)
-GK_MKRANDOM(gk_i,   size_t, int)
-GK_MKRANDOM(gk_i32, size_t, int32_t)
-GK_MKRANDOM(gk_f,   size_t, float)
-GK_MKRANDOM(gk_d,   size_t, double)
-GK_MKRANDOM(gk_idx, size_t, gk_idx_t)
-GK_MKRANDOM(gk_z,   size_t, ssize_t)
-GK_MKRANDOM(gk_zu,  size_t, size_t)
-
-
 
 /*************************************************************************/
 /*! GKlib's built in random number generator for portability across 
@@ -62,7 +51,6 @@ GK_MKRANDOM(gk_zu,  size_t, size_t)
 #define UM 0xFFFFFFFF80000000ULL /* Most significant 33 bits */
 #define LM 0x7FFFFFFFULL /* Least significant 31 bits */
 
-
 /* The array for the state vector */
 static __thread uint64_t mt[NN];   /* (BRISK: per thread, for the parallel nested dissection; metis/README.md) */ 
 /* mti==NN+1 means mt[NN] is not initialized */
@@ -80,7 +68,6 @@ void gk_randinit(uint64_t seed)
   srand((unsigned int) seed);
 #endif
 }
-
 
 /* generates a random number on [0, 2^64-1]-interval */
 uint64_t gk_randint64(void)
@@ -132,5 +119,4 @@ uint32_t gk_randint32(void)
   return (uint32_t)rand();
 #endif
 }
-
 

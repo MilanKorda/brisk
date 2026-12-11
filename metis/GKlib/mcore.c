@@ -10,7 +10,6 @@
 
 #include <GKlib.h>
 
-
 /*************************************************************************/
 /*! This function creates an mcore 
  */
@@ -35,7 +34,6 @@ gk_mcore_t *gk_mcoreCreate(size_t coresize)
   return mcore;
 }
 
-
 /*************************************************************************/
 /*! This function creates an mcore. This version is used for gkmcore.
  */
@@ -58,7 +56,6 @@ gk_mcore_t *gk_gkmcoreCreate()
 
   return mcore;
 }
-
 
 /*************************************************************************/
 /*! This function destroys an mcore.
@@ -94,7 +91,6 @@ void gk_mcoreDestroy(gk_mcore_t **r_mcore, int showstats)
 
   *r_mcore = NULL;
 }
-
 
 /*************************************************************************/
 /*! This function destroys an mcore. This version is for gkmcore.
@@ -132,7 +128,6 @@ void gk_gkmcoreDestroy(gk_mcore_t **r_mcore, int showstats)
   *r_mcore = NULL;
 }
 
-
 /*************************************************************************/
 /*! This function allocate space from the core/heap 
  */
@@ -166,7 +161,6 @@ void *gk_mcoreMalloc(gk_mcore_t *mcore, size_t nbytes)
   return ptr;
 }
 
-
 /*************************************************************************/
 /*! This function sets a marker in the stack of malloc ops to be used
     subsequently for freeing purposes 
@@ -178,7 +172,6 @@ void gk_mcorePush(gk_mcore_t *mcore)
   /* printf("MCPPUSH:   %zu\n", mcore->cmop-1); */
 }
 
-
 /*************************************************************************/
 /*! This function sets a marker in the stack of malloc ops to be used
     subsequently for freeing purposes. This is the gkmcore version.
@@ -189,7 +182,6 @@ void gk_gkmcorePush(gk_mcore_t *mcore)
   gk_gkmcoreAdd(mcore, GK_MOPT_MARK, 0, NULL);
   /* printf("MCPPUSH:   %zu\n", mcore->cmop-1); */
 }
-
 
 /*************************************************************************/
 /*! This function frees all mops since the last push 
@@ -228,7 +220,6 @@ DONE:
   /*printf("MCPPOP:    %zu\n", mcore->cmop); */
 }
 
-
 /*************************************************************************/
 /*! This function frees all mops since the last push. This version is
     for poping the gkmcore and it uses free instead of gk_free.
@@ -256,7 +247,6 @@ void gk_gkmcorePop(gk_mcore_t *mcore)
 DONE:
   ;
 }
-
 
 /*************************************************************************/
 /*! Adds a memory allocation at the end of the list.
@@ -300,7 +290,6 @@ void gk_mcoreAdd(gk_mcore_t *mcore, int type, size_t nbytes, void *ptr)
   }
 }
 
-
 /*************************************************************************/
 /*! Adds a memory allocation at the end of the list. This is the gkmcore
     version.
@@ -335,34 +324,6 @@ void gk_gkmcoreAdd(gk_mcore_t *mcore, int type, size_t nbytes, void *ptr)
       gk_errexit(SIGMEM, "Incorrect mcore type operation.\n");
   }
 }
-
-
-/*************************************************************************/
-/*! This function deletes the mop associated with the supplied pointer.
-    The mop has to be a heap allocation, otherwise it fails violently.
- */
-/*************************************************************************/
-void gk_mcoreDel(gk_mcore_t *mcore, void *ptr)
-{
-  int i;
-
-  for (i=mcore->cmop-1; i>=0; i--) {
-    if (mcore->mops[i].type == GK_MOPT_MARK)
-      gk_errexit(SIGMEM, "Could not find pointer %p in mcore\n", ptr);
-
-    if (mcore->mops[i].ptr == ptr) {
-      if (mcore->mops[i].type != GK_MOPT_HEAP)
-        gk_errexit(SIGMEM, "Trying to delete a non-HEAP mop.\n");
-
-      mcore->cur_hallocs -= mcore->mops[i].nbytes;
-      mcore->mops[i] = mcore->mops[--mcore->cmop];
-      return;
-    }
-  }
-
-  gk_errexit(SIGMEM, "mcoreDel should never have been here!\n");
-}
-
 
 /*************************************************************************/
 /*! This function deletes the mop associated with the supplied pointer.

@@ -568,8 +568,7 @@ int sdp_crossover(const PSOrig *O, double **Xo, double *yo, int verbose, double 
         Nred += O->bs[k] < 0 ? r : r * r;
         if (O->bs[k] > 0) fpk += n * n * r * m + (n - r) * r * (double)m * m + 10.0 * n * n * n;
     }
-    const double flops = getenv("BRISK_XO_GN") ? (double)S.nU * S.nU * m + (double)N * N * N / 3.0 + (double)m * m * S.nU
-                                               : fpk + Nred * Nred * Nred / 3.0 * 2.0;
+    const double flops = fpk + Nred * Nred * Nred / 3.0 * 2.0;
     if (verbose > 0) {
         int nr = 0; long rs = 0;
         for (int k = 0; k < nb; k++) if (O->bs[k] > 0) { nr++; rs += S.r[k]; }
@@ -582,12 +581,12 @@ int sdp_crossover(const PSOrig *O, double **Xo, double *yo, int verbose, double 
     {
         double *v = malloc(sizeof(double) * N), *vn = malloc(sizeof(double) * N), *vb = malloc(sizeof(double) * N);
         double *F = malloc(sizeof(double) * NR), *Fn = malloc(sizeof(double) * NR);
-        int reduced = !getenv("BRISK_XO_GN");
+        int reduced = 1;
         /* the Gauss-Newton fallback (when the reduced Newton steps are cut short: truss5)
          * needs the N x N normal matrix */
         const double gnflops = (double)S.nU * S.nU * m + (double)N * N * N / 3.0 + (double)m * m * S.nU;
         const int gn_ok = N <= max_unknowns && 3.0 * gnflops <= max_seconds * 3e10 && (double)N * N * 16 < 4e9 * brisk_mem_scale();   /* ~3 steps in budget */
-        const size_t NH = (!reduced || gn_ok) ? (size_t)N * N : 1;
+        const size_t NH = gn_ok ? (size_t)N * N : 1;
         double *H = malloc(sizeof(double) * NH), *rhs = malloc(sizeof(double) * (size_t)N), *g = malloc(sizeof(double) * (size_t)N);
         double *Bm = malloc(sizeof(double) * ((size_t)S.nU * m + 1)), *ZB = malloc(sizeof(double) * ((size_t)S.nU * m + 1));
         int maxn = 1; for (int k = 0; k < nb; k++) if (O->bs[k] > maxn) maxn = O->bs[k];
@@ -599,12 +598,6 @@ int sdp_crossover(const PSOrig *O, double **Xo, double *yo, int verbose, double 
             memcpy(v + S.off[k], Uinit[k], sizeof(double) * (O->bs[k] < 0 ? (size_t)S.r[k] : (size_t)abs(O->bs[k]) * S.r[k]));
         memcpy(v + S.nU, yo, sizeof(double) * m);
         double nF = xo_residual(&D, &S, v, F, Xn, Zn);
-        if (getenv("BRISK_XODBG")) {
-            double a = 0, bq = 0;
-            for (int i = 0; i < m; i++) a += F[i] * F[i];
-            for (int i = m; i < NR; i++) bq += F[i] * F[i];
-            printf("crossover: initial |A(UU')-b| %.2e |ZU| %.2e\n", sqrt(a), sqrt(bq));
-        }
         double best = INFINITY, ebest[7], bfloor = 0;
         memcpy(vb, v, sizeof(double) * N);
         const double scale = 1.0 + O->nb1 + O->nC1;

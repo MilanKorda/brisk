@@ -14,7 +14,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************
 * This function clears the timers
 **************************************************************************/
@@ -33,8 +32,6 @@ void InitTimers(ctrl_t *ctrl)
   gk_clearcputimer(ctrl->Aux2Tmr);
   gk_clearcputimer(ctrl->Aux3Tmr);
 }
-
-
 
 /*************************************************************************
 * This function prints the various timers
@@ -58,6 +55,4 @@ void PrintTimers(ctrl_t *ctrl)
 */
   printf("\n********************************************************************\n");
 }
-
-
 

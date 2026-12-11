@@ -1,5 +1,52 @@
 # BRISK change log
 
+## Version 1.7.2 (December 2026)
+
+Semidefinite and second-order cone programs:
+- **The default accuracy:** an SDP solution whose largest error is below 1e-7 is optimal and starts no re-solve, and the
+  SOCP solver stops at 1e-7 when its last iterations need double-double arithmetic; a tolerance given is met as given.
+- **SDP:** a faster dense Cholesky factorization of the Schur complement; the self-dual embedding projects its last point
+  onto the constraints as soon as its directions lose primal accuracy; the advice names `-fr` when the presolve undid a
+  facial reduction and the result missed the tolerance.
+- **SOCP:** faster factorizations (subtrees on the threads, large nodes in pieces, METIS's order where it pays, a cheaper
+  analysis); the primal or dual form and the linear system chosen by their work; doubleton equations presolved; a factor
+  beyond the memory ends with a message instead of a crash.
+
+Linear programs:
+- **An LP in conic form** (CVXPY, JuMP, `solve_sedumi`, `brisk_sedumi`) takes the route of the same LP given as a file:
+  the presolve, the dual simplex method beside the interior-point method with its crossover; much faster on large LPs.
+- **Faster:** the crossover, network LPs (a network simplex method in sifting), LPs with linking columns, and columns
+  whose bounds differ by less than the accuracy fixed by the presolve.
+- **More robust:** nearly proportional equality rows presolved; a factor that does not fit ends the interior-point method
+  at once, with a message; the primal simplex method claims infeasibility only with a proof; the time limit is honoured
+  before a factorization. The Summary shows the crossover's work.
+
+Quadratic programs and model predictive control:
+- **A model for linear MPC problems given by their stages:** `brisk_mpc_create` ... (C, header `brisk_mpc.h`), `brisk.MpcModel` (Python),
+  `BriskMpcModel` (MATLAB/Octave), `Brisk.MpcModel` (Julia): stage costs with cross terms, sizes that may differ from
+  stage to stage, soft constraints; each step from a new initial state by the active-set method on the condensed problem
+  or a stage-wise interior-point method (the Riccati recursion), chosen by their work and warm-started; `set_stages` for a
+  trajectory or a time-varying model in one call. A QP model recognizes a QP written in this form and solves it through
+  the MPC model where it would use the interior-point method (`-qpmpc 0`: never). One example program in Python,
+  MATLAB/Octave, Julia and C: `examples/mpc/`.
+- **Newton's method on the dual** first for a strictly convex QP with a diagonal quadratic term and at most 128 equality
+  rows; a larger presolve (dependent and implied rows, parallel rows merged, forcing rows); faster set-up of a QP with a
+  dense quadratic term and faster iterations; the thread option honoured from every interface.
+- **A QP model's step in one call** (`brisk_qp_update_resolve`, `update`, `Brisk.update!`); its re-solves skip the
+  presolve when it cannot find anything new (`-qpmodelpresolve`).
+
+The C library and the interfaces:
+- **One solve at a time:** solves from several threads of one process wait for each other. **No failure ends the
+  program:** a failed solve returns an error code and gives its memory back, in the QP, SOCP and MPC models as well;
+  every entry point checks its arrays and options.
+- **Results say what they hold:** `brisk_result_primal_kind` (a point or a ray), `brisk_result_dual_kind` (a dual
+  point or a Farkas certificate), `brisk_result_have_dual`; rays and certificates through their own accessors
+  (`brisk_result_ray_sx`, `_ray_X`, `_farkas_y`, `_farkas_sz`, `_farkas_Z`), checked on the data as given; the
+  Python, CVXPY, Julia/JuMP and MATLAB/Octave interfaces read them.
+- **Changed for C users:** the dual objective is measured from the dual point, NaN when there is none; a ray or a Farkas
+  certificate no longer comes through the point accessors (`brisk_result_sx`, `brisk_result_X`, `brisk_result_y`, ...).
+- Python's repeated calls (the QP and MPC models) through a compiled module; a plain `make` compiles on every core.
+
 ## Version 1.7 (November 2026)
 
 Semidefinite programs:

@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library; the try variants of an allocation) */
 
 typedef struct { int col, side; double v; } SmBound;     /* side +1: x_col <= v, -1: x_col >= v (each with a slack), 0: x_col = v (none) */
 
@@ -30,6 +31,9 @@ struct SocpModel {
 static unsigned long g_model_id = 0;
 
 static void *xmal(size_t s) { void *p = malloc(s ? s : 1); return p; }
+/* (8 December 2026) sedumi.c: a ray (kind 2) or a Farkas certificate (kind 1, z = -A'y written to z) checked on the data */
+int sedumi_cert_check_arrays(int m, int n, const int *Ap, const int *Ai, const double *Ax, const double *b, const double *c,
+                             int nf, int nl, int nq, const int *q, int nr, const int *r, int kind, const double *v, double *z);
 
 SocpModel *socpm_create(const SocpProb *P, const SocpOpts *o) {
     if (!P || P->m < 0 || P->n < 1 || !P->Ap || !P->c) return NULL;
@@ -198,7 +202,24 @@ int socpm_solve(SocpModel *M, SocpRes *R) {
             for (int j = 0; j < M->n; j++) { const int jn = j < e0 ? j : j + ns; R->x[j] = M->px[jn]; R->z[j] = M->pz[jn]; }
             memcpy(R->y, M->py, sizeof(double) * (size_t)M->m);
         }
-    } else if (Rn.x && Rn.y && Rn.z) {     /* not optimal: the solver's point over the original columns (a certificate when infeasible) */
+    } else if ((st == SOCP_PINF || st == SOCP_DINF) && Rn.x && Rn.y && Rn.z) {
+        /* (8 December 2026, ISSUES 978: the certificate y was cut to the model's rows and went out unchecked) a certificate
+         * checked on the node problem (the model's rows and its bound rows), returned only when it passes: a ray x over the
+         * original columns (dual infeasible); a Farkas y over the model's rows with z over the original columns the node's
+         * -A'y, the dual cone's part: the multipliers of the bounds on column j are then -(A'y)_j - z_j, and b'y plus their
+         * support value (the lower bound's for a positive one, the upper bound's for a negative one) is positive */
+        const SocpProb *Q = &N.P;
+        double *zn = brisk_try_malloc(sizeof(double) * ((size_t)n + 1));
+        if (st == SOCP_DINF && sedumi_cert_check_arrays(Q->m, Q->n, Q->Ap, Q->Ai, Q->Ax, Q->b, Q->c, Q->nf, Q->nl, Q->nq, Q->q, Q->nr, Q->r, 2, Rn.x, NULL)
+            && (R->x = malloc(sizeof(double) * (size_t)M->n)))
+            for (int j = 0; j < M->n; j++) R->x[j] = Rn.x[j < e0 ? j : j + ns];
+        if (st == SOCP_PINF && zn && sedumi_cert_check_arrays(Q->m, Q->n, Q->Ap, Q->Ai, Q->Ax, Q->b, Q->c, Q->nf, Q->nl, Q->nq, Q->q, Q->nr, Q->r, 1, Rn.y, zn)) {
+            R->z = malloc(sizeof(double) * (size_t)M->n); R->y = malloc(sizeof(double) * (size_t)M->m + 1);
+            if (R->z && R->y) { for (int j = 0; j < M->n; j++) R->z[j] = zn[j < e0 ? j : j + ns]; memcpy(R->y, Rn.y, sizeof(double) * (size_t)M->m); }
+            else { free(R->z); free(R->y); R->z = R->y = NULL; }
+        }
+        free(zn);
+    } else if (Rn.x && Rn.y && Rn.z) {     /* not optimal: the solver's point over the original columns */
         R->x = malloc(sizeof(double) * (size_t)M->n); R->z = malloc(sizeof(double) * (size_t)M->n); R->y = malloc(sizeof(double) * (size_t)M->m + 1);
         if (R->x && R->y && R->z) {
             for (int j = 0; j < M->n; j++) { const int jn = j < e0 ? j : j + ns; R->x[j] = Rn.x[jn]; R->z[j] = Rn.z[jn]; }

@@ -8,24 +8,7 @@
 \version\verbatim $Id: auxapi.c 10409 2011-06-25 16:58:34Z karypis $ \endverbatim
 */
 
-
 #include "metislib.h"
-
-
-/*************************************************************************/
-/*! This function frees memory that was allocated by METIS and returns
-    to the application.
-    
-    \param ptr points to the memory that was previously allocated by
-           METIS.
-*/
-/*************************************************************************/
-int METIS_Free(void *ptr)
-{
-  if (ptr != NULL) free(ptr);
-  return METIS_OK;
-}
-
 
 /*************************************************************************/
 /*! This function sets the default values for the options.
@@ -39,5 +22,4 @@ int METIS_SetDefaultOptions(idx_t *options)
 
   return METIS_OK;
 }
-
 

@@ -188,8 +188,7 @@ static int chordal_cliques(const Block *B, const Params *par, Clique **cliq_out,
     int *buf = cm(sizeof(int) * n);
     char *mark = cm(n);
     int maxc = 0;
-    static int mfill = -1;
-    if (mfill < 0) { const char *e = getenv("BRISK_CH_MINFILL"); mfill = e ? atoi(e) : 3; }
+    static const int mfill = 3;   /* minimum-fill candidates: the nodes of degree within mfill - 1 of the minimum (0: plain minimum degree) */
     int *cand = cm(sizeof(int) * n), *mk2 = cm(sizeof(int) * n);
     for (int i = 0; i < n; i++) mk2[i] = -1;
     /* the degrees (neighbours not yet eliminated) kept current: an elimination lowers its neighbours' by one and raises
@@ -231,7 +230,6 @@ static int chordal_cliques(const Block *B, const Params *par, Clique **cliq_out,
         int nb = 0;
         for (int q = 0; q < adj[best].n; q++) if (!gone[adj[best].a[q]]) buf[nb++] = adj[best].a[q];
         if (nb + 1 > par->chordal_maxclique) {                 /* treewidth too large */
-            if (getenv("BRISK_CLIQUEHASH")) printf("   [clique hash: n %d, stopped at step %d, node %d]\n", n, step, best);
             for (int i = 0; i < n; i++) free(adj[i].a);
             for (int i = 0; i < n; i++) free(cl[i].v);
             free(adj); free(gone); free(pos); free(deg); free(cl); free(buf); free(mark); free(cand); free(mk2); free(MT.t);
@@ -252,11 +250,6 @@ static int chordal_cliques(const Block *B, const Params *par, Clique **cliq_out,
         gone[best] = 1;
     }
     free(cand); free(mk2); free(MT.t);
-    if (getenv("BRISK_CLIQUEHASH")) {     /* (experiments: a hash of the elimination order and its cliques) */
-        uint64_t h = 1469598103934665603ULL;
-        for (int s = 0; s < n; s++) { h = (h ^ (uint64_t)pos[s]) * 1099511628211ULL; for (int q = 0; q < cl[s].n; q++) h = (h ^ (uint64_t)cl[s].v[q]) * 1099511628211ULL; }
-        printf("   [clique hash: n %d, largest %d, %016llx]\n", n, maxc, (unsigned long long)h);
-    }
     const int ncl0 = n;
     /* ---- maximality: C_v \ {v} is contained in the clique of its earliest member */
     int *repv = cm(sizeof(int) * n);                            /* node -> clique index */
@@ -440,11 +433,6 @@ static int chordal_cliques(const Block *B, const Params *par, Clique **cliq_out,
         free(ea); free(eb); free(deg2); free(off); free(nbr); free(fl); free(seen); free(queue);
         free(lst); free(where); free(cnt2); free(ptr); free(lists); free(fill2); free(E2); free(uf);
     }
-    if (getenv("BRISK_CLIQUEHASH")) {     /* (experiments: a hash of the clique tree) */
-        uint64_t h = 1469598103934665603ULL;
-        for (int s = 0; s < ncl0; s++) if (cl[s].alive) h = (h ^ (uint64_t)(cl[s].parent + 1)) * 1099511628211ULL;
-        printf("   [clique tree hash: %016llx]\n", (unsigned long long)h);
-    }
     *cliq_out = cl;
     *repof_out = repv;
     *nmerge_out = nmerge;
@@ -600,7 +588,7 @@ static int chordal_convert_ex(Problem *P, const Params *par, int verbose, ChUndo
                 Block *NB = &nb_arr[base + s];
                 if (t < 0) {
                     NB->C.nnz = 0;
-                    NB->C.row = malloc(sizeof(int) * cnt[s]);
+                    NB->C.row = brisk_try_malloc(sizeof(int) * cnt[s]);
                     NB->C.col = malloc(sizeof(int) * cnt[s]);
                     NB->C.val = malloc(sizeof(double) * cnt[s]);
                 } else {
@@ -778,8 +766,7 @@ double *chordal_complete(const PSChordal *r, double *const *Xc) {
      * eigenvalues floored at floor_rel * lambda_max first (a change of that size in the
      * pattern entries): positive definite blocks with bounded condition numbers. */
     {
-        const char *fs = getenv("BRISK_COMPL_FLOOR");
-        const double floor_rel = fs ? atof(fs) : 1e-12;
+        const double floor_rel = 1e-12;   /* the eigenvalue floor, relative to the largest eigenvalue */
         double *A = malloc(sizeof(double) * c2), *ev = malloc(sizeof(double) * (cmax + 1));
         int lw4 = 3 * cmax * cmax + 64;
         double *wk = malloc(sizeof(double) * lw4);
@@ -839,23 +826,6 @@ double *chordal_complete(const PSChordal *r, double *const *Xc) {
         free(lp); free(ic); free(ip); free(D); free(ev); free(wk2);
         if (nfail) brisk_note_diag("chordal completion: %d eigendecomposition(s) failed, their clique or separator not repaired (the completed X is measured as returned)", nfail);
     }
-    if (getenv("BRISK_CHK_COMPL")) {
-        double wmin0 = 1e300, wmin1 = 1e300, rel0 = 1e300;
-        for (int t = 0; t < ncl; t++) {
-            const int c = r->cptr[t + 1] - r->cptr[t];
-            for (int pass = 0; pass < 2; pass++) {
-                double *A = malloc(sizeof(double) * c * c), *ev = malloc(sizeof(double) * c), *wk = malloc(sizeof(double) * (3 * c * c + 64));
-                memcpy(A, pass ? Xw[t] : Xc[t], sizeof(double) * c * c);
-                int lw3 = 3 * c * c + 64, info = 0;
-                BL(dsyev_)("N", "L", &c, A, &c, ev, wk, &lw3, &info);
-                if (pass == 0) { wmin0 = fmin(wmin0, ev[0]); rel0 = fmin(rel0, ev[0] / fmax(ev[c - 1], 1e-300)); } else wmin1 = fmin(wmin1, ev[0]);
-                free(A); free(ev); free(wk);
-            }
-        }
-        double dmax = 0;
-        for (int t = 0; t < ncl; t++) { const int c = r->cptr[t + 1] - r->cptr[t]; for (size_t q = 0; q < (size_t)c * c; q++) dmax = fmax(dmax, fabs(Xw[t][q] - Xc[t][q])); }
-        printf("completion: clique lambda_min before repair %.2e (relative %.2e), after %.2e; max change %.2e\n", wmin0, rel0, wmin1, dmax);
-    }
     Xc = (double *const *)Xw;
     /* Explicit maximum-determinant completion in extended precision: for a clique C with
      * separator S and new nodes N, X[N,R] = X_C[N,S] X_C[S,S]^-1 X[S,R] for the filled
@@ -873,7 +843,6 @@ double *chordal_complete(const PSChordal *r, double *const *Xc) {
     int *Sl = malloc(sizeof(int) * (cmax + 1)), *Nl = malloc(sizeof(int) * (cmax + 1));
     LD *G = NULL;
     size_t gcap = 0;
-    int rk = 0;
     for (int o = 0; o < no; o++) {
         const int t = ord[o], c = r->cptr[t + 1] - r->cptr[t];
         const int *v = r->cv + r->cptr[t];
@@ -948,18 +917,6 @@ double *chordal_complete(const PSChordal *r, double *const *Xc) {
     double *X = malloc(sizeof(double) * ((size_t)n * n + 1));
     for (size_t q = 0; q < (size_t)n * n; q++) X[q] = (double)XL[q];
     free(XL); free(fl); free(loc); free(Rn); free(G); free(Ch); free(Wt); free(Sl); free(Nl);
-    if (getenv("BRISK_CHK_COMPL")) {
-        double mx = 0, mxr = 0; int tw = -1;
-        for (int t = 0; t < ncl; t++) {
-            const int c = r->cptr[t + 1] - r->cptr[t]; const int *v = r->cv + r->cptr[t];
-            for (int a = 0; a < c; a++) for (int b = 0; b < c; b++) {
-                double d = fabs(X[v[a] + (size_t)v[b] * n] - Xc[t][a + (size_t)b * c]);
-                if (d > mx) { mx = d; tw = t; }
-                mxr = fmax(mxr, fabs(Xc[t][a + (size_t)b * c]));
-            }
-        }
-        printf("completion: n %d rank %d, max |X - X_C| %.2e (clique %d, par %d), max |X_C| %.2e\n", n, rk, mx, tw, tw >= 0 ? r->par[tw] : -2, mxr);
-    }
     for (int t = 0; t < ncl; t++) free(Xw[t]);
     free(Xw);
     free(filled); free(cnt); free(cp); free(ch); free(ord);
@@ -1042,8 +999,7 @@ static uint64_t pattern_key(const Problem *P) {
     return h;
 }
 static double iter_cost(const Problem *P, double *sp_flops, double budget) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_ICMEMO"); on = e ? atoi(e) : 1; }
-    if (!on || g_keep_on) return iter_cost_raw(P, sp_flops, budget, NULL);
+    if (g_keep_on) return iter_cost_raw(P, sp_flops, budget, NULL);
     const uint64_t key = pattern_key(P);
     if (g_icm_ok && key == g_icm_key && (budget <= 0 || g_icm_c <= budget)) {
         if (sp_flops) *sp_flops = g_icm_spf;
@@ -1057,9 +1013,10 @@ static double iter_cost(const Problem *P, double *sp_flops, double budget) {
     if (complete) { g_icm_ok = 1; g_icm_key = key; g_icm_c = c; g_icm_spf = spf; }
     return c;
 }
+#define CH_FILLMAX_PER_8GB 1e8   /* the largest Schur factor (entries) per 8 GB of memory */
 static double iter_cost_raw(const Problem *P, double *sp_flops, double budget, int *complete) {
     g_ic_t0 = wtime();
-    { const char *e = getenv("BRISK_FILLMAX"); g_fillmax = e ? atof(e) : 1e8 * brisk_mem_scale(); }   /* 5.7: per 8 GB (6e7 until 18 October 2026) */
+    g_fillmax = CH_FILLMAX_PER_8GB * brisk_mem_scale();   /* 5.7: per 8 GB (6e7 until 18 October 2026) */
     const int m = P->m;
     double dense = 0;
     for (int k = 0; k < P->nblk; k++) {
@@ -1088,7 +1045,7 @@ static double iter_cost_raw(const Problem *P, double *sp_flops, double budget, i
         for (int k = 0; k < P->nblk && pat <= 2e8 * brisk_mem_scale(); k++) {
             const Block *B = &P->blk[k];
             if (B->type != BLK_LP || B->n <= 0) continue;
-            int *cntv = calloc(B->n + 1, sizeof(int));
+            int *cntv = brisk_try_calloc(B->n + 1, sizeof(int));
             if (!cntv) { pat = 1e300; break; }
             for (int t = 0; t < B->ncon; t++) for (int q = 0; q < B->A[t].nnz; q++) cntv[B->A[t].row[q]]++;
             for (int p2 = 0; p2 < B->n; p2++) { pat += (double)cntv[p2] * cntv[p2]; if (cntv[p2] > lmax) lmax = cntv[p2]; }
@@ -1102,7 +1059,6 @@ static double iter_cost_raw(const Problem *P, double *sp_flops, double budget, i
     {
         extern double brisk_mem_limit(void);
         if (budget > 0 && 4.0 * lmax * lmax > 0.5 * brisk_mem_limit()) {
-            if (getenv("BRISK_ICDBG")) printf("   [iter_cost: largest constraint clique %.0f: its dense factor block (%.1f GB) does not fit: not a candidate]\n", lmax, 4.0 * lmax * lmax / 1e9);
             free(mark); free(ad); free(lst);
             if (sp_flops) *sp_flops = -1;
             return 1e300;
@@ -1203,7 +1159,6 @@ static double iter_cost_raw(const Problem *P, double *sp_flops, double budget, i
             double ne = 0;
             for (int i = 0; i < m; i++) ne += ad[i].n;
             const double nl = 0.5 * ne + m, lbf = nl * nl / m;
-            if (getenv("BRISK_ICDBG")) printf("   [iter_cost: m %d, adjacency %.0f entries built at %.3fs, flop bound %.2e]\n", m, ne, wtime() - g_ic_t0, lbf);
             if (budget > 0 && dense + fmin(3.0 * lbf, (double)m * m * m / 3.0 + 20.0 * (double)m * m) > budget) {
                 for (int i = 0; i < m; i++) free(ad[i].a);
                 free(ad); free(mark); free(lst);
@@ -1219,13 +1174,8 @@ static double iter_cost_raw(const Problem *P, double *sp_flops, double budget, i
         if (budget > 0 && budget / 3.0 < fcap) fcap = budget / 3.0;
         schol_set_flopcap(fcap);
         /* (the estimate needs the symbolic analysis alone; a kept one, the pattern of M too) */
-        static int peo_on = -1; if (peo_on < 0) { const char *e = getenv("BRISK_PEO"); peo_on = e && atoi(e) != 0; }   /* 19 October 2026: off by default (BRISK_PEO=1 on): two statuses lost on ill-conditioned chordal files for 3 % on broyden25 */
-        const int peo_prev = schol_set_peo(peo_on);     /* (as the solve's analysis of the Schur pattern: sparse_build) */
         SChol *SC = g_keep_on ? schol_analyze_adj(m, deg, nbr, cap) : schol_analyze_sym(m, deg, nbr, cap);
-        schol_set_peo(peo_prev);
-        if (SC && schol_peo_used() && getenv("BRISK_ICDBG")) printf("   [iter_cost: the pattern is chordal: perfect elimination ordering]\n");
         schol_set_flopcap(0);
-        if (getenv("BRISK_ICDBG")) printf("   [iter_cost: analysis %s at %.3fs (flop cap %.1e)]\n", SC ? "done" : "stopped", wtime() - g_ic_t0, fcap);
         if (!SC && budget > 0 && budget / 3.0 < (double)m * m * m / 6.0) {     /* over the budget: not a candidate */
             for (int i = 0; i < m; i++) free(ad[i].a);
             free(ad); free(mark); free(lst); free(deg); free(nbr);
@@ -1302,19 +1252,6 @@ static int chordal_convert_domain(Problem *P, const Params *par, int verbose) {
     ChUndo u;
     int nc = chordal_convert_ex(P, &q, verbose, &u);
     chordal_commit(P, &u);
-    if (getenv("BRISK_DUMP_CLIQUES") && P->ps && P->ps->nch > 0) {
-        FILE *f = fopen(getenv("BRISK_DUMP_CLIQUES"), "w");
-        if (f) {
-            const PSChordal *r = &P->ps->ch[0];
-            fprintf(f, "%d %d %d\n", r->pos, r->n, r->ncl);
-            for (int t = 0; t < r->ncl; t++) {
-                fprintf(f, "%d", r->cptr[t + 1] - r->cptr[t]);
-                for (int q2 = r->cptr[t]; q2 < r->cptr[t + 1]; q2++) fprintf(f, " %d", r->cv[q2]);
-                fprintf(f, "\n");
-            }
-            fclose(f);
-        }
-    }
     return nc;
 }
 
@@ -1541,9 +1478,7 @@ static int moment_build(const Problem *P, int nd, const int *kcs, const PSChorda
      * (coefficient a, cost 0) gives the row z_j + a y_i = 0, so y_i = -z_j / a >= 0 on the
      * right side; the pair of y_i and the row are dropped and z_j takes y_i's column / (-a).
      * On the AC-OPF moment forms this removes 5432 of 7019 free pairs (case793). */
-    static int noelim = -1;
-    if (noelim < 0) noelim = getenv("BRISK_MOM_NOELIM") != NULL;
-    if (ok && nslack > 0 && !noelim) {
+    if (ok && nslack > 0) {
         int *cnt = calloc(nslack + 1, sizeof(int)), *who = malloc(sizeof(int) * (nslack + 1));
         double *wv = malloc(sizeof(double) * (nslack + 1)), *cs = calloc(nslack + 1, sizeof(double));
         for (int k = 0; k < nb; k++) {
@@ -1594,8 +1529,6 @@ static int moment_build(const Problem *P, int nd, const int *kcs, const PSChorda
             }
             /* column scaling of the multipliers (what TSSOS's normal=true does to the
              * constraints): y_i = yhat_i / |A_i|_max, z_s = f zhat_s with f = |a| / |A_i|_max */
-            static int noscale = -1;
-            if (noscale < 0) noscale = getenv("BRISK_MOM_NOSCALE") != NULL;
             double *ysc = malloc(sizeof(double) * (m0 + 1));
             for (int i = 0; i < m0; i++) ysc[i] = 0;
             for (int k = 0; k < nb; k++) {
@@ -1605,7 +1538,7 @@ static int moment_build(const Problem *P, int nd, const int *kcs, const PSChorda
                     for (int e = 0; e < S->nnz; e++) ysc[B->con[t]] = fmax(ysc[B->con[t]], fabs(S->val[e]));
                 }
             }
-            for (int i = 0; i < m0; i++) ysc[i] = (noscale || !(ysc[i] > 0)) ? 1.0 : 1.0 / ysc[i];
+            for (int i = 0; i < m0; i++) ysc[i] = (!(ysc[i] > 0)) ? 1.0 : 1.0 / ysc[i];
             M->ysc = malloc(sizeof(double) * (m0 + 1));
             memcpy(M->ysc, ysc, sizeof(double) * m0);
             /* rewrite the triplets */
@@ -1697,8 +1630,7 @@ static int chordal_convert_moment(Problem *P, const Params *par, int verbose) {
      * 2026: before, always; pglib_opf_case89_pegase__min, SDP, spent 11.2 s on it for a block without a decomposition,
      * and the solve could not take its analysis, which it takes only when it is the one it would compute itself) */
     double c0 = -2;
-#define CH_C0() do { if (c0 == -2) { const double tc00 = wtime(); c0 = par->chordal > 0 ? 1e300 : iter_cost(P, NULL, 0); \
-                         if (getenv("BRISK_SETUPT")) printf("   [setup: the unconverted problem's cost estimate %.2fs]\n", wtime() - tc00); } } while (0)
+#define CH_C0() do { if (c0 == -2) { c0 = par->chordal > 0 ? 1e300 : iter_cost(P, NULL, 0); } } while (0)
     /* candidates (support-clique threshold, merge ratio). With the inequality multipliers
      * eliminated, the plain chordal extension without support cliques or merging gives
      * the TSSOS structure (case793: 1346 cliques, 8589 rows against TSSOS's 1352 / 8546)
@@ -1709,7 +1641,7 @@ static int chordal_convert_moment(Problem *P, const Params *par, int verbose) {
     const int *cand = par->chordal_sup >= 0 ? &par->chordal_sup : cand_auto;
     /* one candidate by default (it won on every AC-OPF case by 15-40%, and each estimate
      * costs a symbolic analysis); the support-clique form is the retry in main.c */
-    const int ncand = par->chordal_sup >= 0 ? 1 : (getenv("BRISK_MOM_CAND2") ? 2 : 1);
+    const int ncand = 1;
     double best = 1e300; int bsup = -1, bmaxc = 0;
     SChol *best_sc = NULL;
     Problem Q; memset(&Q, 0, sizeof(Q));
@@ -1724,14 +1656,10 @@ static int chordal_convert_moment(Problem *P, const Params *par, int verbose) {
         q.chordal_sup = cand[ci];
         if (par->chordal_sup < 0) q.chordal_merge = merge_auto[ci];
         int nd = 0, maxc = 0, ok = 1;
-        static int setupt = -1; if (setupt < 0) setupt = getenv("BRISK_SETUPT") != NULL;
-        const double tc0 = wtime();
         for (int i = 0; i < nord && ok; i++) {
             const int k = ord[i]; int mc = 0;
             PSChordal r;
-            const double tk = wtime();
             const int packed = cliques_pack(&P->blk[k], &q, &r, &mc);
-            if (setupt) printf("   [setup: cliques of block %d (n = %d) %.2fs]\n", k + 1, P->blk[k].n, wtime() - tk);
             if (!packed) {
                 if (verbose) printf("chordal (moment form): no clique decomposition of block %d (n = %d; clique limit %d)\n", k + 1, P->blk[k].n, q.chordal_maxclique);
                 if (P->blk[k].n > maxsmall) ok = 0;       /* too large to be written entrywise */
@@ -1741,9 +1669,7 @@ static int chordal_convert_moment(Problem *P, const Params *par, int verbose) {
             if (mc > maxc) maxc = mc;
         }
         Problem Qc; PSMoment Mc;
-        const double tb = wtime();
         const int built = ok && nd > 0 && moment_build(P, nd, kcs, rs, &Qc, &Mc, maxsmall);
-        if (setupt) printf("   [setup: cliques %.2fs, moment form built %.2fs]\n", tb - tc0, wtime() - tb);
         if (!built) {
             if (verbose) printf("chordal (moment form): not in moment form (%d block(s) decomposed; a block above %d without a decomposition)\n", nd, maxsmall);
         } else {
@@ -1778,26 +1704,12 @@ static int chordal_convert_moment(Problem *P, const Params *par, int verbose) {
             printf("chordal (moment form): block %d (n = %d) -> %d cliques%s\n", M->dpos[d] + 1, P->blk[M->dpos[d]].n, M->dch[d].ncl, d == 0 ? "" : " (several blocks)");
     if (verbose) printf("chordal (moment form): %d block(s), max clique %d, %d moment rows, %d free pairs\n",
                         M->nd, maxc, Q.m, M->rowmap ? M->np : M->m0);
-    const int kc = M->chpos;
     /* swap the new problem in; the postsolve record keeps what is needed to map back */
     struct Postsolve *ps = P->ps;
     const int morig = P->morig, frr = P->fr_removed;
     problem_free_data(P);
     *P = Q;
     P->ps = ps; P->morig = morig; P->fr_removed = frr;
-    if (getenv("BRISK_DUMP_CLIQUES")) {
-        FILE *f = fopen(getenv("BRISK_DUMP_CLIQUES"), "w");
-        if (f) {
-            const PSChordal *r = &M->ch;
-            fprintf(f, "%d %d %d\n", kc, r->n, r->ncl);
-            for (int t = 0; t < r->ncl; t++) {
-                fprintf(f, "%d", r->cptr[t + 1] - r->cptr[t]);
-                for (int q2 = r->cptr[t]; q2 < r->cptr[t + 1]; q2++) fprintf(f, " %d", r->cv[q2]);
-                fprintf(f, "\n");
-            }
-            fclose(f);
-        }
-    }
     const int ndec = M->nd;
     if (ps) ps->mom = M; else ps_moment_free(M);
     return ndec;
@@ -1823,7 +1735,6 @@ void chordal_keep_analysis(SChol *S, int m) { schol_free(g_cache_sc); g_cache_sc
 SChol *chordal_take_estimate(int m, int *deg, int **nbr, size_t fillcap, double flopcap) {
     SChol *S = g_icm_sc;
     g_icm_sc = NULL;
-    if (getenv("BRISK_ICDBG")) printf("   [take estimate: kept %d, m %d/%d, fits %d, key %d]\n", S != NULL, g_icm_scm, m, S ? schol_analysis_fits(S, fillcap, flopcap) : -1, S ? schol_adj_key(m, deg, nbr) == g_icm_adj : -1);
     if (S && (g_icm_scm != m || !schol_analysis_fits(S, fillcap, flopcap) || schol_adj_key(m, deg, nbr) != g_icm_adj)) { schol_free(S); S = NULL; }
     if (S) schol_attach_pattern(S, deg, nbr);
     return S;
@@ -1834,4 +1745,12 @@ SChol *chordal_take_analysis(int m, size_t patnnz) {
     else schol_free(g_cache_sc);
     g_cache_sc = NULL; g_cache_m = -1;
     return S;
+}
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the analyses kept here freed, as a solve's end leaves them,
+ * and the estimate's switches off */
+void chordal_abort_reset(void) {
+    schol_free(g_keep_sc); g_keep_sc = NULL; schol_free(g_icm_sc); g_icm_sc = NULL; g_icm_scm = -1;
+    schol_free(g_cache_sc); g_cache_sc = NULL; g_cache_m = -1;
+    g_keep_on = 0; g_ic_memo = 0;
 }

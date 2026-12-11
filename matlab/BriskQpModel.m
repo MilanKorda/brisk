@@ -8,11 +8,15 @@ classdef BriskQpModel < handle
 %   mdl = BriskQpModel(H, f, A, l, u, lb, ub)          the data as in brisk_qp
 %   mdl = BriskQpModel(H, f, A, l, u, lb, ub, opts)    opts.tol, maxit, timelimit, verbose;
 %                                                      opts.qpas = true: the active-set method,
-%                                                      opts.qpipm = true: the interior-point method
+%                                                      opts.qpipm = true: the interior-point method;
+%                                                      opts.qpmpc = 0: a QP in the form of a linear MPC
+%                                                      problem not solved through BriskMpcModel's methods;
+%                                                      opts.qpmodelpresolve = 0: no presolve at a re-solve
 %   [x, info] = mdl.solve()                            info as in brisk_qp
 %   mdl.set_var_bounds(j, lo, hi)                      lb(j) = lo, ub(j) = hi
 %   mdl.set_row_bounds(i, lo, hi)                      l(i) = lo, u(i) = hi
 %   mdl.set_cost(f)                                    the linear cost
+%   mdl.update(f, l, u, lb, ub)                        a step's new cost and bounds in one call ([] kept)
 %   delete(mdl)                                        frees the model (also when it is cleared)
 %
 % Example: [x, info] = mdl.solve(); mdl.set_var_bounds(1, 3, Inf); [x, info] = mdl.solve();
@@ -43,6 +47,18 @@ classdef BriskQpModel < handle
         end
         function set_cost(obj, f)
             brisk_mex('qp_set_cost', obj.handle, full(double(f(:))));
+        end
+        function update(obj, f, l, u, lb, ub)
+            % update(obj, f, l, u, lb, ub): the new cost and bounds of a step in one call; [] (or a missing argument) for a
+            % vector that does not change, -Inf/Inf for a missing bound
+            if nargin < 2, f = []; end
+            if nargin < 3, l = []; end
+            if nargin < 4, u = []; end
+            if nargin < 5, lb = []; end
+            if nargin < 6, ub = []; end
+            c = {f, l, u, lb, ub};
+            for t = 1:5, if ~isempty(c{t}), c{t} = full(double(c{t}(:))); end, end
+            brisk_mex('qp_update', obj.handle, c{:});
         end
         function delete(obj)
             if obj.handle > 0

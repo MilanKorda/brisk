@@ -26,6 +26,13 @@
 #include "qp_fminmax.h"
 #include <time.h>
 #include "blas_one.h"
+#if defined(BRISK_LIBRARY)
+/* (8 December 2026, ISSUES 978) in the library a fatal error returns to the caller (brisk_exit, main.c), as in the sources
+ * that include brisk.h: exit() here ended the host process */
+void brisk_exit(int code) __attribute__((noreturn));
+#define exit(c) brisk_exit(c)
+#endif
+#include "alloc.h"      /* (8 December 2026, ISSUES 978: the registry of a solve's allocations, in the library) */
 /* (28 October 2026, the SOCP developer) the dense algebra by BLAS and LAPACK, with the build's prefix (brisk.h's BL); OpenBLAS on
  * one thread during a solve (blas_one.h), so that the bits do not depend on the host's thread count */
 #ifndef BLAS_PREFIX
@@ -48,6 +55,17 @@ void AS_CAT(BLAS_PREFIX, dgemm_)(const char *, const char *, const int *, const 
 #define as_dtrsm AS_CAT(BLAS_PREFIX, dtrsm_)
 #define as_dgemm AS_CAT(BLAS_PREFIX, dgemm_)
 static const int as_one = 1; static const double as_d1 = 1.0;
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+/* (10 December 2026, the QP developer; BRISK_QPASTHR=0: LAPACK on one thread throughout) from n = 512 the dense set-up of the
+ * active-set method on the solve's threads, with the same arithmetic for any team: the Cholesky factorization of H by the
+ * library's own dense factorization (brisk_dpotrf, sparsechol.c: fixed tiles, the same tasks in the same order) and
+ * J = U^-1 by column tiles of 256 (tile [c0, c1) of J solves U(0:c1, 0:c1) X = the identity's columns c0..c1-1, one
+ * triangular solve of the library on one thread each; the tiles are independent). The automatic choice's attempt on a
+ * dense H spent most of its time there on one thread: Q217-0284 (QP, a sector portfolio of 2,130 variables) */
+int brisk_dpotrf(int n, double *A, int lda);
+static int as_thr_on(int n) { static int v = -1; if (v < 0) { const char *e = qp_getenv("BRISK_QPASTHR"); v = !(e && atoi(e) == 0); } return v && n >= 512; }
 /* (28 October 2026) below 64 x 64 entries (LAPACK's block size, under which it runs unblocked code anyway) the products and
  * triangular solves as plain loops: a BLAS call's dispatch cost as much as the arithmetic of a QP of a few dozen variables
  * (the owner's independent QP benchmark: an integrator MPC QP of n = 34, 25 iterations, a quarter of the time in BLAS calls) */
@@ -56,9 +74,34 @@ static void mv(const char *tr, int M, int N, const double *A, int lda, const dou
     if ((double)M * N >= AS_SMALL) { as_dgemv(tr, &M, &N, &as_d1, A, &lda, x, &as_one, &beta, y, &as_one); return; }
     if (tr[0] == 'N') {           /* y = beta y + A x, A M x N by columns */
         if (beta == 0.0) for (int i = 0; i < M; i++) y[i] = 0.0;
-        for (int j = 0; j < N; j++) { const double a = x[j]; if (a != 0.0) { const double *Aj = A + (size_t)j * lda; for (int i = 0; i < M; i++) y[i] += a * Aj[i]; } }
+        /* (9 December 2026, the QP developer) the columns with a nonzero coefficient four at a time: each y[i] gets the same
+         * additions in the same order as one column at a time (the same bits), with y read and written once per four columns
+         * (x = J w and z = J2 d2 of the active-set method: a fifth of a warm re-solve at n = 100) */
+        int js[4], nj = 0;
+        for (int j = 0; j < N; j++) {
+            if (x[j] == 0.0) continue;
+            js[nj++] = j;
+            if (nj == 4) {
+                const double a0 = x[js[0]], a1 = x[js[1]], a2 = x[js[2]], a3 = x[js[3]];
+                const double *A0 = A + (size_t)js[0] * lda, *A1 = A + (size_t)js[1] * lda, *A2 = A + (size_t)js[2] * lda, *A3 = A + (size_t)js[3] * lda;
+                for (int i = 0; i < M; i++) y[i] = (((y[i] + a0 * A0[i]) + a1 * A1[i]) + a2 * A2[i]) + a3 * A3[i];
+                nj = 0;
+            }
+        }
+        for (int t = 0; t < nj; t++) { const double a = x[js[t]]; const double *Aj = A + (size_t)js[t] * lda; for (int i = 0; i < M; i++) y[i] += a * Aj[i]; }
     } else {                      /* y = beta y + A' x */
-        for (int j = 0; j < N; j++) { const double *Aj = A + (size_t)j * lda; double s = 0; for (int i = 0; i < M; i++) s += Aj[i] * x[i]; y[j] = (beta == 0.0 ? 0.0 : beta * y[j]) + s; }
+        /* (9 December 2026, the QP developer; BRISK_QPASMV4=0: one sum) each column's product in four sums, entries i mod 4
+         * apart (a fixed order: the same bits wherever it is called). One sum waited on each addition: the products J'c, the
+         * search's A x on a dense A and the multipliers' J'g of a warm re-solve were half of its time at n = 40 */
+        static int four = -1; if (four < 0) { const char *e = qp_getenv("BRISK_QPASMV4"); four = !(e && atoi(e) == 0); }
+        if (four) for (int j = 0; j < N; j++) {
+            const double *Aj = A + (size_t)j * lda; double s0 = 0, s1 = 0, s2 = 0, s3 = 0; int i = 0;
+            for (; i + 3 < M; i += 4) { s0 += Aj[i] * x[i]; s1 += Aj[i + 1] * x[i + 1]; s2 += Aj[i + 2] * x[i + 2]; s3 += Aj[i + 3] * x[i + 3]; }
+            for (; i < M; i++) s0 += Aj[i] * x[i];
+            const double s = (s0 + s1) + (s2 + s3);
+            y[j] = (beta == 0.0 ? 0.0 : beta * y[j]) + s;
+        }
+        else for (int j = 0; j < N; j++) { const double *Aj = A + (size_t)j * lda; double s = 0; for (int i = 0; i < M; i++) s += Aj[i] * x[i]; y[j] = (beta == 0.0 ? 0.0 : beta * y[j]) + s; }
     }
 }
 static void trsv_u(const char *tr, int q, const double *R, int ld, double *x) {
@@ -81,6 +124,10 @@ typedef struct {
     const QpProb *P;
     int *Rp, *Ri; double *Rx;     /* A by rows */
     Con *con;
+    /* (9 December 2026, the QP developer) the constraints for the search of a violated one, by arrays: the entry of w = (A x,
+     * x) a constraint reads (x is stored after A x: S->x = S->ax + m), its side, right-hand side and scale 1 + |b|, and
+     * whether it is an equality; kept equal to con[] (build_cons, cons_refresh, the change of side of an equality) */
+    int *cw; char *ceq; double *cs, *cb, *csc;
     double *G;                    /* H + eps I, dense, column-major */
     double *L;                    /* its Cholesky factor (lower) */
     double *J, *R;                /* J (n x n), R (n x n, upper, the first q columns used) */
@@ -91,11 +138,23 @@ typedef struct {
     double *x, *cc, *d, *z, *r, *s, *wv, *nv, *av;     /* (av: a row of A scattered, for J'n by dgemv) */
     double *ax;                   /* A x (m), for the search of a violated constraint */
     int axv;                      /* 1: ax is A x at the current x (the last search found no violated constraint) */
+    int budgeted;                 /* the automatic choice's attempt under a budget (qp_solve_activeset_budget) */
+    long v0;                      /* the constraints violated at the first iteration of gi_solve */
     double *AT;                   /* A' dense (n x m by columns: row i of A in column i) when A is dense, else NULL */
+    double *ew, *xkw; int *ent;   /* (9 December 2026) work of as_errors (2 n + 2 m + 2, m + 1) and as_run (n + 1), made once
+                                     with the method's data: they were allocated and freed at every solve */
     double eps;
+    int jgiven;                   /* (10 December 2026) L holds the given initial J (qp_as_given_j), which init_J copies */
     long iters;
+    /* (10 December 2026, the QP developer) the work of the current solve (as_run): the products and rotations it made, counted
+     * in multiply-adds from the dimensions (a deterministic count, not a clock), for the MPC model's choice between its
+     * condensed active-set method and its stage-wise method (mpc.c, route_seen); qpas_last_work gives the last solve's */
+    double work;
 } AS;
+static _Thread_local double g_as_last_work = -1;
+double qpas_last_work(void) { const double w = g_as_last_work; g_as_last_work = -1; return w; }
 
+static void con_set(AS *S, int t);
 /* d = J' n_k */
 static void jt_n(const AS *S, int k, double *d) {
     const int n = S->n; const Con *c = &S->con[k];
@@ -117,7 +176,7 @@ static void jt_n(const AS *S, int k, double *d) {
 /* n_k' v */
 /* row i of A times v, in four sums (a fixed order: the same bits wherever it is called; one sum waited on each addition, a
  * dense row of 240 entries 4 cycles an entry) */
-static double row_dot(const AS *S, int i, const double *v) {
+static inline __attribute__((always_inline)) double row_dot(const AS *S, int i, const double *v) {
     const int p0 = S->Rp[i], p1 = S->Rp[i + 1]; const int *Ri = S->Ri; const double *Rx = S->Rx;
     double s0 = 0, s1 = 0, s2 = 0, s3 = 0; int p = p0;
     for (; p + 3 < p1; p += 4) { s0 += Rx[p] * v[Ri[p]]; s1 += Rx[p + 1] * v[Ri[p + 1]]; s2 += Rx[p + 2] * v[Ri[p + 2]]; s3 += Rx[p + 3] * v[Ri[p + 3]]; }
@@ -132,15 +191,27 @@ static double n_dot(const AS *S, int k, const double *v) {
 /* the slack n_k'x - b_k */
 static double slack(const AS *S, int k) { return n_dot(S, k, S->x) - S->con[k].b; }
 
-/* Givens rotation zeroing b in (a, b) */
+/* Givens rotation zeroing b in (a, b).
+ * (10 December 2026, the QP developer) When both entries are tiny the rotation is computed from them scaled by 2^600 (exact:
+ * a power of two), as LAPACK's dlartg scales: hypot of subnormal numbers is a subnormal number of a few significant bits, and
+ * cs = a / h, sn = b / h from it was not a rotation (cs^2 + sn^2 - 1 = -5.3e-6 from a = 8.7e-319, b = -3.6e-321). Such
+ * entries are the rounding residue of zeros of J that repeated rotations shrink over a model's long stream of re-solves; a
+ * rotation of J's columns that is not orthogonal broke J'GJ = I for good (Q217-C184, a QP of 36 variables: from its 150th
+ * re-solve every solve missed the tolerance and went to the interior-point method, 60 times slower). Values of normal size
+ * give the same bits as before (the scaling is exact and cancels in a / h) */
 static void givens(double a, double b, double *cs, double *sn, double *r) {
     if (b == 0) { *cs = 1; *sn = 0; *r = a; return; }
+    if (fmax(fabs(a), fabs(b)) < 0x1p-511) {
+        a *= 0x1p600; b *= 0x1p600;
+        const double h = hypot(a, b); *cs = a / h; *sn = b / h; *r = h * 0x1p-600; return;
+    }
     const double h = hypot(a, b); *cs = a / h; *sn = b / h; *r = h;
 }
 
 /* add constraint k (d = J' n_k computed): rotate d[q..n-1] to zero below q (columns of J rotated), R's column q = d[0..q] */
 static void add_con(AS *S, int k, double *d) {
     const int n = S->n, q = S->q;
+    S->work += 3.0 * n * (n - q - 1 > 0 ? n - q - 1 : 0);
     for (int i = n - 1; i > q; i--) {
         double cs, sn, rr; givens(d[i - 1], d[i], &cs, &sn, &rr);
         if (sn == 0) continue;
@@ -154,6 +225,7 @@ static void add_con(AS *S, int k, double *d) {
 /* drop the active constraint in position l: R's columns shifted, re-triangularized by rotations of rows (and of J's columns) */
 static void drop_con(AS *S, int l) {
     const int n = S->n, q = S->q;
+    S->work += (3.0 * n + 1.5 * (q - l)) * (q - l);
     S->isact[S->act[l]] = 0;
     for (int c = l; c < q - 1; c++) {
         memcpy(S->R + (size_t)c * n, S->R + (size_t)(c + 1) * n, sizeof(double) * n);
@@ -168,6 +240,8 @@ static void drop_con(AS *S, int l) {
         for (int c2 = c + 1; c2 < q - 1; c2++) { double *R2 = S->R + (size_t)c2 * n; const double a = R2[c], b = R2[c + 1]; R2[c] = cs * a + sn * b; R2[c + 1] = -sn * a + cs * b; }
         double *ja = S->J + (size_t)c * n, *jb = S->J + (size_t)(c + 1) * n;
         for (int t = 0; t < n; t++) { const double a = ja[t], b = jb[t]; ja[t] = cs * a + sn * b; jb[t] = -sn * a + cs * b; }
+        /* (10 December 2026) t = J'cc (eq_solve's, in wv) rotated with J's columns: kept current for the start's drops */
+        { double *tv = S->wv; const double a = tv[c], b = tv[c + 1]; tv[c] = cs * a + sn * b; tv[c + 1] = -sn * a + cs * b; }
     }
     for (int i = 0; i < n; i++) S->R[i + (size_t)(q - 1) * n] = 0;
 }
@@ -176,6 +250,11 @@ static void drop_con(AS *S, int l) {
 static int chol(int n, const double *G, double *L) {
     memcpy(L, G, sizeof(double) * (size_t)n * n);
     { static int lap = -1; if (lap < 0) { const char *e = qp_getenv("BRISK_QPASLAPACK"); lap = !(e && atoi(e) == 0); }
+      if (lap && as_thr_on(n)) {     /* (G = W W' by tiles, W lower; U = W' moved to the upper triangle) */
+          if (brisk_dpotrf(n, L, n)) return 1;
+          for (int j = 0; j < n; j++) { double *cj = L + (size_t)j * n; for (int i = j + 1; i < n; i++) { L[j + (size_t)i * n] = cj[i]; cj[i] = 0; } }
+          return 0;
+      }
       if (lap) {          /* (28 October 2026: LAPACK's dpotrf, G = U'U with U upper (L = U' is not formed: J = L^-T = U^-1, init_J),
                            * the strict lower triangle set to zero; the diagonal is L's) */
           int info = 0; as_dpotrf("U", &n, L, &n, &info);
@@ -198,7 +277,51 @@ static int chol(int n, const double *G, double *L) {
  * bits (the terms left out are products with exact zeros); it was 87 % of an active-set solve of WHLIPBAL0 (QP, n = 50) */
 static void init_J(AS *S) {
     const int n = S->n;
+    if (S->jgiven) { memcpy(S->J, S->L, sizeof(double) * (size_t)n * n); return; }
     { static int lap = -1; if (lap < 0) { const char *e = qp_getenv("BRISK_QPASLAPACK"); lap = !(e && atoi(e) == 0); }
+      /* (10 December 2026, the QP developer; BRISK_QPASINV=0: dtrtri at every size) for n < 128, U J = I by rows from the
+       * bottom: J(k, :) times 1 / U(k, k), then J(0:k-1, c) -= U(0:k-1, k) J(k, c) for the columns c >= k (contiguous,
+       * independent loops). dtrtri's unblocked code (n < 64) makes a call per column, its blocked code calls level-3 BLAS on
+       * blocks that are small here; one thread (bench/qp_r11/kb4.c): n = 40 5.5 -> 3.5 microseconds, 49 8.9 -> 5.8, 64 16.7
+       * -> 10.4, 100 48.5 -> 36.2, 128 96.4 -> 73.3 (and 0.87 at 200, 1.00 at 400); a tenth of a one-shot solve at n = 40 */
+      static int own = -1; if (own < 0) { const char *e = qp_getenv("BRISK_QPASINV"); own = !(e && atoi(e) == 0); }
+      if (lap && own && n < 128) {
+          double *X = S->J; const double *U = S->L; int ok = 1;
+          memset(X, 0, sizeof(double) * (size_t)n * n);
+          for (int j = 0; j < n; j++) X[j + (size_t)j * n] = 1.0;
+          for (int k = n - 1; k >= 0 && ok; k--) {
+              const double d = U[k + (size_t)k * n]; if (d == 0) { ok = 0; break; }
+              const double rd = 1.0 / d, *uk = U + (size_t)k * n;
+              for (int c = k; c < n; c++) {
+                  double *xc = X + (size_t)c * n; const double t = xc[k] * rd; xc[k] = t;
+                  if (t != 0) for (int i = 0; i < k; i++) xc[i] -= uk[i] * t;
+              }
+          }
+          if (ok) return;
+          memcpy(S->J, S->L, sizeof(double) * (size_t)n * n);    /* (singular: J left as U, as below) */
+          return;
+      }
+      if (lap && as_thr_on(n)) {
+          const double *U = S->L; int sing = 0;
+          for (int k = 0; k < n; k++) if (U[k + (size_t)k * n] == 0) { sing = 1; break; }
+          if (!sing) {
+              double *X = S->J; memset(X, 0, sizeof(double) * (size_t)n * n);
+              const int T = 256, nt = (n + T - 1) / T; int team = 1;
+#ifdef _OPENMP
+              if (!omp_in_parallel()) team = omp_get_max_threads();
+#endif
+              #pragma omp parallel for schedule(dynamic, 1) num_threads(team) if (team > 1)
+              for (int t = nt - 1; t >= 0; t--) {
+                  const int c0 = t * T, c1 = c0 + T < n ? c0 + T : n, nb = c1 - c0;
+                  double *Xb = X + (size_t)c0 * n;
+                  for (int c = c0; c < c1; c++) Xb[c + (size_t)(c - c0) * n] = 1.0;
+                  as_dtrsm("L", "U", "N", "N", &c1, &nb, &as_d1, U, &n, Xb, &n);
+              }
+              return;
+          }
+          memcpy(S->J, S->L, sizeof(double) * (size_t)n * n);    /* (singular: J left as U, as below) */
+          return;
+      }
       if (lap) {          /* (28 October 2026: J = L^-T = U^-1 by LAPACK's dtrtri on chol's U; its strict lower triangle is zero) */
           memcpy(S->J, S->L, sizeof(double) * (size_t)n * n);
           int info = 0; as_dtrtri("U", "N", &n, S->J, &n, &info);
@@ -221,9 +344,27 @@ static void init_J(AS *S) {
 
 /* x = the minimum of 1/2 x'Gx + cc'x subject to the active constraints as equalities, and their multipliers u:
  * x = -J2 J2' cc + J1 R^-T b_A,  u = R^-1 J1' (G x + cc) */
+/* (10 December 2026, the QP developer) eq_solve in its three parts, for the start's drops (gi_solve): t = J'cc (n^2); the
+ * multipliers from t (v = R^-T b_A, u = R^-1 (v + t)_1: q^2); x = J w (n^2). A drop rotates t with J's columns (drop_con), so
+ * that a start that drops constraints of negative multipliers one at a time solves for the multipliers only (q^2 a drop,
+ * where it was the whole solve, 2 n^2 + q^2) and makes x once, at the end */
+static void eq_t(AS *S) { const int n = S->n; S->work += (double)n * n; mv("T", n, n, S->J, n, S->cc, 0.0, S->wv); }
+static void eq_u(AS *S) {
+    const int n = S->n, q = S->q; double *t = S->wv, *v = S->nv;
+    S->work += (double)q * q;
+    for (int i = 0; i < q; i++) v[i] = S->con[S->act[i]].b;
+    if (q > 0) { trsv_u("T", q, S->R, n, v); for (int i = 0; i < q; i++) S->u[i] = v[i] + t[i]; trsv_u("N", q, S->R, n, S->u); }
+}
+static void eq_x(AS *S) {
+    const int n = S->n, q = S->q; double *t = S->wv, *v = S->nv;
+    S->work += (double)n * n;
+    for (int i = q; i < n; i++) v[i] = -t[i];
+    mv("N", n, n, S->J, n, v, 0.0, S->x);
+}
 static void eq_solve(AS *S) {
     const int n = S->n, q = S->q;
     double *t = S->wv, *v = S->nv;
+    S->work += 2.0 * n * n + (double)q * q;
     /* (28 October 2026: the products by dgemv, the triangular solves by dtrsv; the same formulas) */
     /* t = J' cc */
     mv("T", n, n, S->J, n, S->cc, 0.0, t);
@@ -233,7 +374,12 @@ static void eq_solve(AS *S) {
     /* x = J w, w = (v, -t[q..n-1]) */
     for (int i = q; i < n; i++) v[i] = -t[i];
     mv("N", n, n, S->J, n, v, 0.0, S->x);
-    /* u = R^-1 J1' (G x + cc) */
+    /* u = R^-1 J1' (G x + cc). (9 December 2026, the QP developer; BRISK_QPASUID=0: the product with G) J1'(G x + cc) =
+     * (J'G J w)_1 + t_1 = v_1 + t_1, since J'GJ = Q'L^-1 L L' L^-T Q = I: the multipliers without G x (n^2) and J1'g (n q).
+     * The errors on the problem as given (as_errors, from G x itself) and the refinement (as_refine, from the residuals in
+     * double) check the point as before */
+    { static int uid = -1; if (uid < 0) { const char *e = qp_getenv("BRISK_QPASUID"); uid = !(e && atoi(e) == 0); }
+      if (uid) { if (q > 0) { for (int i = 0; i < q; i++) S->u[i] = v[i] + t[i]; trsv_u("N", q, S->R, n, S->u); } return; } }
     double *g = S->d;
     memcpy(g, S->cc, sizeof(double) * n);
     mv("N", n, n, S->G, n, S->x, 1.0, g);
@@ -276,8 +422,10 @@ static void as_refine(AS *S) {
 void brisk_stab_row(long it, const char *what, double obj, double pinf, int ninf);
 void brisk_stab_end(long it, const char *what, double obj, double pinf, int ninf);
 int brisk_stab_due(long it);
+int brisk_stab_end_due(long it);
 static void as_tab(AS *S, long it, int last, double tol) {
     if (!last && !brisk_stab_due(it)) return;
+    if (last && !brisk_stab_end_due(it)) { brisk_stab_end(it, "active set", 0.0, 0.0, 0); return; }   /* (nothing printed: the table closed) */
     const int n = S->n;
     double f = 0;
     for (int i = 0; i < n; i++) { const double *Gi = S->G + (size_t)i * n; double s = 0; for (int k = 0; k < n; k++) s += Gi[k] * S->x[k]; f += S->x[i] * (0.5 * s + S->cc[i]); }
@@ -294,8 +442,21 @@ static void as_tab(AS *S, long it, int last, double tol) {
 static int gi_solve(AS *S, long maxit, double tol, int verbose) {
     const int n = S->n;
     S->axv = 0;
-    /* dual feasibility of the starting set: drop inequalities with negative multipliers, one at a time */
-    for (;;) {
+    /* dual feasibility of the starting set: drop inequalities with negative multipliers, one at a time. (10 December 2026)
+     * the multipliers only between the drops, x once at the end (eq_t, eq_u, eq_x; BRISK_QPASFDROP=0: the whole solve after
+     * each drop, as until then) */
+    static int fdrop = -1; if (fdrop < 0) { const char *e = qp_getenv("BRISK_QPASFDROP"), *f = qp_getenv("BRISK_QPASUID"); fdrop = !(e && atoi(e) == 0) && !(f && atoi(f) == 0); }
+    if (fdrop) {
+        eq_t(S);
+        for (;;) {
+            eq_u(S);
+            int worst = -1; double wu = -1e-14;
+            for (int i = 0; i < S->q; i++) if (!S->con[S->act[i]].eq && S->u[i] < wu) { wu = S->u[i]; worst = i; }
+            if (worst < 0) break;
+            drop_con(S, worst);
+        }
+        eq_x(S);
+    } else for (;;) {
         eq_solve(S);
         int worst = -1; double wu = -1e-14;
         for (int i = 0; i < S->q; i++) if (!S->con[S->act[i]].eq && S->u[i] < wu) { wu = S->u[i]; worst = i; }
@@ -310,23 +471,42 @@ static int gi_solve(AS *S, long maxit, double tol, int verbose) {
          * products A x once (both sides of a row from the same product; was one product a side: 2 nnz(A) an iteration) */
         if (S->AT) mv("T", n, S->m, S->AT, n, S->x, 0.0, S->ax);
         else for (int i = 0; i < S->m; i++) S->ax[i] = row_dot(S, i, S->x);
-        int p = -1; double worst = 0;
-        for (int k = 0; k < S->nc; k++) {
-            if (S->isact[k]) continue;
-            const Con *ck = &S->con[k];
-            const double sk = (ck->kind == 1 ? ck->side * S->x[ck->idx] : ck->side * S->ax[ck->idx]) - ck->b;
-            const Con *c = &S->con[k];
-            const double scale = 1 + fabs(c->b);
-            if (c->eq) { if (fabs(sk) > tol * scale) { const double v = fabs(sk) / scale * 1e6; if (v > worst) { worst = v; p = k; } } }
-            else if (sk < -tol * scale) { const double v = -sk / scale; if (v > worst) { worst = v; p = k; } }
-        }
+        S->work += (S->AT ? (double)n * S->m : (double)S->Rp[S->m]) + S->nc;
+        int p = -1; double worst = 0; long nviol_ = 0;
+        { const double *w = S->ax; const int *cw = S->cw; const char *ceq = S->ceq, *isact = S->isact; const double *cs = S->cs, *cb = S->cb, *csc = S->csc;
+          for (int k = 0; k < S->nc; k++) {
+            if (isact[k]) continue;
+            const double sk = cs[k] * w[cw[k]] - cb[k];
+            const double scale = csc[k];
+            if (ceq[k]) { if (fabs(sk) > tol * scale) { nviol_++; const double v = fabs(sk) / scale * 1e6; if (v > worst) { worst = v; p = k; } } }
+            else if (sk < -tol * scale) { nviol_++; const double v = -sk / scale; if (v > worst) { worst = v; p = k; } }
+          } }
+        { static int tr_ = -1; if (tr_ < 0) tr_ = qp_getenv("BRISK_QPASTRACE") != NULL;
+          if (tr_ && (it < 4 || !(it & (it - 1)) || it == maxit - 1 || p < 0)) fprintf(stderr, "[as trace: iteration %ld of %ld, %ld violated, %d active, budgeted %d]\n", it, maxit, nviol_, S->q, S->budgeted); }
         if (p < 0) { S->axv = 1; return 0; }
+        /* (29 November 2026, the QP developer; BRISK_QPASPRED=0: off) the budgeted attempt stopped as soon as its own progress
+         * shows that the budget will not do: at iterations 16, 32, 64, ..., the constraints still violated divided by the
+         * rate at which the iterations so far removed them, added to the iterations done, exceeds the iterations allowed.
+         * The attempt then ends as when its budget runs out (the interior-point method solves the problem), having spent a
+         * part of it. The owner's portfolio QPs (B029_R: 512 variables, 517 constraints violated at the start, about one
+         * removed an iteration, 335 iterations allowed): the attempt took 37 of the default's 70 ms */
+        if (it == 0) S->v0 = nviol_;
+        else if (S->budgeted && it >= 16 && !(it & (it - 1))) {
+            static int pr_ = -1; if (pr_ < 0) { const char *e = qp_getenv("BRISK_QPASPRED"); pr_ = !(e && atoi(e) == 0); }
+            const double rate = (double)(S->v0 - nviol_) / (double)it;
+            if (pr_ && (rate <= 0 || (double)it + (double)nviol_ / rate > (double)maxit)) {
+                if (qp_getenv("BRISK_QPASTRACE")) fprintf(stderr, "[as trace: stopped at iteration %ld of %ld: %ld violated, %.2f removed an iteration]\n", it, maxit, nviol_, rate);
+                return 3;
+            }
+        }
         /* an equality with a positive slack enters with the opposite side (n'x = b: the side does not matter) */
-        if (S->con[p].eq && slack(S, p) > 0) { S->con[p].side = -S->con[p].side; S->con[p].b = -S->con[p].b; }
+        if (S->con[p].eq && slack(S, p) > 0) { S->con[p].side = -S->con[p].side; S->con[p].b = -S->con[p].b; con_set(S, p); }
         double up = 0;               /* the multiplier of the entering constraint */
         for (;;) {
             jt_n(S, p, S->d);
             const int q = S->q;
+            {   const Con *c_ = &S->con[p]; const double rn_ = c_->kind == 1 ? 1 : S->Rp[c_->idx + 1] - S->Rp[c_->idx];
+                S->work += (c_->kind == 1 ? (double)n : rn_ * 32 >= n ? (double)n * n : rn_ * n) + (double)n * (n - q) + 0.5 * (double)q * q + rn_ + n + q; }
             /* z = J2 d2 (the primal step), r = R^-1 d1 (the change of the active multipliers) */
             { const int nq = n - q;
               if (nq > 0) mv("N", n, nq, S->J + (size_t)q * n, n, S->d + q, 0.0, S->z);
@@ -350,8 +530,7 @@ static int gi_solve(AS *S, long maxit, double tol, int verbose) {
             for (int k = 0; k < n; k++) S->x[k] += t * S->z[k];
             for (int i = 0; i < q; i++) S->u[i] -= t * S->r[i];
             up += t;
-            if (t2 <= t1) {                                      /* the full step: p enters */
-                jt_n(S, p, S->d);
+            if (t2 <= t1) {                                      /* the full step: p enters (d = J'n_p from the top of the loop: J unchanged since) */
                 add_con(S, p, S->d);
                 S->u[S->q - 1] = up;
                 break;
@@ -363,6 +542,12 @@ static int gi_solve(AS *S, long maxit, double tol, int verbose) {
     return 3;
 }
 
+/* the constraint table's row t from con[t] */
+static void con_set(AS *S, int t) {
+    const Con *c = &S->con[t];
+    S->cw[t] = c->kind == 1 ? S->m + c->idx : c->idx; S->ceq[t] = (char)c->eq;
+    S->cs[t] = c->side; S->cb[t] = c->b; S->csc[t] = 1 + fabs(c->b);
+}
 /* the constraints of P */
 static void build_cons(AS *S, const QpProb *P) {
     const int n = P->n, m = P->m;
@@ -380,7 +565,11 @@ static void build_cons(AS *S, const QpProb *P) {
         if (fin(hi)) S->con[k++] = (Con){ 1, j, -1, 0, -hi };
     }
     S->nc = k;
+    S->cw = xm(sizeof(int) * ((size_t)k + 1)); S->ceq = xm((size_t)k + 1);
+    S->cs = xm(sizeof(double) * (3 * (size_t)k + 1)); S->cb = S->cs + k; S->csc = S->cb + k;
+    for (int t = 0; t < k; t++) con_set(S, t);
 }
+static void cons_free(AS *S) { free(S->con); free(S->cw); free(S->ceq); free(S->cs); S->con = NULL; S->cw = NULL; S->ceq = NULL; S->cs = NULL; }
 
 struct QpSolver {
     QpProb P;                     /* a copy */
@@ -403,8 +592,14 @@ static int qp_auto_as(QpSolver *Q) {
     if (!Q->chosen) { Q->chosen = 1; Q->auto_as = qp_as_stream(&Q->P, &Q->wstep); }
     return Q->auto_as;
 }
+/* (10 December 2026) the model's own choice for its next re-solve, for the QP model's route through the MPC model (capi.c) */
+int qp_model_auto_as(QpSolver *Q) { return Q && !Q->failed && qp_auto_as(Q); }
 
-static void as_alloc(AS *S, const QpProb *P) {
+/* (10 December 2026) try_: the dense n x n arrays by the try variants (alloc.h), for the automatic choice's attempt, an
+ * optional step: 1 when one of them could not be allocated (the caller frees and the interior-point method solves the
+ * problem). Q217-0299 of the owner's QP benchmark (a sector portfolio of 15,800 variables, H dense): the four arrays take
+ * 8 GB, and the failure of the third ended the solve, which the interior-point method alone completes */
+static int as_alloc(AS *S, const QpProb *P, int try_) {
     const int n = P->n, m = P->m;
     memset(S, 0, sizeof(*S));
     S->n = n; S->m = m; S->P = P;
@@ -418,22 +613,32 @@ static void as_alloc(AS *S, const QpProb *P) {
     free(pos);
     build_cons(S, P);
     const size_t nn = (size_t)n * n;
-    S->G = xz(sizeof(double) * (nn + 1)); S->L = xm(sizeof(double) * (nn + 1)); S->J = xm(sizeof(double) * (nn + 1)); S->R = xz(sizeof(double) * (nn + 1));
+    if (try_) {
+        /* (10 December 2026) G and R not zeroed here: as_factor zeroes G and as_reset zeroes R before either is read, and every
+         * caller runs both (or frees the arrays) first; the zeroing was done twice (a QP of 49 variables: 38 KB a solve) */
+        S->G = brisk_try_malloc(sizeof(double) * (nn + 1)); S->L = S->G ? brisk_try_malloc(sizeof(double) * (nn + 1)) : NULL;
+        S->J = S->L ? brisk_try_malloc(sizeof(double) * (nn + 1)) : NULL; S->R = S->J ? brisk_try_malloc(sizeof(double) * (nn + 1)) : NULL;
+        if (!S->R) return 1;
+    } else { S->G = xm(sizeof(double) * (nn + 1)); S->L = xm(sizeof(double) * (nn + 1)); S->J = xm(sizeof(double) * (nn + 1)); S->R = xm(sizeof(double) * (nn + 1)); }
     S->act = xm(sizeof(int) * (n + 1)); S->u = xz(sizeof(double) * (n + 1)); S->isact = xz(S->nc + 1);
-    S->x = xz(sizeof(double) * (n + 1)); S->cc = xz(sizeof(double) * (n + 1)); S->d = xz(sizeof(double) * (n + 1));
+    S->ax = xz(sizeof(double) * ((size_t)m + n + 1)); S->x = S->ax + m;
+    S->cc = xz(sizeof(double) * (n + 1)); S->d = xz(sizeof(double) * (n + 1));
     S->z = xz(sizeof(double) * (n + 1)); S->r = xz(sizeof(double) * (n + 1)); S->s = xz(sizeof(double) * (n + 1));
     S->wv = xz(sizeof(double) * (n + 1)); S->nv = xz(sizeof(double) * (n + 1)); S->av = xz(sizeof(double) * (n + 1));
-    S->ax = xz(sizeof(double) * ((size_t)m + 1));
+    S->ew = xm(sizeof(double) * (2 * (size_t)n + 2 * (size_t)m + 2)); S->ent = xm(sizeof(int) * ((size_t)m + 1));
+    S->xkw = xm(sizeof(double) * ((size_t)n + 1));
+    for (int i = 0; i < m; i++) S->ent[i] = S->Rp[i + 1] - S->Rp[i];      /* (the rows' numbers of terms, for as_errors) */
     /* (28 October 2026) a dense A (a quarter of its entries or more, as a condensed MPC QP's) also as a dense A', for A x by
      * one product a search of a violated constraint (the four sums of row_dot: 4 cycles an entry; dgemv: under 1) */
     if ((double)m * n <= 4e6 && 4.0 * nz >= (double)m * n && m > 0) {
         S->AT = xz(sizeof(double) * ((size_t)m * n + 1));
         for (int i = 0; i < m; i++) for (int p = S->Rp[i]; p < S->Rp[i + 1]; p++) S->AT[S->Ri[p] + (size_t)i * n] = S->Rx[p];
     }
+    return 0;
 }
 static void as_free(AS *S) {
-    free(S->Rp); free(S->Ri); free(S->Rx); free(S->con); free(S->G); free(S->L); free(S->J); free(S->R);
-    free(S->act); free(S->u); free(S->isact); free(S->x); free(S->cc); free(S->d); free(S->z); free(S->r); free(S->s); free(S->wv); free(S->nv); free(S->av); free(S->ax); free(S->AT);
+    free(S->Rp); free(S->Ri); free(S->Rx); cons_free(S); free(S->G); free(S->L); free(S->J); free(S->R);
+    free(S->act); free(S->u); free(S->isact); free(S->cc); free(S->d); free(S->z); free(S->r); free(S->s); free(S->wv); free(S->nv); free(S->av); free(S->ax); free(S->AT); free(S->ew); free(S->ent); free(S->xkw);
 }
 /* G = H + eps I and its factorization; eps = 0 when H is positive definite (the Cholesky succeeds with a margin) */
 static int as_factor(AS *S) {
@@ -484,7 +689,7 @@ static void as_reinstate(AS *S, const int *list, int cnt) {
 static void as_errors(const AS *S, QpRes *Res) {
     const QpProb *P = S->P; const int n = S->n, m = S->m;
     const double *x = Res->x, *y = Res->y;
-    double *w = xm(sizeof(double) * (2 * (size_t)n + 2 * (size_t)m + 2)), *hx = w, *aty = hx + n, *ax = aty + n, *at = ax + m;
+    double *w = S->ew, *hx = w, *aty = hx + n, *ax = aty + n, *at = ax + m;
     /* A x: the last search's when it was made at this point (the same products, the same bits); A'y from the rows with a
      * multiplier (the active ones: y is zero elsewhere) */
     if (S->axv) memcpy(ax, S->ax, sizeof(double) * m);
@@ -494,17 +699,15 @@ static void as_errors(const AS *S, QpRes *Res) {
     for (int i = 0; i < m; i++) { const double yi = y[i]; if (yi != 0) for (int p = S->Rp[i]; p < S->Rp[i + 1]; p++) aty[S->Ri[p]] += yi * S->Rx[p]; }
     if (S->eps == 0) mv("N", n, n, S->G, n, x, 0.0, hx); else qp_hmul(P, x, hx);
     const int pabs = qp_errors_pabs();
-    int *nt = pabs == 0 ? xm(sizeof(int) * ((size_t)m + 1)) : NULL;
+    int *nt = pabs == 0 ? S->ent : NULL;
     for (int i = 0; i < m; i++) {
         at[i] = 0;
-        if (nt) nt[i] = S->Rp[i + 1] - S->Rp[i];
         if ((fin(P->rl[i]) && ax[i] < P->rl[i]) || (fin(P->ru[i]) && ax[i] > P->ru[i]))
             for (int p = S->Rp[i]; p < S->Rp[i + 1]; p++) at[i] += fabs(S->Rx[p] * x[S->Ri[p]]);
     }
     double f;
     qp_errors_core(P, x, y, Res->z, ax, pabs == 1 ? NULL : at, nt, hx, aty, 0.0, &Res->pres, &Res->dres, &Res->gap, &f);
     Res->obj = P->maxim ? -f : f;
-    free(w); free(nt);
 }
 static double as_result(const AS *S, QpRes *Res) {
     const int n = S->n, m = S->m;
@@ -522,9 +725,10 @@ static int as_run(AS *S, const QpOpts *o, QpRes *Res, double t0) {
     const QpProb *P = S->P; const int n = S->n;
     const double tol = o->tol > 0 ? o->tol : 1e-8;
     const long maxit = o->maxit > 0 ? o->maxit : 100L * (n + S->nc) + 1000;
-    double *xk = xz(sizeof(double) * (n + 1));
+    double *xk = S->xkw;
     int st = 0, outer = 0;
     const long it0 = S->iters;
+    S->work = 0;
     for (int j = 0; j < n; j++) xk[j] = S->x[j];
     for (;;) {
         for (int j = 0; j < n; j++) S->cc[j] = P->c[j] - S->eps * xk[j];
@@ -540,7 +744,6 @@ static int as_run(AS *S, const QpOpts *o, QpRes *Res, double t0) {
         if (dx <= 1e-2 * tol * (1 + xn) || outer >= 10000) break;
         if ((o->timelimit > 0 && now() - t0 > o->timelimit) || qp_time_up()) { st = 5; break; }
     }
-    free(xk);
     as_tab(S, S->iters, 1, tol);   /* (the table's last row, whatever ended the solve) */
     /* the result; at an optimal active set, up to three steps of refinement (as_refine) while the errors on the problem as
      * given are above the tolerance and fall; then OPTIMAL only within ten times the tolerance, the interior-point method's
@@ -549,6 +752,7 @@ static int as_run(AS *S, const QpOpts *o, QpRes *Res, double t0) {
     double *xs = NULL, *us = NULL; double ebest = INFINITY;
     for (int pass = 0; ; pass++) {
         const double e = as_result(S, Res);
+        S->work += (S->AT ? (double)n * S->m : (double)S->Rp[S->m]) + (double)n * n;
         if (pass > 0 && !(e < ebest)) {             /* no gain: the previous point back */
             memcpy(S->x, xs, sizeof(double) * n); memcpy(S->u, us, sizeof(double) * S->q); S->axv = 0; as_result(S, Res); break;
         }
@@ -561,6 +765,7 @@ static int as_run(AS *S, const QpOpts *o, QpRes *Res, double t0) {
     }
     free(xs); free(us);
     Res->iter = (int)S->iters;
+    g_as_last_work = S->work;
     Res->status = st == 0 ? QP_OPTIMAL : st == 1 ? QP_PRIMAL_INFEASIBLE : st == 5 ? QP_TIME : QP_MAXIT;
     /* (1 November 2026, the owner's QP benchmark, audit A13) REDUCED only within max(1e-6, 100 tol), as the interior-point
      * method's; above it a failure (the default's choice then solves the problem by the interior-point method) */
@@ -576,8 +781,17 @@ static int as_solve_body(const QpProb *P, const QpOpts *o, QpRes *Res, int need_
 static int as_solve(const QpProb *P, const QpOpts *o, QpRes *Res, int need_pd) { qp_deadline_enter(o, P); blas_one_begin(); const int st = as_solve_body(P, o, Res, need_pd, 0); blas_one_end(); qp_deadline_leave(); return st; }
 int qp_solve_activeset_budget(const QpProb *P, const QpOpts *o, QpRes *Res, double wipm) { qp_deadline_enter(o, P); blas_one_begin(); const int st = as_solve_body(P, o, Res, 1, wipm); blas_one_end(); qp_deadline_leave(); return st; }
 static int qp_elim_wanted(const QpProb *P);
+static int is_eqrow(const QpProb *P, int i);
 static int qp_resolve_body(QpSolver *Q, QpRes *Res);
 static void qp_elim_budget(QpSolver *Q, double wipm);
+/* (29 November 2026, the QP developer; BRISK_QPELIMCAP=0: off) the automatic choice's budgeted attempt (wipm > 0) prices
+ * the elimination of the equality rows with a peeled triangular basis (4 n k) when the pattern gives one; when the growth
+ * check then refuses that basis (|M| above eps^(-1/4)), the dense LU's k^2 n was spent unpriced: BCTRL_30 (QP, k = 900, n =
+ * 930) 6 -> 19 ms on benchmarker 2's machine, where the interior-point method takes 6 ms. The fallback is now weighed
+ * against the interior-point method's estimated work first: above it, the elimination is abandoned and so is the attempt
+ * (g_elim_over), and the interior-point method solves the problem */
+static _Thread_local double g_elim_cap = 0; static _Thread_local int g_elim_over = 0;
+static int qp_elim_cap_on(void) { static int on = -1; if (on < 0) { const char *e = qp_getenv("BRISK_QPELIMCAP"); on = !(e && atoi(e) == 0); } return on; }
 static int as_solve_body(const QpProb *P, const QpOpts *o, QpRes *Res, int need_pd, double wipm) {
     const double t0 = now();
     QpOpts od; if (!o) { qp_default_opts(&od); o = &od; }
@@ -588,7 +802,10 @@ static int as_solve_body(const QpProb *P, const QpOpts *o, QpRes *Res, int need_
      * method's 14 ms). The budget of the automatic choice (wipm) is counted on the reduced QP */
     if (qp_elim_wanted(P)) {
         QpOpts ob = *o; ob.method = QP_METHOD_ACTIVESET;
+        g_elim_cap = wipm > 0 && qp_elim_cap_on() ? wipm : 0; g_elim_over = 0;
         QpSolver *Q = qp_create(P, &ob);
+        g_elim_cap = 0;
+        if (g_elim_over) { g_elim_over = 0; qp_destroy(Q); return -1; }
         if (Q->elim == 1) {
             if (wipm > 0) qp_elim_budget(Q, wipm);
             const int st = qp_resolve_body(Q, Res);
@@ -599,9 +816,31 @@ static int as_solve_body(const QpProb *P, const QpOpts *o, QpRes *Res, int need_
         qp_destroy(Q);
     }
     if (need_pd && (double)P->n * P->n > 4e8) return -1;
+    /* (29 November 2026, the QP developer; BRISK_QPASEQLB=0: off) the automatic choice's attempt is not made when its budget
+     * cannot cover the equality rows: the method adds one constraint an iteration, the equality rows first, and each
+     * equality row that the unconstrained minimum does not meet must enter, so their number is a lower bound on its
+     * iterations (a row met at the start to the tolerance is the exception). The budget's floor of 10 iterations made such
+     * attempts: QE226 (QP, after the forcing rows: 28 equality rows, a budget of 4 iterations) stopped at 10, and the
+     * interior-point method then solved it, 6.3 ms against its own 3.8 */
+    if (wipm > 0) {
+        static int eqlb = -1; if (eqlb < 0) { const char *e = qp_getenv("BRISK_QPASEQLB"); eqlb = !(e && atoi(e) == 0); }
+        if (eqlb) {
+            int k = 0; for (int i = 0; i < P->m; i++) k += is_eqrow(P, i);
+            const double n = P->n, was = 2.0 * n * n * n / 3.0 + 2.0 * n * (double)P->Ap[P->n], wit = 8.0 * 8.0 * n * n + 2.0 * (double)P->Ap[P->n];
+            if (k > 0 && (wipm - was) / wit < k) {
+                if (o->verbose > 1) qp_printf("  [active-set method not tried: %d equality rows, its budget %.0f iterations]\n", k, fmax(0.0, (wipm - was) / wit));
+                if (qp_getenv("BRISK_QPASEQLBDBG")) fprintf(stderr, "[active-set method not tried: %d equality rows, its budget %.1f iterations]\n", k, (wipm - was) / wit);
+                return -1;
+            }
+        } }
     Res->x = xz(sizeof(double) * (P->n + 1)); Res->y = xz(sizeof(double) * (P->m + 1)); Res->z = xz(sizeof(double) * (P->n + 1));
     if ((double)P->n * P->n > 4e8) { if (o->verbose) qp_printf("the active-set method is dense: n = %d is too large (the interior-point method is the one for it)\n", P->n); Res->status = QP_INPUT; return Res->status; }
-    AS S; as_alloc(&S, P);
+    AS S;
+    if (as_alloc(&S, P, need_pd)) {
+        as_free(&S); qp_res_free(Res); memset(Res, 0, sizeof(*Res));
+        if (o->verbose) qp_printf("the active-set method's dense arrays (%.1f GB) could not be allocated: the interior-point method solves the problem\n", 32e-9 * P->n * P->n);
+        return -1;
+    }
     const int fr = as_factor(&S);
     /* (28 October 2026) the automatic choice (need_pd) also takes a semidefinite H (S.eps > 0: the proximal-point loop), after
      * the exact test of convexity (H + eps I can be definite while H is not semidefinite) and with its iterations capped:
@@ -627,6 +866,7 @@ static int as_solve_body(const QpProb *P, const QpOpts *o, QpRes *Res, int need_
         const double n = P->n, was = 2.0 * n * n * n / 3.0 + 2.0 * n * (double)P->Ap[P->n], wit = 8.0 * 8.0 * n * n + 2.0 * (double)P->Ap[P->n];
         const double cap = fmin(1e9, fmax(10.0, (wipm - was) / wit));
         if (ob.maxit <= 0 || ob.maxit > cap) ob.maxit = (int)cap;
+        S.budgeted = 1;
         if (o->verbose > 1) qp_printf("  [active-set method: at most %ld iterations, the interior-point method's estimated work %.3g]\n", (long)ob.maxit, wipm);
     }
     as_run(&S, &ob, Res, t0);
@@ -654,6 +894,13 @@ static void qp_prepare(QpSolver *Q);
  * test it again (a dense test of an r x r matrix the model's own Cholesky factorization repeats at once: 5 % of the call of
  * the benchmark's network-flow QP of 80 variables, QP) */
 static _Thread_local int g_qp_convex_known = 0;
+/* (10 December 2026, the QP developer) a factor of H given by the caller: J (n x n, column-major) with J'HJ = I, the initial J
+ * of the dual method in place of L^-T from the dense Cholesky factorization of H and its triangular inverse (two n^3 / 3
+ * computations). The MPC model's condensed QP gives it from the Riccati recursion of its stages (mpc.c, cond_j): J = W^-1 for
+ * H = W'W, in N^2 work. It also says that H is positive definite. Set by the caller around qp_create (qp_as_given_j), read
+ * by its qp_prepare only */
+static _Thread_local const double *g_qp_given_j = NULL;
+void qp_as_given_j(const double *J) { g_qp_given_j = J; }
 QpSolver *qp_create(const QpProb *P, const QpOpts *o) {
     QpSolver *Q = xz(sizeof(QpSolver));
     if (g_qp_convex_known) Q->convex = 1;
@@ -680,7 +927,7 @@ static void rebuild(QpSolver *Q) {
     AS *S = &Q->S;
     int *keys = xm(sizeof(int) * (S->q + 1)), cnt = S->q;
     for (int i = 0; i < S->q; i++) { const Con *c = &S->con[S->act[i]]; keys[i] = (c->kind * 2 + (c->side < 0)) + 4 * c->idx; }
-    free(S->con); free(S->isact);
+    cons_free(S); free(S->isact);
     build_cons(S, &Q->P);
     S->isact = xz(S->nc + 1);
     int *list = xm(sizeof(int) * (cnt + 1)), nl = 0;
@@ -691,24 +938,37 @@ static void rebuild(QpSolver *Q) {
     as_reinstate(S, list, nl);
     free(list); free(keys);
 }
+/* (9 December 2026, the QP developer) the constraints brought up to date in place: the rows and bounds walked in build_cons's
+ * order against the list kept, each constraint checked to be the same (kind, index, equality, side) and its right-hand side
+ * set; no list is built (it was a new list of 2 (n + m) constraints made, compared and freed at every re-solve: 6 % of a warm
+ * step of a condensed MPC QP of 42 variables). Any difference of structure rebuilds as before. The same right-hand sides as
+ * build_cons gives */
+static int cons_refresh(AS *S, const QpProb *P) {
+    int k = 0; Con *c = S->con; const int nc = S->nc;
+#define CHK(kd, ix, sd, e, bv) do { if (k >= nc || c[k].kind != (kd) || c[k].idx != (ix) || c[k].eq != (e) || (!(e) && c[k].side != (sd))) return 0; \
+                                    c[k].b = (e) ? c[k].side * (bv) : (bv); S->cb[k] = c[k].b; S->csc[k] = 1 + fabs(c[k].b); k++; } while (0)
+    for (int i = 0; i < P->m; i++) {
+        const double lo = P->rl[i], hi = P->ru[i];
+        if (fin(lo) && fin(hi) && hi - lo <= 1e-12 * (1 + fabs(lo))) { CHK(0, i, +1, 1, lo); continue; }
+        if (fin(lo)) CHK(0, i, +1, 0, lo);
+        if (fin(hi)) CHK(0, i, -1, 0, -hi);
+    }
+    for (int j = 0; j < P->n; j++) {
+        const double lo = P->xl[j], hi = P->xu[j];
+        if (fin(lo) && fin(hi) && hi - lo <= 1e-12 * (1 + fabs(lo))) { CHK(1, j, +1, 1, lo); continue; }
+        if (fin(lo)) CHK(1, j, +1, 0, lo);
+        if (fin(hi)) CHK(1, j, -1, 0, -hi);
+    }
+#undef CHK
+    return k == nc;
+}
 static void update_cons(QpSolver *Q) {
     if (!Q->built || !Q->dirty) return;
     Q->dirty = 0;
-    AS *S = &Q->S; AS T; memset(&T, 0, sizeof(T));
+    AS *S = &Q->S;
     static int fast = -1; if (fast < 0) { const char *e = qp_getenv("BRISK_QPASFASTB"); fast = !(e && atoi(e) == 0); }
-    build_cons(&T, &Q->P);
-    int same = fast && T.nc == S->nc;
-    for (int k = 0; same && k < T.nc; k++) {
-        const Con *a = &S->con[k], *b = &T.con[k];
-        if (a->kind != b->kind || a->idx != b->idx || a->eq != b->eq || (!a->eq && a->side != b->side)) same = 0;
-    }
-    if (same) {      /* (an equality entered with its side reversed keeps it: b = side lo) */
-        for (int k = 0; k < T.nc; k++) S->con[k].b = S->con[k].eq ? S->con[k].side * T.con[k].b : T.con[k].b;
-        free(T.con);
-        return;
-    }
-    free(T.con);
-    rebuild(Q);
+    if (fast && cons_refresh(S, &Q->P)) return;
+    rebuild(Q);       /* (a change of structure; a refresh stopped half way left right-hand sides that the rebuild replaces) */
 }
 int qp_set_var_bounds(QpSolver *Q, int j, double lo, double hi) {
     if (j < 0 || j >= Q->P.n || isnan(lo) || isnan(hi)) return 1;      /* (1 November 2026, audit A1: no NaN bound) */
@@ -720,6 +980,9 @@ int qp_set_row_bounds(QpSolver *Q, int i, double lo, double hi) {
 }
 int qp_set_cost(QpSolver *Q, const double *c) { for (int j = 0; j < Q->P.n; j++) if (!isfinite(c[j])) return 1; memcpy(Q->P.c, c, sizeof(double) * Q->P.n); return 0; }   /* (1 November 2026, audit A1: a cost not finite refused, the model unchanged) */
 static int qp_resolve_body(QpSolver *Q, QpRes *Res);
+/* (10 December 2026) the iteration limit of the next re-solves (the MPC model's condensed route under its automatic choice:
+ * the step's budget, mpc.c) */
+void qp_set_maxit(QpSolver *Q, int maxit) { if (Q) Q->o.maxit = maxit; }
 int qp_resolve(QpSolver *Q, QpRes *Res) { qp_deadline_enter(&Q->o, qp_problem(Q)); blas_one_begin(); const int st = qp_resolve_body(Q, Res); blas_one_end(); qp_deadline_leave(); return st; }
 static int qp_elim_solve(QpSolver *Q, QpRes *Res, double t0);
 static int qp_elim_same(const QpSolver *Q);
@@ -732,6 +995,7 @@ static int qp_resolve_ipm(QpSolver *Q, const QpProb *P, QpRes *Res) {
     qp_ipm_memo_use(Q->memo);
     const int st = qp_solve_ipm_dbl(P, &Q->o, Res);
     qp_ipm_memo_use(NULL);
+    Res->method = QP_METHOD_IPM;        /* (27 November 2026, ISSUES 939: unset, the log and the interfaces named the active-set method) */
     return st;
 }
 static void qp_elim_step_budget(QpSolver *Q, double wstep);
@@ -757,7 +1021,7 @@ static int qp_resolve_body(QpSolver *Q, QpRes *Res) {
      * method that was chosen, unless the problem is within the fixed bound for it: the interior-point method keeps the
      * model. (Until now the dense method was tried on all variables at every later solve before the interior-point method
      * solved the problem.) */
-    if (autom && Q->elim != 1 && qp_elim_setup_work(P) >= 0 && !qp_as_dense_small(P)) { Q->auto_as = 0; qp_res_free(Res); return qp_resolve_ipm(Q, P, Res); }
+    if (autom && Q->elim != 1 && qp_elim_setup_lb(P) >= 0 && !qp_as_dense_small(P)) { Q->auto_as = 0; qp_res_free(Res); return qp_resolve_ipm(Q, P, Res); }
     if (Q->elim == 1) {
         if (autom && Q->wstep > 0) qp_elim_step_budget(Q, Q->wstep);
         const int st = qp_elim_solve(Q, Res, t0);
@@ -815,6 +1079,9 @@ typedef struct QpElim {
     double *M;                    /* B^-1 N (k x r, by columns) */
     double *xb, *g, *ax, *cr, *t; /* work: x_pB (k), gradients (n), A x_p (m), the reduced cost (r), (n) */
     QpSolver *in;                 /* the reduced QP's model */
+    double *rx, *ry, *rz;         /* (9 December 2026) the reduced model's result arrays, kept from one solve to the next */
+    double *hx, *ew; int *ent;    /* (9 December 2026) H x (n) and the error check's work (2 n + 2 m + 2, m + 1): qp_errors_hx */
+    int *Rp, *Ri; double *Rx;     /* (9 December 2026) A by rows, for the error check */
 } QpElim;
 static int fin_e(double v) { return fabs(v) < QP_INF; }
 static int is_eqrow(const QpProb *P, int i) { return fin_e(P->rl[i]) && fin_e(P->ru[i]) && P->rl[i] == P->ru[i]; }
@@ -822,7 +1089,7 @@ static void qp_elim_free(QpSolver *Q) {
     QpElim *E = Q->E; if (!E) return;
     free(E->perm); free(E->iperm); free(E->eqrow); free(E->irow); free(E->bb); free(E->iseq); free(E->LU); free(E->M);
     free(E->Lp); free(E->Li); free(E->Lx); free(E->Up); free(E->Ui); free(E->Ux);
-    free(E->xb); free(E->g); free(E->ax); free(E->cr); free(E->t);
+    free(E->xb); free(E->g); free(E->ax); free(E->cr); free(E->t); free(E->rx); free(E->ry); free(E->rz); free(E->hx); free(E->ew); free(E->ent); free(E->Rp); free(E->Ri); free(E->Rx);
     if (E->in) qp_destroy(E->in);
     free(E); Q->E = NULL;
 }
@@ -884,6 +1151,7 @@ static int qp_elim_wanted(const QpProb *P) {
     int k = 0; for (int i = 0; i < P->m; i++) k += is_eqrow(P, i);
     return k >= 8 && 8 * k >= P->n && k < P->n;
 }
+int qp_as_elim_wanted(const QpProb *P) { return qp_elim_wanted(P); }
 /* (1 November 2026, the SOCP developer) whether qp_elim_build's peeling covers the equality rows (a triangular basis: no LU),
  * by the same rule on the sparse rows (a variable in only one remaining equality row, its coefficient at least a tenth of
  * that row's largest), O(nnz): for the automatic choice's cost model */
@@ -893,16 +1161,16 @@ static int qp_eq_peelable(const QpProb *P) { return qp_eq_peel(P, NULL, NULL); }
 static int qp_eq_peel(const QpProb *P, int *piv, int *ordr) {
     { static int pon = -1; if (pon < 0) { const char *e_ = qp_getenv("BRISK_QPELIMPEEL"); pon = !(e_ && atoi(e_) == 0); } if (!pon) return 0; }
     const int n = P->n, m = P->m;
-    int *rp = calloc((size_t)m + 2, sizeof(int)), *cnt = calloc((size_t)n + 1, sizeof(int)), *stk = malloc(sizeof(int) * ((size_t)n + 1));
-    double *rmax = calloc((size_t)m + 1, sizeof(double)); char *dead = calloc((size_t)m + 1, 1), *used = calloc((size_t)n + 1, 1);
-    int *rj = NULL; double *rv = NULL; int ok = 0;
+    int *rp = brisk_try_calloc((size_t)m + 2, sizeof(int)), *cnt = brisk_try_calloc((size_t)n + 1, sizeof(int)), *stk = brisk_try_malloc(sizeof(int) * ((size_t)n + 1));
+    double *rmax = brisk_try_calloc((size_t)m + 1, sizeof(double)); char *dead = brisk_try_calloc((size_t)m + 1, 1), *used = brisk_try_calloc((size_t)n + 1, 1);
+    int *rj = NULL; int ok = 0;      /* (the rows' columns only: their values are not needed, 27 November 2026) */
     if (!rp || !cnt || !stk || !rmax || !dead || !used) goto out;
     for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (is_eqrow(P, P->Ai[p]) && P->Ax[p] != 0) { rp[P->Ai[p] + 1]++; cnt[j]++; if (fabs(P->Ax[p]) > rmax[P->Ai[p]]) rmax[P->Ai[p]] = fabs(P->Ax[p]); }
     for (int i = 0; i < m; i++) rp[i + 1] += rp[i];
-    rj = malloc(sizeof(int) * ((size_t)rp[m] + 1)); rv = malloc(sizeof(double) * ((size_t)rp[m] + 1));
-    if (!rj || !rv) goto out;
-    { int *f = malloc(sizeof(int) * ((size_t)m + 1)); if (!f) goto out; memcpy(f, rp, sizeof(int) * (size_t)m);
-      for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (is_eqrow(P, P->Ai[p]) && P->Ax[p] != 0) { const int q = f[P->Ai[p]]++; rj[q] = j; rv[q] = P->Ax[p]; }
+    rj = brisk_try_malloc(sizeof(int) * ((size_t)rp[m] + 1));
+    if (!rj) goto out;
+    { int *f = brisk_try_malloc(sizeof(int) * ((size_t)m + 1)); if (!f) goto out; memcpy(f, rp, sizeof(int) * (size_t)m);
+      for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (is_eqrow(P, P->Ai[p]) && P->Ax[p] != 0) rj[f[P->Ai[p]]++] = j;
       free(f); }
     int k = 0; for (int i = 0; i < m; i++) k += is_eqrow(P, i);
     int ns = 0, done = 0; for (int j = 0; j < n; j++) if (cnt[j] == 1) stk[ns++] = j;
@@ -916,8 +1184,18 @@ static int qp_eq_peel(const QpProb *P, int *piv, int *ordr) {
     }
     ok = done == k;
   out:
-    free(rp); free(cnt); free(stk); free(rmax); free(dead); free(used); free(rj); free(rv);
+    free(rp); free(cnt); free(stk); free(rmax); free(dead); free(used); free(rj);
     return ok;
+}
+/* (29 November 2026, the QP developer; BRISK_QPASELIMCOST=0: as before) HZ is formed a column at a time (qp_elim_build:
+ * z_j set, H z_j by qp_hmul, its entries gathered), r products with H, each about 2 nnz(H's lower triangle) + 2 n
+ * operations at the sparse product's rate: 1.4-1.5 ns an operation on EQQP_600, EQQP_1000, Q25FV47 and QPLIB_8845 (QPs; the
+ * forming took 0.15-0.73 s, 95 % of the set-up of EQQP_1000), about 12 of the cost model's units (0.12 ns, the interior-point
+ * method's blocked factorization). The estimate had no term for it */
+int qp_elim_cost_on(void) { static int on = -1; if (on < 0) { const char *e = qp_getenv("BRISK_QPASELIMCOST"); on = !(e && atoi(e) == 0); } return on; }
+static double qp_elim_hz_work(const QpProb *P, double n, double r) {
+    if (!qp_elim_cost_on() || !P->Hp) return 0;
+    return 12.0 * r * (2.0 * (double)P->Hp[P->n] + 2.0 * n);
 }
 /* the setup of the active-set method with the equality rows eliminated, in the units of qp.c's cost model (the LU k^2 n,
  * Z'HZ 2 n r^2, the reduced QP's dense setup 2 r^3 / 3 + 2 r nnz, its rows dense: the other rows and the basic variables'
@@ -931,16 +1209,31 @@ double qp_elim_setup_work(const QpProb *P) {
     /* (1 November 2026) the LU's k^2 n only when the peeling does not give a triangular basis; with it, the dense array's
      * scans (about 4 n k) */
     const double wlu = qp_eq_peelable(P) ? 4 * n * k : k * k * n;
-    return wlu + 2 * n * r * r + 2 * r * r * r / 3 + 2 * r * (mr * r);
+    return wlu + 2 * n * r * r + 2 * r * r * r / 3 + 2 * r * (mr * r) + qp_elim_hz_work(P, n, r);
+}
+/* (27 November 2026, the QP developer) a lower bound of qp_elim_setup_work without the peeling test (2 ms of a cold solve on
+ * an MPC QP of 6,448 variables): the LU's part at its least, the dense array's scans 4 n k (k >= 8, so 4 n k <= k^2 n);
+ * -1 when the elimination does not apply. The automatic choice evaluates the work itself only where the bound does not
+ * decide */
+double qp_elim_setup_lb(const QpProb *P) {
+    if (!qp_elim_wanted(P)) return -1;
+    double k = 0;
+    for (int i = 0; i < P->m; i++) k += is_eqrow(P, i);
+    const double n = P->n, r = n - k, mr = (P->m - k) + fmin(k, n);
+    return 4 * n * k + 2 * n * r * r + 2 * r * r * r / 3 + 2 * r * (mr * r) + qp_elim_hz_work(P, n, r);
 }
 /* the automatic choice's budget on the reduced QP: its setup (the LU k^2 n, Z'HZ 2 n r^2, the dense method's own on r
  * variables) and the iterations left, as qp_solve_activeset_budget counts them for the full QP */
 static void qp_elim_budget(QpSolver *Q, double wipm) {
     const QpElim *E = Q->E; QpSolver *I = E->in;
     const double n = E->n, k = E->k, r = E->r, nza = (double)I->P.Ap[I->P.n];
-    const double was = k * k * n + 2 * n * r * r + 2 * r * r * r / 3 + 2 * r * nza, wit = 64 * r * r + 2 * nza;
+    /* (29 November 2026: the choice's estimate, qp_elim_setup_work, so that the budget and the choice agree; the LU's k^2 n
+     * here, without the peeling test, left fewer than the 10 iterations of the floor where the choice had counted 4 n k) */
+    const double was0 = k * k * n + 2 * n * r * r + 2 * r * r * r / 3 + 2 * r * nza, wit = 64 * r * r + 2 * nza;
+    const double wel = qp_elim_cost_on() ? qp_elim_setup_work(&Q->P) : -1, was = wel >= 0 ? wel : was0;
     const double cap = fmin(1e9, fmax(10.0, (wipm - was) / wit));
     if (I->o.maxit <= 0 || I->o.maxit > cap) I->o.maxit = (int)cap;
+    I->S.budgeted = 1;               /* (the early stop of gi_solve, BRISK_QPASPRED) */
 }
 /* (14 November 2026) a solve's budget in a stream (qp_as_stream): the changes of the active set that the work of one
  * interior-point solve pays beyond the solve's own 2 r^2 + 2 nnz of the reduced rows, each 10 r^2, at least 10 */
@@ -1006,6 +1299,7 @@ static int qp_elim_build(QpSolver *Q) {
         }
         free(piv); free(ordr);
     }
+  lu_again_:
     if (peeled_) { /* (factored: L1, L2 and U = D in place, perm and iperm set) */ }
     else if ((double)n * k >= AS_SMALL) as_dgetrf(&n, &k, E->LU, &n, ipiv, &info);
     else {      /* (below 4096 entries the LU as a plain loop, LAPACK's partial pivoting: the first entry of largest magnitude;
@@ -1031,11 +1325,39 @@ static int qp_elim_build(QpSolver *Q) {
     for (int i = 0; i < k; i++) { const int q = ipiv[i] - 1, a = E->perm[i]; E->perm[i] = E->perm[q]; E->perm[q] = a; }
     for (int j = 0; j < n; j++) E->iperm[E->perm[j]] = j;
     }
-    free(ipiv);
     /* M = L1^-T L2' */
     E->M = xm(sizeof(double) * ((size_t)k * r + 1));
     for (int j = 0; j < r; j++) for (int i = 0; i < k; i++) E->M[i + (size_t)j * k] = E->LU[(k + j) + (size_t)i * n];
     as_dtrsm("L", "L", "T", "U", &k, &r, &as_d1, E->LU, &n, E->M, &k);
+    if (peeled_) {
+        double mx_ = 0; for (size_t q = 0; q < (size_t)k * r; q++) { const double v = fabs(E->M[q]); if (!(v <= mx_)) mx_ = v; }
+        if (qp_getenv("BRISK_QPPEELDBG")) fprintf(stderr, "[peeled basis: k %d r %d max|M| %.3g]\n", k, r, mx_);
+        /* (29 November 2026, the QP developer) the peeled basis is a triangular one chosen by the pattern and a local test of
+         * each pivot (a tenth of its row's largest entry), which bounds L1's entries but not the growth of its inverse: on
+         * a discretized PDE (CONT-050, CONT-100, CONT-101: QPs, the states of a grid peeled from its boundary inwards) the
+         * substitution marches across the grid and M = L1^-T L2' reaches 6e103 to 1e266; the reduced Hessian Z'HZ is then
+         * noise and the method returned PRIMAL INFEASIBLE or NUMERICAL DIFFICULTIES where the problem is solved in two
+         * iterations with the LU's basis. The bound follows from the reduced Hessian's accuracy: with Z = [-M; I], Z'HZ has
+         * entries of size |M|^2 |H| and rounding errors of eps |M|^2 |H|, while its smallest eigenvalue is at least H's
+         * (Z's singular values are at least 1); half of the digits stay when |M| <= eps^(-1/4) (8.2e3). With the first
+         * bound tried, 1/sqrt(eps) (6.7e7), CVXQP1_L and QPLIB_8559 (QPs; growth 1.4e7 and 5.8e7) kept the peeled basis and
+         * the method returned PRIMAL INFEASIBLE in 4 and 36 iterations; the interior-point method solves both. Above the
+         * bound the elimination takes the dense LU with partial pivoting instead. BRISK_QPPEELGROWTH: the bound (0: no
+         * check) */
+        static double gcap_ = -1; if (gcap_ < 0) { const char *e_ = qp_getenv("BRISK_QPPEELGROWTH"); gcap_ = e_ ? atof(e_) : 8.2e3; }
+        if (gcap_ > 0 && !(mx_ <= gcap_) && g_elim_cap > 0 && (double)k * k * n > g_elim_cap) {
+            g_elim_over = 1; free(ipiv); Q->E = E; qp_elim_free(Q); return 0; }
+        if (gcap_ > 0 && !(mx_ <= gcap_)) {
+            free(E->M); E->M = NULL; free(E->perm); free(E->iperm); E->perm = E->iperm = NULL;
+            memset(E->LU, 0, sizeof(double) * ((size_t)n * k));
+            int *colr = xm(sizeof(int) * ((size_t)m + 1)); for (int i = 0; i < m; i++) colr[i] = -1; for (int t = 0; t < k; t++) colr[E->eqrow[t]] = t;
+            for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (colr[P->Ai[p]] >= 0) E->LU[j + (size_t)colr[P->Ai[p]] * n] += P->Ax[p];
+            free(colr);
+            peeled_ = 0; info = 0;
+            goto lu_again_;
+        }
+    }
+    free(ipiv);
     /* L1 and U by columns, their nonzeros (U's diagonal last in each column), then the dense factor freed */
     { long nl = 0, nu = 0;
       for (int j = 0; j < k; j++) { for (int i = j + 1; i < k; i++) nl += E->LU[i + (size_t)j * n] != 0; for (int i = 0; i <= j; i++) nu += E->LU[i + (size_t)j * n] != 0 || i == j; }
@@ -1090,6 +1412,13 @@ static int qp_elim_build(QpSolver *Q) {
     R.Ap = xm(sizeof(int) * (r + 1)); R.Ai = xm(sizeof(int) * (nza + 1)); R.Ax = xm(sizeof(double) * (nza + 1));
     { long q = 0; for (int j = 0; j < r; j++) { R.Ap[j] = (int)q; for (int t = 0; t < mr; t++) { const double v = Ar[t + (size_t)j * mr]; if (v != 0) { R.Ai[q] = t; R.Ax[q] = v; q++; } } } R.Ap[r] = (int)q; }
     free(Ar);
+    E->hx = xm(sizeof(double) * (n + 1)); E->ew = xm(sizeof(double) * (2 * (size_t)n + 2 * (size_t)m + 2)); E->ent = xm(sizeof(int) * ((size_t)m + 1));
+    {   const int nz = P->Ap[n]; E->Rp = xz(sizeof(int) * ((size_t)m + 1)); E->Ri = xm(sizeof(int) * ((size_t)nz + 1)); E->Rx = xm(sizeof(double) * ((size_t)nz + 1));
+        for (int p = 0; p < nz; p++) E->Rp[P->Ai[p] + 1]++;
+        for (int i = 0; i < m; i++) E->Rp[i + 1] += E->Rp[i];
+        int *pos = xm(sizeof(int) * ((size_t)m + 1)); memcpy(pos, E->Rp, sizeof(int) * (size_t)m);
+        for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) { const int q = pos[P->Ai[p]]++; E->Ri[q] = j; E->Rx[q] = P->Ax[p]; }
+        free(pos); }
     E->xb = xm(sizeof(double) * (k + 1)); E->g = xm(sizeof(double) * (n + 1)); E->ax = xm(sizeof(double) * ((size_t)m + 1));
     E->cr = xm(sizeof(double) * (r + 1)); E->t = xm(sizeof(double) * (n + 1));
     R.c = xm(sizeof(double) * (r + 1)); R.rl = xm(sizeof(double) * (mr + 1)); R.ru = xm(sizeof(double) * (mr + 1));
@@ -1110,6 +1439,7 @@ static int qp_elim_solve(QpSolver *Q, QpRes *Res, double t0) {
     qp_elim_data(Q, I->P.c, I->P.rl, I->P.ru, I->P.xl, I->P.xu);
     I->dirty = 1;
     QpRes R; memset(&R, 0, sizeof R);
+    R.x = E->rx; R.y = E->ry; R.z = E->rz; E->rx = E->ry = E->rz = NULL;
     const int st = qp_resolve_body(I, &R);
     /* x */
     memcpy(E->t, E->xb, sizeof(double) * k);
@@ -1123,7 +1453,7 @@ static int qp_elim_solve(QpSolver *Q, QpRes *Res, double t0) {
     for (int t = 0; t < E->nbb; t++) Res->z[E->perm[E->bb[t]]] = R.y[E->mi + t];
     for (int j = 0; j < r; j++) Res->z[E->perm[k + j]] = R.z[j];
     double *g = E->g;
-    qp_hmul(P, Res->x, g);
+    qp_hmul(P, Res->x, E->hx); memcpy(g, E->hx, sizeof(double) * n);
     for (int j = 0; j < n; j++) g[j] += P->c[j] - Res->z[j];
     for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) if (!E->iseq[P->Ai[p]]) g[j] -= P->Ax[p] * Res->y[P->Ai[p]];
     double *yb = E->cr; (void)mr;
@@ -1131,12 +1461,12 @@ static int qp_elim_solve(QpSolver *Q, QpRes *Res, double t0) {
     elim_btinv(E, v);                                              /* B'y_E = g_B */
     for (int t = 0; t < k; t++) Res->y[E->eqrow[t]] = v[t];
     (void)yb;
-    qp_errors(P, Res->x, Res->y, Res->z, &Res->pres, &Res->dres, &Res->gap);
-    Res->obj = qp_objective(P, Res->x);
+    qp_errors_hx(P, Res->x, Res->y, Res->z, E->hx, E->Rp, E->Ri, E->Rx, E->ew, E->ent, &Res->pres, &Res->dres, &Res->gap, &Res->obj);
     Res->iter = R.iter; Res->method = QP_METHOD_ACTIVESET;
     const double tol = Q->o.tol > 0 ? Q->o.tol : 1e-8, e = fmax(Res->pres, fmax(Res->dres, Res->gap));
     int s = st;
     if (st == QP_OPTIMAL || st == QP_REDUCED) s = e <= 10 * tol ? QP_OPTIMAL : -1;
+    if (R.method != QP_METHOD_IPM && R.x && R.y && R.z) { E->rx = R.x; E->ry = R.y; E->rz = R.z; R.x = R.y = R.z = NULL; }   /* (kept: made by the active-set method's route) */
     qp_res_free(&R);
     Res->status = s; Res->time = now() - t0;
     return s;
@@ -1147,17 +1477,44 @@ static int qp_elim_solve(QpSolver *Q, QpRes *Res, double t0) {
  * a solve when it has not been done (the factorization failed: the solve then reports numerical difficulties) */
 static int qp_elim_build(QpSolver *Q);
 static void qp_prepare(QpSolver *Q) {
+    const double *gj = g_qp_given_j; g_qp_given_j = NULL;     /* (taken at once: a model made inside, the elimination's, does not see it) */
+    if (gj && !Q->convex) Q->convex = 1;                       /* (J'HJ = I: H is positive definite) */
     if ((Q->o.method != QP_METHOD_ACTIVESET && Q->o.method != QP_METHOD_AUTO) || Q->built || Q->failed) return;
     if (Q->o.method == QP_METHOD_AUTO && !qp_auto_as(Q)) return;      /* (the automatic choice takes the interior-point method) */
-    if (!Q->convex) Q->convex = qp_convex_exact(&Q->P) ? -1 : 1;
+    /* (10 December 2026) the convexity test made here only when the equality rows' elimination is wanted (its reduced model
+     * relies on it) or H has quadratic rows beside it; otherwise the dense active-set method's own Cholesky factorization of H
+     * below decides it when it succeeds unshifted (H positive definite), and the test is made after it only when it does not:
+     * on the condensed MPC QP of the vehicle plant (QP, 480 variables, a dense H) the test was a second dense factorization */
+    const int defer_ = !Q->convex && Q->P.nqc == 0 && !qp_elim_wanted(&Q->P) && !qp_getenv("BRISK_QPASCVXNOW");
+    if (!Q->convex && !defer_) Q->convex = qp_convex_exact(&Q->P) ? -1 : 1;
     if (Q->convex < 0) return;
     if (Q->elim == 0) { Q->elim = qp_elim_build(Q) ? 1 : -1; if (Q->elim == 1) return; }
-    if (Q->elim == 1) return;
+    if (Q->elim == 1 || g_elim_over) return;
     if (Q->o.method == QP_METHOD_AUTO && qp_elim_setup_work(&Q->P) >= 0 && !qp_as_dense_small(&Q->P)) { Q->auto_as = 0; return; }   /* (chosen for the elimination, which could not be built) */
-    as_alloc(&Q->S, &Q->P);
-    if (as_factor(&Q->S)) { as_free(&Q->S); Q->failed = 1; return; }
+    if (as_alloc(&Q->S, &Q->P, Q->o.method == QP_METHOD_AUTO)) { as_free(&Q->S); memset(&Q->S, 0, sizeof(Q->S)); Q->auto_as = 0; return; }   /* (the automatic choice: the interior-point method) */
+    if (gj) {                    /* (H in G, unshifted; the given J kept in L for init_J; H positive definite) */
+        AS *S = &Q->S; const int n = S->n; const QpProb *P = &Q->P;
+        memset(S->G, 0, sizeof(double) * (size_t)n * n);
+        if (P->Hp) for (int j = 0; j < n; j++) for (int p = P->Hp[j]; p < P->Hp[j + 1]; p++) {
+            const int i = P->Hi[p]; const double v = P->Hx[p];
+            S->G[i + (size_t)j * n] += v; if (i != j) S->G[j + (size_t)i * n] += v;
+        }
+        memcpy(S->L, gj, sizeof(double) * (size_t)n * n);
+        S->eps = 0; S->jgiven = 1; Q->convex = 1;
+    } else if (as_factor(&Q->S)) {
+        as_free(&Q->S);
+        if (!Q->convex) Q->convex = qp_convex_exact(&Q->P) ? -1 : 1;
+        if (Q->convex > 0) Q->failed = 1;
+        return;
+    }
+    if (!Q->convex) {
+        if (Q->S.eps == 0) Q->convex = 1;        /* (G = H factored without a shift: H is positive definite) */
+        else if ((Q->convex = qp_convex_exact(&Q->P) ? -1 : 1) < 0) { as_free(&Q->S); return; }
+    }
     as_reset(&Q->S);
     Q->built = 1; Q->dirty = 0;
 }
 void qp_ipm_memo_free(void *p);
 void qp_destroy(QpSolver *Q) { if (!Q) return; qp_ipm_memo_free(Q->memo); qp_elim_free(Q); if (Q->built) as_free(&Q->S); qp_prob_free(&Q->P); free(Q); }
+/* (8 December 2026, the C library's audit, ISSUES 978) after a solve ended by an abort: OpenBLAS's count given back */
+void qpas_abort_reset(void) { blas_one_abort(); }

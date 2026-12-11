@@ -9,6 +9,12 @@
 #   make OMP=0                -> no threads of BRISK's own (BLAS threads only)
 # Shared library (Julia, ctypes):
 #   make libbrisk             -> libbrisk.so / libbrisk.dylib (capi.c; same options as above)
+# Parallel build: the files compile on every core unless the command gives -j itself (make -j1: one at a time).
+# A command that names a test target stays serial, so that suites never run side by side and compete for the cores.
+NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+ifeq ($(filter %test,$(MAKECMDGOALS))$(filter -j%,$(MAKEFLAGS)),)
+MAKEFLAGS += -j$(NPROC)
+endif
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 CC      ?= cc
@@ -49,7 +55,7 @@ endif
 # an FMA follows the inlining, so an edit of one function moved the last bits of others (the ill-posed files of the
 # regression sets moved with every switch of a change off); the time per iteration is the same within the noise
 CFLAGS  ?= -O3 $(ARCHFLAG) -funroll-loops -ffp-contract=off $(OMPFLAG) -std=gnu11 -Wall -Wextra -Wno-unused-parameter
-SRC      = problem.c weylpd.c presolve.c postsolve.c dictroute.c chordal.c freeelim.c dualize.c momaff.c blkscale.c fom.c mfipm.c lralm.c bm.c bmip.c symred.c rowspace.c symalg.c sparsechol.c dualscale.c ddend.c crossover.c solver.c bound.c boundcert.c main.c $(OMPSRC) hpmp.c hpsolve.c socp.c sedumi.c lpio.c lpsolve.c nd.c simplex.c simplex_lu.c simplex_pre.c qp.c qpio.c qpipm.c qpas.c qcqp.c qpdbl.c qpstage.c qpldl.c socpmodel.c
+SRC      = problem.c weylpd.c presolve.c postsolve.c dictroute.c chordal.c freeelim.c dualize.c momaff.c blkscale.c fom.c mfipm.c lralm.c bm.c bmip.c symred.c rowspace.c symalg.c sparsechol.c dualscale.c ddend.c crossover.c solver.c bound.c boundcert.c main.c $(OMPSRC) hpmp.c hpsolve.c socp.c sedumi.c lpio.c deprows.c lpsolve.c nd.c simplex.c simplex_lu.c simplex_pre.c netsimplex.c qp.c qpio.c qpipm.c qpas.c qcqp.c qpdbl.c qpstage.c qpldl.c qpdn.c socpmodel.c alloc.c
 BLAS    ?= system
 
 ifeq ($(BLAS),scipy)
@@ -86,7 +92,8 @@ endif
 # METIS (its nested dissection, METIS_NodeND) is bundled: metis/ (METIS 5.2.1 with GKlib, George Karypis and the University of
 # Minnesota, used under the Apache License 2.0, metis/LICENSE and metis/GKlib/LICENSE.txt; metis/README.md). Its sources join AMD's
 # objects, so every target that links AMD links it. (13 November 2026, the SOCP developer: on db-joint-soerensen, SOCP, its order makes
-# the normal equations' factor 6.6 times cheaper than AMD's.) make METIS=0: without it
+# the normal equations' factor 6.6 times cheaper than AMD's.) Only the part that METIS_NodeND reaches is kept (17 November 2026: about
+# 11,500 of its 42,600 lines; metis/README.md). make METIS=0: without it
 METIS ?= 1
 METISFLAGS = -DNDEBUG -DNDEBUG2 -DUSE_GKRAND -D_GNU_SOURCE -DIDXTYPEWIDTH=32 -DREALTYPEWIDTH=32 -Imetis/GKlib -Imetis/include -Imetis/libmetis -w
 ifeq ($(METIS),1)
@@ -98,7 +105,7 @@ brisk: $(OBJ) $(AMDOBJ)
 	sh tools/link_check.sh $@ -- $(CC) $(CFLAGS) $(DEFS) $(LINKFIX) -o $@ $(OBJ) $(AMDOBJ) $(CHOLMODLIB) $(METISLIB) $(BLASLIB) $(OMPLD) -lm
 
 # the QP solver's command line (the SOCP developer, 22 October 2026): qp.h, qp.c, qpio.c, qpipm.c, qpas.c, qpmain.c
-QPOBJ    = qp.o qpio.o qpipm.o qpas.o qcqp.o qpdbl.o qpstage.o qpldl.o
+QPOBJ    = qp.o qpio.o qpipm.o qpas.o qcqp.o qpdbl.o qpstage.o qpldl.o qpdn.o deprows.o
 brisk_qp: qpmain.o $(QPOBJ) qpstub.o sparsechol.o nd.o $(OMPSRC:.c=.o) $(AMDOBJ)
 	$(CC) $(CFLAGS) $(DEFS) $(LINKFIX) -o $@ qpmain.o $(QPOBJ) qpstub.o sparsechol.o nd.o $(OMPSRC:.c=.o) $(AMDOBJ) $(BLASLIB) $(OMPLD) -lm
 qp.o qpio.o qpipm.o qpas.o qpmain.o: qp.h
@@ -112,7 +119,9 @@ qptest: tests/qp_test
 
 amd/%.o: amd/%.c
 	$(CC) $(CFLAGS) -DNDEBUG -Wno-all -Wno-extra -c -o $@ $<
-metis/%.o: metis/%.c
+# (METIS's objects depend on its headers: a changed structure, ctrl_t in metis/libmetis/struct.h, must rebuild them all)
+METISHDR = $(wildcard metis/libmetis/*.h metis/GKlib/*.h metis/include/*.h)
+metis/%.o: metis/%.c $(METISHDR)
 	$(CC) $(CFLAGS) $(METISFLAGS) -c -o $@ $<
 
 # (23 October 2026) every object on every header of the tree: a changed structure in qp.h left the library's capi.o
@@ -135,6 +144,7 @@ lpsolve.o libobj/lpsolve.o main.o libobj/main.o sedumi.o libobj/sedumi.o simplex
 simplex.o libobj/simplex.o simplex_lu.o libobj/simplex_lu.o: simplex_int.h simplex.h
 simplex.o libobj/simplex.o simplex_pre.o libobj/simplex_pre.o: simplex_pre.h
 simplex.o libobj/simplex.o: sxmodel.h socp.h
+netsimplex.o libobj/netsimplex.o simplex.o libobj/simplex.o main.o libobj/main.o: netsimplex.h simplex.h
 
 # the bundled OpenMP runtime against serial results, 1..8 threads (needs clang)
 omptest: omp/test_omp.c omp/brisk_omp.c omp/omp.h
@@ -152,10 +162,24 @@ else
   LIBBRISK   := libbrisk.so
   LIBLDFLAGS := -shared -Wl,--version-script=libbrisk.map -Wl,-Bsymbolic -Wl,--no-undefined
 endif
-LIBOBJ    = $(patsubst %.c,libobj/%.o,$(SRC) capi.c)
+LIBOBJ    = $(patsubst %.c,libobj/%.o,$(SRC) capi.c mpc.c mpcipm.c qpmpc.c)
 LIBAMDOBJ = $(patsubst %.c,libobj/%.o,$(AMDSRC))
 
-libbrisk: $(LIBBRISK)
+# (10 December 2026, the QP developer) the Python package's compiled calls (python/brisk/_fast.c): Python's stable interface,
+# declared in python/brisk/pyabi3.h, so a C compiler alone builds it and one file serves every Python from 3.9 on. Python's
+# functions are found when Python loads the module. A failure here is not an error: the package then calls the library
+# through ctypes.
+PYFAST := python/brisk/_fast.abi3.so
+ifeq ($(UNAME_S),Darwin)
+  PYFASTLD := -bundle -undefined dynamic_lookup
+else
+  PYFASTLD := -shared
+endif
+
+libbrisk: $(LIBBRISK) $(PYFAST)
+
+$(PYFAST): python/brisk/_fast.c python/brisk/pyabi3.h
+	-$(CC) -O2 -fPIC -fvisibility=hidden $(PYFASTLD) -o $@ python/brisk/_fast.c || echo "note: python/brisk/_fast.c not compiled; the Python package uses ctypes"
 
 $(LIBBRISK): $(LIBOBJ) $(LIBAMDOBJ) libbrisk.map libbrisk.exp
 	sh tools/link_check.sh $@ -- $(CC) $(CFLAGS) -fPIC $(DEFS) -DBRISK_LIBRARY $(LIBLDFLAGS) $(LINKFIX) -o $@ $(LIBOBJ) $(LIBAMDOBJ) $(CHOLMODLIB) $(METISLIB) $(BLASLIB) $(OMPLD) -lm
@@ -163,7 +187,7 @@ $(LIBBRISK): $(LIBOBJ) $(LIBAMDOBJ) libbrisk.map libbrisk.exp
 libobj/amd/%.o: amd/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fPIC -DNDEBUG -Wno-all -Wno-extra -c -o $@ $<
-libobj/metis/%.o: metis/%.c
+libobj/metis/%.o: metis/%.c $(METISHDR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -fPIC $(METISFLAGS) -c -o $@ $<
 
@@ -175,6 +199,12 @@ libobj/%.o: %.c $(HDRS)
 capitest: $(LIBBRISK) tools/capi_test.c
 	$(CC) -O1 -std=gnu11 -Wall -I. -o tools/capi_test tools/capi_test.c -L. -lbrisk -Wl,-rpath,$(CURDIR) -lm
 	./tools/capi_test
+
+mpctest: $(LIBBRISK) tools/mpc_test.c brisk_mpc.h examples/mpc/mpc_example.c
+	$(CC) -O1 -std=gnu11 -Wall -I. -o tools/mpc_test tools/mpc_test.c -L. -lbrisk -Wl,-rpath,$(CURDIR) -lm
+	./tools/mpc_test
+	$(CC) -O1 -std=c99 -Wall -Wextra -I. -o examples/mpc/mpc_example examples/mpc/mpc_example.c -L. -lbrisk -Wl,-rpath,$(CURDIR) -lm
+	./examples/mpc/mpc_example | awk '/largest position error/ { print "mpc_example (C, the header brisk_mpc.h): " $$0; ok = $$NF < 1e-3 } END { exit !ok }'
 
 # the library under AddressSanitizer: the C API test and the bound-mode handle test (memory errors and leaks)
 asantest:
@@ -228,11 +258,11 @@ dnntest: brisk
 frtest: brisk
 	tools/fr_test.sh ./brisk
 
-pytest: $(LIBBRISK)
+pytest: $(LIBBRISK) $(PYFAST)
 	cd python && python3 -m pytest -q tests
 
 clean:
-	rm -f brisk $(OBJ) $(AMDOBJ) omp/*.o omp/test_omp libbrisk.so libbrisk.dylib tools/capi_test
+	rm -f brisk $(OBJ) $(AMDOBJ) omp/*.o omp/test_omp libbrisk.so libbrisk.dylib tools/capi_test python/brisk/_fast.abi3.so
 	rm -rf libobj python/build python/*.egg-info python/brisk/__pycache__ python/tests/__pycache__ python/.pytest_cache
 
 # the simplex method's presolve: an optimal point of the problem as read restricted to the presolved problem (feasible and

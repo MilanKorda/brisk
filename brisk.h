@@ -19,7 +19,7 @@ static inline int brisk_flag_get(const volatile int *p) { return p ? __atomic_lo
 static inline void brisk_flag_set(volatile int *p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 #endif
 
-#define BRISK_VERSION "1.7"
+#define BRISK_VERSION "1.7.2"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -86,6 +86,9 @@ static inline int brisk_posix_memalign(void **p, size_t a, size_t n) {
 #define realloc(p, n) brisk_realloc(p, n)
 #define posix_memalign(p, a, n) brisk_posix_memalign(p, a, n)
 #endif
+/* (8 December 2026, ISSUES 978) the library: the registry of a solve's allocations (alloc.h; on macOS over the aligned
+ * allocator above) */
+#include "alloc.h"
 
 /* ---- 4.30 library interface (MATLAB/Octave MEX, see matlab/): brisk_main is the command
  * line; with a BriskResult attached (brisk_run) the solution of the problem as read is
@@ -124,6 +127,11 @@ typedef struct {
     char cause[320];        /* 4.37: the likely cause when the tolerance is missed ("" otherwise) */
     int sn;                 /* a problem in SeDuMi format: its n, x (n) and z = c - A'y (n); y above */
     double *sx, *sz;
+    /* (8 December 2026, ISSUES 978) what the arrays hold: pkind, the primal part (sx, X): 0 nothing, 1 a point, 2 a ray (a
+     * direction of unbounded improvement, the certificate of dual infeasibility); dkind, the dual part (y, Z, sz): 0 nothing,
+     * 1 a point, 2 a Farkas certificate of primal infeasibility. A certificate is returned only after its check on the data
+     * as given. -1: not yet set (brisk_result_kinds sets it from the status and the arrays); have_x = (pkind == 1) */
+    int pkind, dkind;
 } BriskResult;
 /* 4.37: a problem given in memory instead of a file: the numbers of an SDPA sparse file.
  * c has m entries; the nnz entries (mat[q], blk[q], i[q], j[q], v[q]) are the lines of the
@@ -144,7 +152,21 @@ int  brisk_run(int argc, char **argv, BriskResult *res);   /* BRISK_LIBRARY: ret
  * (argv[0] is ignored; no file name): same pipeline, same result as brisk_run on the file */
 int  brisk_run_data(const BriskData *d, int argc, char **argv, BriskResult *res);
 void brisk_result_free(BriskResult *res);
+/* (8 December 2026, ISSUES 978) the kinds still unset (-1) from the status and the arrays present: status 1 (primal
+ * infeasible) pkind 0, dkind 2 with y; status 2 (dual infeasible) pkind 2 with a primal array, dkind 0; another status pkind
+ * 1 with a primal array, dkind 1 with y; not solved: 0. Then have_x = (pkind == 1) and dobj = NaN unless dkind is 1. Called
+ * at the end of every library call; a route that can return a certificate sets the kinds itself after its check */
+void brisk_result_kinds(BriskResult *res);
 extern int (*brisk_print_hook)(const char *s, int is_err); /* BRISK_LIBRARY: where printed output goes (is_err: stderr) */
+/* (8 December 2026) the library's lock: one solve at a time in a process (main.c). BRISK_API_GUARD() at the top of an entry
+ * point holds it until the function returns, by any return. */
+/* (8 December 2026) fn(arg) under a jump point of its own: an abort inside returns a negative code and sets *aborted (main.c) */
+/* (8 December 2026) track: the call's allocations recorded and freed after an abort (alloc.h) */
+int brisk_guarded(int (*fn)(void *), void *arg, int *aborted, int track);
+void brisk_api_lock(void);
+void brisk_api_unlock(void);
+static inline void brisk_api_guard_end_(int *p) { (void)p; brisk_api_unlock(); }
+#define BRISK_API_GUARD() int brisk_api_guard_ __attribute__((cleanup(brisk_api_guard_end_), unused)) = (brisk_api_lock(), 0)
 /* 31 October 2026 (ISSUES 725, the owner: "make sure only the things that can be reasonably understood by somebody not
  * having an insight into the internal workings of the solver stay at the default option"): the default log of the SDP
  * solver prints only the user's lines, written with log_user; every other line of the default level is the diagnosis,
@@ -168,7 +190,7 @@ void brisk_log_step(const char *what, double before, double after, int kept);   
  * OPTIMAL; every acceptance and ranking maximum goes through brisk_nmax, where a NaN gives +infinity (not accepted). */
 /* fault injection for the tests of failed checks (tools/fault_test.sh): BRISK_FAULT=<name> makes the named check fail
  * (pslam: the postsolve's eigenvalue routines; bmverify: the Burer-Monteiro check of Z; lrlmin: the low-rank augmented
- * Lagrangian's factorization of Z; fomrr: the first-order method's tridiagonal eigensolve; chordal: the completion's
+ * Lagrangian's factorization of Z; chordal: the completion's
  * eigendecompositions) */
 int brisk_fault(const char *name);
 /* (31 October 2026, the owner's external SOCP and SDP audits, A6) one deadline for the whole solve: the absolute end time on
@@ -176,6 +198,7 @@ int brisk_fault(const char *name);
  * from the time limit and only ever shortened by an inner call (brisk_deadline_tighten returns the value to restore on
  * return). Every part that does work before or around a method (presolves, folding, wrappers, re-solves) reads it. */
 double brisk_deadline(void);
+double brisk_endph_time(int reset);           /* the polishes' and the double-double endgame's wall time on this thread (solver.c) */
 double brisk_time_left(void);                 /* seconds left; INFINITY when there is no deadline */
 double brisk_deadline_tighten(double t_abs);  /* the deadline becomes min(current, t_abs) (t_abs <= 0: unchanged); returns the previous value */
 void brisk_deadline_restore(double prev);
@@ -219,10 +242,67 @@ void brisk_exit(int code) __attribute__((noreturn));
 #if defined(BRISK_LIBRARY)
 #include <setjmp.h>
 void brisk_thread_guard_set(jmp_buf *jb);
+void brisk_thread_guard_failed(void);      /* (8 December 2026: the guarded call's blocks freed, alloc.h) */
 #define BRISK_THREAD_GUARD(call, onfail) do { jmp_buf brisk_tg_; \
-        if (setjmp(brisk_tg_) == 0) { brisk_thread_guard_set(&brisk_tg_); call; } else { onfail; } brisk_thread_guard_set(NULL); } while (0)
+        if (setjmp(brisk_tg_) == 0) { brisk_thread_guard_set(&brisk_tg_); call; } else { brisk_thread_guard_failed(); onfail; } brisk_thread_guard_set(NULL); } while (0)
 #else
 #define BRISK_THREAD_GUARD(call, onfail) do { call; } while (0)
+#endif
+
+/* (8 December 2026, the C library's audit, ISSUES 978) A fatal error inside an OpenMP parallel region: an allocation that
+ * fails on any thread of the team, the master included. In the library exit() is brisk_exit, whose jump back to the caller
+ * can be taken neither on a worker thread (the process was stopped: abort) nor out of a region (the team's other threads
+ * would wait for that thread for ever, and its OpenMP state would stay inside the region). So inside a region
+ * (omp_get_level() > 0, an inactive region included) the failure is recorded instead: brisk_par_fail(code), after the
+ * message, counts it and returns; the caller then skips the rest of its share of the work, still reaching every barrier and
+ * the region's end. After the region the thread that started it, which read mark = brisk_par_mark() before, calls
+ * brisk_par_raise(mark): exit(code) happens there, as it did before on the failing thread (the jump to the caller from the
+ * caller's thread), unless that thread is itself inside an enclosing region, whose own check raises it. Code with its own
+ * way out of a failed allocation (the sparse factorization's schol_oom) tests brisk_par_failed(mark) and takes it.
+ * A count, not a flag: two methods that run side by side (the LP methods) each see a failure made during their own region,
+ * and nothing is reset between solves. Outside a region, and on the command line always, brisk_par_fail(code) is
+ * exit(code): the behaviour of before. Cost: nothing on the success path; one relaxed load before and after such a region.
+ * A coarse piece of work inside a region (a whole ordering or analysis, one per section or task) whose code cannot skip at
+ * every allocation runs under BRISK_PAR_GUARD(call, onfail): a failure recorded inside it returns to the guard on the same
+ * thread at the same level (never out of the region), and onfail runs; one setjmp per piece, never per loop iteration.
+ * An allocator whose callers do not test for NULL (xmalloc, the LP solver's xm) calls brisk_par_fatal(code) instead: it
+ * returns to such a guard when one is set at this level, and is exit(code) everywhere else, as before. */
+extern int brisk_par_nfail, brisk_par_code;      /* (problem.c) the failures recorded, and the code of the last one */
+static inline int brisk_par_mark(void) { return __atomic_load_n(&brisk_par_nfail, __ATOMIC_RELAXED); }
+static inline int brisk_par_failed(int mark) { return __atomic_load_n(&brisk_par_nfail, __ATOMIC_RELAXED) != mark; }
+#if defined(BRISK_LIBRARY) && defined(_OPENMP)
+#include <omp.h>
+#include <setjmp.h>
+extern _Thread_local jmp_buf *brisk_par_jb;      /* (problem.c) this thread's BRISK_PAR_GUARD, and its level */
+extern _Thread_local int brisk_par_jlv;
+static inline void brisk_par_fail(int code) {
+    const int lv = omp_get_level();
+    if (lv > 0) {
+        __atomic_store_n(&brisk_par_code, code, __ATOMIC_RELAXED); __atomic_add_fetch(&brisk_par_nfail, 1, __ATOMIC_RELAXED);
+        if (brisk_par_jb && brisk_par_jlv == lv) longjmp(*brisk_par_jb, 1);
+        return;
+    }
+    exit(code);
+}
+static inline void brisk_par_raise(int mark) {
+    if (brisk_par_failed(mark) && omp_get_level() == 0) exit(__atomic_load_n(&brisk_par_code, __ATOMIC_RELAXED));
+}
+static inline void brisk_par_fatal(int code) {
+    const int lv = omp_get_level();
+    if (lv > 0 && brisk_par_jb && brisk_par_jlv == lv) {
+        __atomic_store_n(&brisk_par_code, code, __ATOMIC_RELAXED); __atomic_add_fetch(&brisk_par_nfail, 1, __ATOMIC_RELAXED);
+        longjmp(*brisk_par_jb, 1);
+    }
+    exit(code);
+}
+#define BRISK_PAR_GUARD(call, onfail) do { jmp_buf brisk_pj_; jmp_buf *const brisk_pj0_ = brisk_par_jb; const int brisk_pl0_ = brisk_par_jlv; \
+        if (setjmp(brisk_pj_) == 0) { brisk_par_jb = &brisk_pj_; brisk_par_jlv = omp_get_level(); call; } else { onfail; } \
+        brisk_par_jb = brisk_pj0_; brisk_par_jlv = brisk_pl0_; } while (0)
+#else
+#define brisk_par_fail(code) exit(code)
+#define brisk_par_fatal(code) exit(code)
+static inline void brisk_par_raise(int mark) { (void)mark; }
+#define BRISK_PAR_GUARD(call, onfail) do { call; } while (0)
 #endif
 
 #define BLK_SDP 0
@@ -456,6 +536,7 @@ typedef struct {
     double timelimit;    /* wall-clock limit in seconds for the whole solve (0 = none) */
     double t_start;      /* internal: wtime() when the solve started (for timelimit) */
     double retry_acc;    /* automatic self-dual retry only if the result is worse than this */
+    double dd_relax;     /* the default tolerance is met at dd_relax x tol: once the double-double endgame runs (26 November 2026) and, since 10 December 2026, by every solve (10 by default; 1 when the user gives -tol or -acc) */
     double dd_factor;    /* endgame work budget: <= dd_factor x work of the double-precision solve ... */
     double dd_minwork;   /* ... or this many flop-equivalents, whichever is larger */
     int dd_done;         /* internal: the endgame already ran (not repeated in the retry) */
@@ -618,10 +699,12 @@ typedef struct {
     double retry_x0;                     /* (retry_hsd 2) the factor of that start */
     double t_retry, acc_first;           /* its time; the first method's accuracy (internal) */
     int nreg, npcg;                      /* regularized Schur factorizations, PCG steps (last method) */
+    double tolf;                         /* the tolerance met is tolf x par->tol (> 1: dd_relax, the default tolerance's rule; 0 or 1: the tolerance) */
 } Result;
+/* the tolerance a result is judged by (26 November 2026: the double-double endgame's rule) */
+static inline double res_tol(const Result *R, double tol) { return R->tolf > 1.0 ? tol * R->tolf : tol; }
 
 int  read_sdpa(const char *fname, Problem *P);
-int  write_sdpa(const Problem *P, const char *fname);   /* 8 November 2026: the problem as it stands (experiments: the presolved problem) */
 int  problem_from_sdpa_data(const BriskData *d, Problem *P);   /* 4.37: read_sdpa from memory */
 void problem_prepare(Problem *P, const Params *par);
 /* 5.15: the generators of the randomized steps (low-rank detection, symmetry's block
@@ -652,7 +735,6 @@ const char *brisk_threads_summary(void);        /* 5.11: the summary's words whe
 int  brisk_threads_busy(int verbose);   /* 4.42 (solver.c): the busy-machine thread rule; returns the count to restore or -1 */
 /* sparse Cholesky of the Schur complement (sparsechol.c) */
 typedef struct SChol SChol;
-int chol_tiny_blocked(int nr, int w, double *P, int ld, const double *d0, int d0stride, double tinypiv);
 int schol_clique_offsets(const SChol *S, int nl, const int *con, size_t *pos, size_t *soff, int *sidx);
 /* 18 October 2026: the panel offsets of a clique as a table (sparsechol.c): offset(a, b) = cb[c] + rp[sl[c] * nl + r]
  * with c the one of a, b of smaller position in the factor's order (pl) and r the other */
@@ -694,10 +776,7 @@ size_t schol_offset(const SChol *S, size_t r, size_t c);
 double *schol_values(SChol *S);
 void   schol_set_signs(SChol *S, const signed char *sgn_orig);
 void   schol_mv(const SChol *S, const double *x, double *y);
-int    schol_set_peo(int on);
-int    schol_peo_used(void);
 void   schol_mv2(const SChol *S, const double *x1, const double *x2, double *y1, double *y2);
-void   schol_mv_abs(const SChol *S, const double *x, double *y, double *ya);
 int    schol_factor(SChol *S, double shift);
 void   schol_set_stop(SChol *S, const volatile int *f, double deadline); /* stop flag and deadline (omp_get_wtime; 0 none), read at every supernode */
 int    schol_stopped(const SChol *S);
@@ -709,7 +788,6 @@ void   schol_release_factor(SChol *S);
 size_t schol_pansz(const SChol *S);
 void   schol_set_inplace(SChol *S, int on);
 void   schol_solve(const SChol *S, double *b, double *work);
-void   schol_solve2(const SChol *S, double *b1, double *b2, double *work);
 void   schol_solve_many(const SChol *S, double *Bm, int nrhs, double *work);
 void   schol_solve_rows(const SChol *S, double *T, int ldt, int nrow);   /* 5.12: rows of B as columns of T, fixed chunks */
 void   schol_inverse(const SChol *S, double *Zi, int ldz);              /* 5.12: M^{-1} (full, symmetric) */
@@ -735,7 +813,7 @@ void   spsym_finish(SpSym *S, int n, int is_lp);
 double analyze_sdp_block(Block *B, const Params *par);
 void   block_free_contents(Block *B);
 /* weylpd.c (23 October 2026): the Weyl route on Hermitian blocks in their real form, in complex arithmetic */
-int    weylpd_setup(Block *B);    /* 1 when taken (B->wpd); BRISK_WEYLPD=0: never */
+int    weylpd_setup(Block *B);    /* 1 when taken (B->wpd) */
 void   weylpd_free(Block *B);
 void   weylpd_split(const double *A, int n, int kbit, double *re, double *im);
 void   problem_clone(const Problem *P, Problem *Q);   /* 4.30: exact copy of an unprepared problem */
@@ -997,7 +1075,7 @@ int bm_header_nsdp(const char *fname, const BriskData *data);   /* -1: not appli
 int bmip_run(const char *fname, Params *par, const char *yfile, const BriskData *data, BriskResult *res);   /* 5.16: bmip.c (-bm 2) */
 int bm_auto_candidate(const char *fname, const BriskData *data, const Params *par, int need_dense);
 extern int g_read_maxn;   /* 4.40: largest SDP block the reader accepts (46340; lralm lifts it) */
-PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, long symnodes, int symbd, double symmin, int chordal_minn, double chordal_density, int symsigned);
+PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, long symnodes, int symbd, double symmin, int symsigned);
 /* 4.33 sign symmetries (symred.c): diagonal ±1 automorphisms; blocks split by sign pattern, odd constraints dropped */
 typedef struct { int m, mk, nblk, ncls, ngen, NI, nbr; char *keep; int *cls, *cpos, *csz, *off, *bs, *qblk, *qpos0; } PSSign;   /* qblk: class -> reduced block; qpos0: offset of a size-1 class in the LP block */
 PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int chordal_minn, double chordal_density);
@@ -1167,8 +1245,8 @@ void   BL(dstev_)(const char *, const int *, double *, double *, double *, const
  * work of the embedding on thousands of blocks of size <= 64). OpenBLAS's dtrsm costs
  * 13 us at n = 32 against 1.1 us for a dgemm of the same size; the recursive split below
  * puts the flops into dgemm and leaves 8x8 triangles to plain loops. L lower, non-unit.
- * g_xtri = 0 falls back to the BLAS calls (BRISK_NOXTRI). */
-extern int g_xtri;
+ * (g_xtri: on; the switch to the BLAS calls was removed in the code audit of 18 November 2026) */
+static const int g_xtri = 1;
 int brisk_dpotrf(int n, double *A, int lda);
 void pdgemm(const char *ta, const char *tb, const int *m, const int *n, const int *k, const double *alpha,
             const double *A, const int *lda, const double *B, const int *ldb, const double *beta, double *C, const int *ldc);
@@ -1364,7 +1442,7 @@ static inline void xtrmm(const char *side, const char *uplo, const char *ta, con
     else xtrm_rln(m, n, L, *ldl_, B, *ldb_);
     xscale(m, n, *alpha, B, *ldb_);
 }
-extern int g_xsymm_loops;
+static const int g_xsymm_loops = 0;   /* the inline loops of xsymm: off (the switch removed in the code audit of 18 November 2026) */
 static inline void xsymm(const char *side, const char *uplo, const int *m_, const int *n_, const double *alpha_,
                          const double *A, const int *lda_, const double *B, const int *ldb_, const double *beta_,
                          double *C, const int *ldc_) {

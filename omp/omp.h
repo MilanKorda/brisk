@@ -16,6 +16,8 @@ void   omp_set_num_threads(int n);
 int    omp_in_parallel(void);
 int    omp_get_num_procs(void);
 int    omp_get_level(void);
+int    omp_get_team_size(int level);
+int    omp_get_ancestor_thread_num(int level);
 void   omp_set_dynamic(int d);
 int    omp_get_dynamic(void);
 void   omp_set_nested(int n);

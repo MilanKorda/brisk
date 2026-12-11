@@ -48,8 +48,9 @@ from BRISK's X ray (image) or its y ray and Z - C (kernel). Statuses: in the ima
 Options (solver_opts): any command-line option of ./brisk as a keyword, e.g. acc="high",
 timelimit=60, threads=2, tol=1e-9, fomssn=0; options=[...] for raw strings; form, soc,
 soc_arrow_max as above; socpsolver=0 sends a problem without semidefinite cones to the
-semidefinite solver (by default it goes to BRISK's SOCP solver); socpfr=1 solves again, on the face of the
-feasible set it shows, a problem without a strictly feasible point (facial reduction; off by default); write_sdpa="f.dat-s" writes the SDPA file handed to BRISK;
+semidefinite solver (by default it goes to BRISK's SOCP solver); socpfr sets the facial reduction for
+problems without a strictly feasible point (0 none, 1 the face a failed solve shows solved again, 2 also the faces single
+constraints prove, removed before the solve; default 2); write_sdpa="f.dat-s" writes the SDPA file handed to BRISK;
 inaccurate_tol (default 1e-4): iteration/time limits, interrupts and numerical difficulties
 give OPTIMAL_INACCURATE when the largest DIMACS error is at most this, else USER_LIMIT /
 SOLVER_ERROR.
@@ -392,6 +393,9 @@ def _z_of(D, yzero, info, euclid=False):
 
 def _duals(res, info, ray=False, euclid=False):
     E = info["E"]
+    if ray:     # (8 December 2026) the certificates, apart from the points: the ray's blocks (image form), the Farkas y (kernel form)
+        import types
+        res = types.SimpleNamespace(X=getattr(res, "ray", None), y=getattr(res, "farkas_y", None), Z=getattr(res, "farkas_Z", None))
     if info["form"] == "image":
         if res.X is None:
             return None
@@ -517,7 +521,7 @@ class BRISK(ConicSolver):
                                          _caller="cvxpy")
             except RuntimeError as e:
                 raise SolverError(str(e)) from e
-            return {"cone": res, "itol": itol, "c": np.asarray(data[s.C], float).ravel()}
+            return {"cone": res, "itol": itol, "c": np.asarray(data[s.C], float).ravel(), "b": np.asarray(data[s.B], float).ravel()}
         *sd, info = cone_program_to_sdpa(data[s.A], data[s.B], data[s.C], data[ConicSolver.DIMS],
                                          form=form, soc=soc, soc_arrow_max=amax)
         if info["form"] == "kernel":
@@ -611,7 +615,7 @@ class BRISK(ConicSolver):
         attr = {s.SOLVE_TIME: getattr(res, "time", None), s.NUM_ITERS: res.iterations,
                 s.EXTRA_STATS: {"status": getattr(res, "status_str", None), "form": "qp", "result": res}}
         status = BRISK_QP.STATUS.get(res.status, s.SOLVER_ERROR)
-        if status in s.SOLUTION_PRESENT:
+        if status in s.SOLUTION_PRESENT and res.x is not None and res.y is not None:
             y = -np.asarray(res.y, float)
             nz = inverse_data[ConicSolver.DIMS].zero
             d = utilities.get_dual_values(y[:nz], utilities.extract_dual_value, inverse_data[self.EQ_CONSTR])
@@ -642,7 +646,11 @@ class BRISK(ConicSolver):
             opt_val = float(solution["c"] @ res.y) + inverse_data[s.OFFSET]
             return Solution(status, opt_val, {inverse_data[self.VAR_ID]: res.y}, dual_dict(res.x), attr)
         if status in (s.INFEASIBLE, s.INFEASIBLE_INACCURATE):
-            return failure_solution(status, attr, dual_dict(res.x))     # A'z = 0, z in K*, b'z = -1
+            # A'z = 0, z in K*, b'z = -1: the SeDuMi form's ray (8 December 2026: apart from x, which holds points only;
+            # checked by the library, here scaled to b'z = -1; none when BRISK returned none)
+            z = getattr(res, "ray", None) if getattr(res, "primal_kind", 0) == 2 else None
+            bz = float(solution["b"] @ z) if z is not None else 0.0
+            return failure_solution(status, attr, dual_dict(z / -bz if z is not None and np.isfinite(bz) and bz < 0 else None))
         return failure_solution(status, attr)
 
     @staticmethod
@@ -669,7 +677,8 @@ from cvxpy.reductions.solvers import utilities as _qp_utilities      # noqa: E40
 class BRISK_QP(QpSolver):
     """BRISK's QP solver for CVXPY's quadratic programs (a quadratic objective, linear constraints):
     prob.solve(solver=brisk.BRISK_QP()). CVXPY hands it  min 1/2 x'Px + q'x  s.t.  A x = b,  F x <= g,  lb <= x <= ub;
-    by default BRISK's active-set method for a small QP with P positive definite and its interior-point method otherwise
+    by default BRISK's active-set method first for a small QP, or one whose set-up costs less than the interior-point
+    method's estimated work, and its interior-point method otherwise or when the active-set method runs out of that work
     (the QP solver's own choice), the active-set method with active_set=True, the interior-point method with
     active_set=False. Other options as on the
     command line for a QP file (tol, maxit, timelimit, threads) as keywords; options=[...] for raw strings. The duals
@@ -716,7 +725,7 @@ class BRISK_QP(QpSolver):
         res, ne = solution["res"], solution["n_eq"]
         status = self.STATUS.get(res.status, s.SOLVER_ERROR)
         attr = {s.NUM_ITERS: res.iterations, s.EXTRA_STATS: res}
-        if status in s.SOLUTION_PRESENT:
+        if status in s.SOLUTION_PRESENT and res.x is not None and res.y is not None:
             y = -np.asarray(res.y, float)
             dual = {}
             dual.update(_qp_utilities.get_dual_values(y[:ne], _qp_utilities.extract_dual_value, inverse_data[self.EQ_CONSTR]))

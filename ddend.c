@@ -282,11 +282,8 @@ static void dd_add_sp(const Block *B, const DBlk *b, const SpSym *S, double w, d
  * (Y = A_t Zi on the rows of A_t, then H = X[:, rows] Y), and M_tu = <A_u, H_t>.
  * Cost per constraint: n ef_t + |pattern| r_t + sum_u ef_u dd operations, instead of
  * sum_u ef_t ef_u for the pairwise loop this replaces (90x less on dense 12x12 LMIs). */
-static double g_dds_prod = 0, g_dds_gath = 0, g_dds_lp = 0;   /* 5.16: the assembly's parts, under BRISK_DDTIME */
-static double g_ddf_fact = 0, g_ddp_panel = 0, g_ddp_syrk = 0;  /* the factorization, and the blocked factor's panels and trailing updates */
 static void dd_schur(const Block *B, const DBlk *b, int m, dd *M) {
     const int n = b->n;
-    const double t0 = dd_now();
     if (B->type == BLK_LP) {
         for (int t = 0; t < B->ncon; t++) {
             const SpSym *St = &B->A[t];
@@ -310,7 +307,6 @@ static void dd_schur(const Block *B, const DBlk *b, int m, dd *M) {
                 M[r + (size_t)c * m] = dd_add(M[r + (size_t)c * m], s);
             }
         }
-        g_dds_lp += dd_now() - t0;
         return;
     }
     const int unf = B->unf;
@@ -363,10 +359,8 @@ static void dd_schur(const Block *B, const DBlk *b, int m, dd *M) {
         free(fill); free(pos);
     }
     dd *accall = dalloc((size_t)B->ncon * nthr);
-    static int gathT = -1; if (gathT < 0) gathT = !getenv("BRISK_DDGATH0");
     for (int j = 0; j < n; j++) if (colLast[j] >= 0) ncolLive[colLast[j]]++;
     for (int u = B->ncon - 2; u >= 0; u--) ncolLive[u] += ncolLive[u + 1];      /* columns with colLast >= u */
-    double tq = dd_now();
     #pragma omp parallel for schedule(dynamic, 4) if (nthr > 1)
     for (int t = 0; t < B->ncon; t++) {
         int tid = 0;
@@ -403,8 +397,7 @@ static void dd_schur(const Block *B, const DBlk *b, int m, dd *M) {
                 H[i + (size_t)j * n] = s;
             }
         }
-        if (nthr == 1) { const double t1 = dd_now(); g_dds_prod += t1 - tq; tq = t1; }
-        if (gathT) {
+        {
             dd *acc = accall + (size_t)tid * B->ncon;
             for (int u = t; u < B->ncon; u++) acc[u] = dd_of(0.0);
             for (int o = 0; o < live; o++) {
@@ -418,17 +411,7 @@ static void dd_schur(const Block *B, const DBlk *b, int m, dd *M) {
                 int rr = it > iu ? it : iu, c = it > iu ? iu : it;
                 M[rr + (size_t)c * m] = dd_add(M[rr + (size_t)c * m], acc[u]);
             }
-        } else
-        for (int u = t; u < B->ncon; u++) {
-            const SpSym *Su = &B->A[u];
-            const int iu = B->con[u];
-            dd s = dd_of(0.0);
-            for (int q = 0; q < Su->ef; q++)
-                s = dd_adds(s, dd_muld(H[Su->fr[q] + (size_t)Su->fc[q] * n], Su->fv[q]));
-            int rr = it > iu ? it : iu, c = it > iu ? iu : it;
-            M[rr + (size_t)c * m] = dd_add(M[rr + (size_t)c * m], s);
         }
-        if (nthr == 1) { const double t2 = dd_now(); g_dds_gath += t2 - tq; tq = t2; }
     }
     free(rposall); free(Yall); free(Hall); free(last); free(order); free(cnt); free(colLast); free(ncolLive); free(eptr); free(econ); free(eval); free(accall);
 }
@@ -461,37 +444,12 @@ static void dd_dir(const Block *B, DBlk *b, const dd *dy, dd smu, int corr) {
     }
 }
 
-/* largest steps keeping X + a dX and Z + a dZ positive definite (bisection + Cholesky) */
-static int g_lim_p = -1, g_lim_d = -1;   /* the block that set the last step bound on each side (diagnostics, BRISK_DDDIAG) */
-/* diagnostics (BRISK_DDDIAG, 14 October): the smallest eigenvalues of X and Z of a block, in double */
-static void dd_blk_lmin(const DBlk *b, double *lx, double *lz) {
-    const int n = b->n; *lx = *lz = 0;
-    double *T = malloc(sizeof(double) * b->len), *ev = malloc(sizeof(double) * n), wq; int lwork = -1, info;
-    for (int pass = 0; pass < 2; pass++) {
-        for (size_t i = 0; i < b->len; i++) T[i] = dd_d(pass ? b->Z[i] : b->X[i]);
-        BL(dsyev_)("N", "L", &n, T, &n, ev, &wq, &lwork, &info); lwork = (int)wq + 1;
-        double *work = malloc(sizeof(double) * lwork);
-        BL(dsyev_)("N", "L", &n, T, &n, ev, work, &lwork, &info); free(work); lwork = -1;
-        if (info == 0) { if (pass) *lz = ev[0]; else *lx = ev[0]; }
-    }
-    free(T); free(ev);
-}
-/* diagnostics: the entry of an LP block that bounds the step, with its values */
-static void dd_lp_limiter(const DBlk *b, int side, double *ratio, int *idx, double *v, double *d, double *v2, double *d2) {
-    const dd *V = side ? b->Z : b->X, *D = side ? b->dZ : b->dX, *W = side ? b->X : b->Z, *E = side ? b->dX : b->dZ;
-    *ratio = 1e300; *idx = -1;
-    for (int i = 0; i < b->n; i++) {
-        if (b->fr && b->fr[i]) continue;
-        if (dd_d(D[i]) < 0) { const double r = -dd_d(V[i]) / dd_d(D[i]); if (r < *ratio) { *ratio = r; *idx = i; } }
-    }
-    if (*idx >= 0) { *v = dd_d(V[*idx]); *d = dd_d(D[*idx]); *v2 = dd_d(W[*idx]); *d2 = dd_d(E[*idx]); }
-}
 /* (21 October 2026, ISSUES 228) the largest a with V + a D >= 0, in double: V = L L' (dpotrf), W = L^-1 D L^-T (two dtrsm),
  * a = -1 / lambda_min(W) (dsyevr, the smallest eigenvalue only); 1e300 when lambda_min >= 0; -1 when V is not positive
  * definite in double or LAPACK fails. */
 static double dd_eig_step(int n, const dd *V, const dd *D) {
     const size_t len = (size_t)n * n;
-    double *L = malloc(sizeof(double) * len), *W = malloc(sizeof(double) * len);
+    double *L = brisk_try_malloc(sizeof(double) * len), *W = brisk_try_malloc(sizeof(double) * len);
     if (!L || !W) { free(L); free(W); return -1; }
     for (size_t i = 0; i < len; i++) { L[i] = dd_d(V[i]); W[i] = dd_d(D[i]); }
     int info = 0; double res = -1;
@@ -504,7 +462,7 @@ static double dd_eig_step(int n, const dd *V, const dd *D) {
         int il = 1, iu = 1, mfound = 0, lwork = -1, liwork = -1, iwq = 0; double vl = 0, vu = 0, abstol = 0, ev[2], wq = 0, z = 0; int ldz = 1, isup[2];
         BL(dsyevr_)("N", "I", "L", &n, W, &n, &vl, &vu, &il, &iu, &abstol, &mfound, ev, &z, &ldz, isup, &wq, &lwork, &iwq, &liwork, &info);
         lwork = (int)wq + 1; liwork = iwq + 1;
-        double *work = malloc(sizeof(double) * lwork); int *iwork = malloc(sizeof(int) * liwork);
+        double *work = brisk_try_malloc(sizeof(double) * lwork); int *iwork = brisk_try_malloc(sizeof(int) * liwork);
         if (work && iwork) {
             BL(dsyevr_)("N", "I", "L", &n, W, &n, &vl, &vu, &il, &iu, &abstol, &mfound, ev, &z, &ldz, isup, work, &lwork, iwork, &liwork, &info);
             if (info == 0 && mfound >= 1) res = ev[0] >= 0 ? 1e300 : -1.0 / ev[0];
@@ -514,9 +472,9 @@ static double dd_eig_step(int n, const dd *V, const dd *D) {
     free(L); free(W);
     return res;
 }
+/* largest steps keeping X + a dX and Z + a dZ positive definite (bisection + Cholesky) */
 static void dd_steps(const Problem *P, DBlk *b, int nb, dd *apo, dd *ado) {
     dd ap = dd_of(1.0), ad = dd_of(1.0);
-    g_lim_p = g_lim_d = -1;
     for (int k = 0; k < nb; k++) {
         const int n = b[k].n;
         for (int side = 0; side < 2; side++) {
@@ -526,9 +484,8 @@ static void dd_steps(const Problem *P, DBlk *b, int nb, dd *apo, dd *ado) {
              * for blocks of order >= DD_EIG_N, one Cholesky, two triangular solves and the smallest eigenvalue on the threaded BLAS, confirmed by one
              * double-double Cholesky at the bound less 2^-14; the bisection (14 double-double Cholesky factorizations a
              * side, 80 % of an endgame iteration on blocks of order 1,861) only when the double estimate fails or is not
-             * confirmed. BRISK_DDBISECT=1: the bisection always. */
-            static int bisect_only = -1; if (bisect_only < 0) bisect_only = getenv("BRISK_DDBISECT") != NULL;
-            if (b[k].type != BLK_LP && n >= DD_EIG_N && !bisect_only) {
+             * confirmed. */
+            if (b[k].type != BLK_LP && n >= DD_EIG_N) {
                 const double a_est = dd_eig_step(n, V, D);
                 if (a_est > 0) {
                     const double a = fmin(dd_d(hi), a_est) * (1.0 - 1.0 / 16384.0);
@@ -536,7 +493,7 @@ static void dd_steps(const Problem *P, DBlk *b, int nb, dd *apo, dd *ado) {
                     for (size_t i = 0; i < b[k].len; i++) b[k].T1[i] = dd_add(V[i], dd_mul(ad_, D[i]));
                     if (!dd_chol(n, b[k].T1, b[k].T2)) {
                         lo = ad_;
-                        if (side) { if (dd_d(lo) < 0.999 * dd_d(ad)) g_lim_d = k; ad = lo; } else { if (dd_d(lo) < 0.999 * dd_d(ap)) g_lim_p = k; ap = lo; }
+                        if (side) { ad = lo; } else { ap = lo; }
                         continue;
                     }
                     hi = ad_;            /* (not confirmed: the bisection below the estimate) */
@@ -556,7 +513,7 @@ static void dd_steps(const Problem *P, DBlk *b, int nb, dd *apo, dd *ado) {
                 }
                 if (ok) lo = mid; else hi = mid;
             }
-            if (side) { if (dd_d(lo) < 0.999 * dd_d(ad)) g_lim_d = k; ad = lo; } else { if (dd_d(lo) < 0.999 * dd_d(ap)) g_lim_p = k; ap = lo; }   /* (the bisection stops 2^-14 below the bound) */
+            if (side) { ad = lo; } else { ap = lo; }   /* (the bisection stops 2^-14 below the bound) */
         }
     }
     (void)P;
@@ -594,15 +551,15 @@ static void dsp_init(DSp *S, int m, const dd *M) {
     S->m = m; S->perm = (int *)malloc(sizeof(int) * ((size_t)m + 1));
     int *ap = (int *)calloc((size_t)m + 1, sizeof(int)); size_t nz = 0;
     for (int j = 0; j < m; j++) { for (int i = 0; i < m; i++) if (i != j && (M[i + (size_t)j * m].h != 0 || M[i + (size_t)j * m].l != 0)) nz++; ap[j + 1] = (int)nz; }
-    int *ai = (int *)malloc(sizeof(int) * (nz + 1)); nz = 0;
+    int *ai = (int *)calloc(nz + 1, sizeof(int)); nz = 0;
     for (int j = 0; j < m; j++) for (int i = 0; i < m; i++) if (i != j && (M[i + (size_t)j * m].h != 0 || M[i + (size_t)j * m].l != 0)) ai[nz++] = i;
-    if (getenv("BRISK_DDDENSE") || amd_order(m, ap, ai, S->perm, NULL, NULL) < 0) for (int i = 0; i < m; i++) S->perm[i] = i;
+    if (amd_order(m, ap, ai, S->perm, NULL, NULL) < 0) for (int i = 0; i < m; i++) S->perm[i] = i;
     free(ap); free(ai);
     /* the work of the sparse factorization, counted on the pattern; beyond a twelfth of the
      * dense count (the dense kernels are vectorized, about 5 times faster per entry, and the
      * sparse code pays for its lists) the factor is dense */
     {
-        const double lim = getenv("BRISK_DDSPARSE") ? 1e300 : (double)m * m * m / 6.0 / 12.0;
+        const double lim = (double)m * m * m / 6.0 / 12.0;
         double fl = 0;
         int **cs = (int **)calloc((size_t)m + 1, sizeof(int *)), *cn = (int *)calloc((size_t)m + 1, sizeof(int)), *cc = (int *)calloc((size_t)m + 1, sizeof(int));
         char *mk = (char *)calloc((size_t)m + 1, 1);
@@ -620,7 +577,7 @@ static void dsp_init(DSp *S, int m, const dd *M) {
         }
         for (int i = 0; i < m; i++) free(cs[i]);
         free(cs); free(cn); free(cc); free(mk);
-        S->dense = getenv("BRISK_DDDENSE") ? 1 : fl > lim;
+        S->dense = fl > lim;
     }
     if (S->dense) { S->LD = (dd *)calloc((size_t)m * m + 1, sizeof(dd)); S->t = (dd *)calloc((size_t)m + 1, sizeof(dd)); return; }
     S->L = (dd *)calloc((size_t)m * m + 1, sizeof(dd));
@@ -644,11 +601,9 @@ static void dsp_init(DSp *S, int m, const dd *M) {
  * scale 2.5e8), 6.8x faster at n = 2000 with the reference BLAS at one thread; the products being exact,
  * the result does not depend on the BLAS's summation order or thread count. */
 /* three pieces of 23 bits by default (11 dgemms; the error 2^-99 of the row scales: the same results as four
- * pieces of 17 on qap9, qap10 and an m = 6,034 file, whose endgame is 1.5x faster, 262 -> 171 s at two threads);
- * BRISK_DDPIECES=4 gives four of 17 (18 dgemms, 2^-104) */
-static int ddp_np(void) { static int np = -1; if (np < 0) { const char *e = getenv("BRISK_DDPIECES"); np = e && atoi(e) == 4 ? 4 : 3; } return np; }
-#define DDP_NP ddp_np()
-#define DDP_S (DDP_NP == 3 ? 23 : 17)
+ * pieces of 17 on qap9, qap10 and an m = 6,034 file, whose endgame is 1.5x faster, 262 -> 171 s at two threads) */
+#define DDP_NP 3
+#define DDP_S 23
 static void ddp_split(int n, int k, const double *X, int ldx, double **Xp, int ldp) {
     for (int i = 0; i < n; i++) {
         double mx = 0; for (int p = 0; p < k; p++) { const double v = fabs(X[i + (size_t)p * ldx]); if (v > mx) mx = v; }
@@ -699,7 +654,6 @@ static int ddp_potrf(int n, dd *L, const dd *M, int *ndep) {
     double *work = (double *)malloc(sizeof(double) * ((size_t)(2 + DDP_NP) * n * nb + (size_t)n * (n < 512 ? n : 512)));
     for (int j0 = 0; j0 < n; j0 += nb) {
         const int b = n - j0 < nb ? n - j0 : nb;
-        const double tp = dd_now();
         for (int j = j0; j < j0 + b; j++) {
             dd *Lj = L + (size_t)j * n;
             for (int k = j0; k < j; k++) { const dd v = L[j + (size_t)k * n]; if (v.h == 0 && v.l == 0) continue; dd_axpy((size_t)(n - j), dd_neg(v), L + (size_t)k * n + j, Lj + j); }
@@ -714,9 +668,7 @@ static int ddp_potrf(int n, dd *L, const dd *M, int *ndep) {
             for (int i = j + 1; i < n; i++) Lj[i] = dd_mul(Lj[i], inv);
         }
         const int n2 = n - j0 - b;
-        const double ts = dd_now(); g_ddp_panel += ts - tp;
         if (n2 > 0) ddp_syrk(n2, b, L + (j0 + b) + (size_t)j0 * n, n, L + (j0 + b) + (size_t)(j0 + b) * n, n, work);
-        g_ddp_syrk += dd_now() - ts;
     }
     free(work);
     return 0;
@@ -733,14 +685,14 @@ static int dsp_factor(DSp *S, const dd *M) {
          * blocked one c2 m^3 / T for its trailing products on T threads and c3 m^2 for its splits and panels, so they meet
          * at m* = c3 / (c1 - c2 / T); with the measured m* = 1024 at one thread (SDPLIB's endgames +11 % with the blocked
          * one everywhere) and 512 at four (the 107 benchmark files with an endgame, SDP: the factorizations 8.40 -> 5.00 s,
-         * identical results on 106, qap10 2.58 -> 1.11 s), m* = 768 / (1.75 - 1 / T). BRISK_DDBLK=<n> sets it */
+         * identical results on 106, qap10 2.58 -> 1.11 s), m* = 768 / (1.75 - 1 / T). */
         /* 1 November 2026 (ISSUES 739): the order no longer follows the thread count. The two factorizations add in
          * different orders, so a factor between the two orders came out with other bits at one thread than at four
          * (trto3, Mittelmann, SDP: m between 512 and 1,024; y differed after the endgame). Fixed at 512, the order
          * measured at four threads (the default runs use every core); a run on one thread takes the blocked factor
          * from 512 instead of 1,024, at most about 11 % of the factorization in that range (the measurement above) */
-        static int blk_env = -2; if (blk_env == -2) { const char *e = getenv("BRISK_DDBLK"); blk_env = e ? atoi(e) : -1; }
-        const int blk_from = blk_env >= 0 ? blk_env : 512;
+#define DD_BLK_FROM 512   /* the order from which the dense dd Cholesky is blocked */
+        const int blk_from = DD_BLK_FROM;
         if (blk_from > 0 && n >= blk_from) {
             for (int j = 0; j < n; j++) memcpy(L + (size_t)j * n + j, M + (size_t)j * n + j, sizeof(dd) * (size_t)(n - j));
             return ddp_potrf(n, L, M, &S->ndep);
@@ -835,84 +787,6 @@ static void dd_free_dir(DBlk *b, const FreePair *prs, int nf, const dd *fnew) {
 }
 
 /* ---------------------------------------------------------------- endgame */
-/* ---------------------------------------------------------------- 5.16 (experiment, BRISK_DDQR=1):
- * the Schur system of the endgame solved with a double-precision square-root factor instead of the
- * dd assembly and dd Cholesky: the Gram vectors g_i = vec(L_X' A_i R_Z) (X = L_X L_X', Z^-1 = R_Z R_Z',
- * from the dd iterate rounded to double), column-equilibrated, their QR by row chunks (dgeqrf on
- * [R; chunk]), and each solve refined BRISK_DDQRREF times (default 3) with the residual of the dd
- * system computed through the operator, r = rhs - A(X A'(dy) Z^-1), in double-double (2n^3 dd per
- * block per pass). The factor's error is kappa(G) u (REPORT_5.16 section 15), the refinement brings
- * the direction to the accuracy of the dd system; the cost is 2.7 N m^2 in double against the dd
- * assembly and Cholesky (45x each). */
-typedef struct { int m; size_t N; double *G, *D, *Lq; } DDQR;
-static const int DDQR_ONE = 1;
-extern void BL(dgeqrf_)(const int *, const int *, double *, const int *, double *, double *, const int *, int *);
-static int ddqr_build(const Problem *P, const DBlk *b, int nb, int m, DDQR *q, int verbose) {
-    const double t0 = dd_now();
-    size_t N = 0;
-    for (int k = 0; k < nb; k++) { if (P->blk[k].type == BLK_SOC) return 1; N += b[k].len; }
-    double *G = calloc(N * (size_t)m, sizeof(double));
-    if (!G) return 1;
-    size_t off = 0;
-    for (int k = 0; k < nb; k++) {
-        const Block *B = &P->blk[k]; const int n = b[k].n;
-        if (B->type == BLK_LP) {
-            for (int t = 0; t < B->ncon; t++) {
-                const SpSym *A = &B->A[t]; double *g = G + off + (size_t)B->con[t] * N;
-                for (int p = 0; p < A->nnz; p++) { const int r = A->row[p]; g[r] = A->val[p] * sqrt(dd_d(b[k].X[r]) * dd_d(b[k].Zi[r])); }
-            }
-            off += (size_t)n; continue;
-        }
-        int info;
-        double *LX = malloc(sizeof(double) * b[k].len), *RZ = malloc(sizeof(double) * b[k].len);
-        double *Ad = malloc(sizeof(double) * b[k].len);
-        for (size_t i = 0; i < b[k].len; i++) { LX[i] = dd_d(b[k].X[i]); RZ[i] = dd_d(b[k].Zi[i]); }
-        BL(dpotrf_)("L", &n, LX, &n, &info); if (info) { free(LX); free(RZ); free(Ad); free(G); return 1; }
-        BL(dpotrf_)("L", &n, RZ, &n, &info); if (info) { free(LX); free(RZ); free(Ad); free(G); return 1; }
-        const double one = 1.0;
-        for (int t = 0; t < B->ncon; t++) {
-            const SpSym *A = &B->A[t];
-            memset(Ad, 0, sizeof(double) * b[k].len);
-            for (int p = 0; p < A->nnz; p++) { const int r = A->row[p], c = A->col[p]; Ad[r + (size_t)c * n] = A->val[p]; Ad[c + (size_t)r * n] = A->val[p]; }
-            BL(dtrmm_)("L", "L", "T", "N", &n, &n, &one, LX, &n, Ad, &n);
-            BL(dtrmm_)("R", "L", "N", "N", &n, &n, &one, RZ, &n, Ad, &n);
-            memcpy(G + off + (size_t)B->con[t] * N, Ad, sizeof(double) * b[k].len);
-        }
-        free(LX); free(RZ); free(Ad);
-        off += b[k].len;
-    }
-    /* column equilibration */
-    double *D = malloc(sizeof(double) * m);
-    for (int j = 0; j < m; j++) {
-        double s = 0; const double *g = G + (size_t)j * N;
-        for (size_t p = 0; p < N; p++) s += g[p] * g[p];
-        D[j] = s > 0 ? 1.0 / sqrt(s) : 1.0;
-        double *gw = G + (size_t)j * N; for (size_t p = 0; p < N; p++) gw[p] *= D[j];
-    }
-    /* the QR by row chunks */
-    const int c = (int)fmin((double)N, fmax((double)m, 512.0)), ld = m + c;
-    double *St = calloc((size_t)ld * m, sizeof(double)), *tau = malloc(sizeof(double) * m);
-    int lwork = -1, info; double wq;
-    BL(dgeqrf_)(&ld, &m, St, &ld, tau, &wq, &lwork, &info);
-    lwork = (int)wq + 1; double *work = malloc(sizeof(double) * lwork);
-    for (size_t r0 = 0; r0 < N; r0 += c) {
-        const int rows = (int)fmin((double)c, (double)(N - r0)), tot = m + rows;
-        for (int j = 0; j < m; j++) {
-            double *col = St + (size_t)j * ld;
-            for (int i = j + 1; i < m; i++) col[i] = 0.0;
-            memcpy(col + m, G + r0 + (size_t)j * N, sizeof(double) * rows);
-        }
-        BL(dgeqrf_)(&tot, &m, St, &ld, tau, work, &lwork, &info);
-        if (info) { free(St); free(tau); free(work); free(G); free(D); return 1; }
-    }
-    double *Lq = calloc((size_t)m * m, sizeof(double));
-    for (int j = 0; j < m; j++) for (int i = j; i < m; i++) Lq[i + (size_t)j * m] = St[j + (size_t)i * ld];
-    free(St); free(tau); free(work);
-    free(q->G); free(q->D); free(q->Lq);
-    q->m = m; q->N = N; q->G = G; q->D = D; q->Lq = Lq;
-    if (verbose > 1) printf("   dd endgame: square-root factor, N %zu, m %d, %.3f s\n", N, m, dd_now() - t0);
-    return 0;
-}
 /* out = M v through the operator in dd: (M v)_t = <A_t, X A'(v) Z^-1> */
 static void ddqr_mv(const Problem *P, DBlk *b, int nb, const dd *v, dd *out) {
     const int m = P->m;
@@ -928,24 +802,6 @@ static void ddqr_mv(const Problem *P, DBlk *b, int nb, const dd *v, dd *out) {
         }
         dd_Aop(B, &b[k], b[k].T3, out, 1.0);
     }
-}
-static void ddqr_solve(const Problem *P, DBlk *b, int nb, const DDQR *q, const dd *rhs, dd *x, int verbose) {
-    const int m = q->m;
-    static int nref = -1; if (nref < 0) { const char *e = getenv("BRISK_DDQRREF"); nref = e ? atoi(e) : 3; }
-    double *w = malloc(sizeof(double) * m); dd *r = dalloc(m), *t = dalloc(m);
-    for (int i = 0; i < m; i++) w[i] = dd_d(rhs[i]) * q->D[i];
-    BL(dtrsv_)("L", "N", "N", &m, q->Lq, &m, w, &DDQR_ONE); BL(dtrsv_)("L", "T", "N", &m, q->Lq, &m, w, &DDQR_ONE);
-    for (int i = 0; i < m; i++) x[i] = dd_of(w[i] * q->D[i]);
-    for (int pass = 0; pass < nref; pass++) {
-        ddqr_mv(P, b, nb, x, t);
-        double rn = 0, bn = 0;
-        for (int i = 0; i < m; i++) { r[i] = dd_sub(rhs[i], t[i]); rn += dd_d(r[i]) * dd_d(r[i]); bn += dd_d(rhs[i]) * dd_d(rhs[i]); }
-        if (getenv("BRISK_DDREFDBG")) printf("      dd square-root solve: pass %d residual %.2e\n", pass, sqrt(rn / (bn > 0 ? bn : 1)));
-        for (int i = 0; i < m; i++) w[i] = dd_d(r[i]) * q->D[i];
-        BL(dtrsv_)("L", "N", "N", &m, q->Lq, &m, w, &DDQR_ONE); BL(dtrsv_)("L", "T", "N", &m, q->Lq, &m, w, &DDQR_ONE);
-        for (int i = 0; i < m; i++) x[i] = dd_add(x[i], dd_of(w[i] * q->D[i]));
-    }
-    free(w); free(r); free(t);
 }
 /* M += gam Af Af' (both triangles), by the nonzeros of each free column (ISSUES 887) */
 static void dd_aug(int m, int nf, const dd *Af, double gam, dd *M) {
@@ -966,9 +822,7 @@ static int dd_build_factor(const Problem *P, const DBlk *b, int nb, int m, dd *M
     for (int j = 0; j < m; j++)
         for (int i = j + 1; i < m; i++) M[j + (size_t)i * m] = M[i + (size_t)j * m];
     if (!SP->perm) dsp_init(SP, m, M);
-    const double tf = dd_now();
     int rf = SP->gam > 0 ? 1 : dsp_factor(SP, M);   /* (the augmented form, once in use, is factored below) */
-    g_ddf_fact += dd_now() - tf;
     if (rf && nf > 0 && !(SP->gam > 0)) {
         /* 15 November 2026 (ISSUES 887): with free variables M (the cones' part alone) can be singular while the bordered
          * system [M Af; Af' 0] is not: constraints that only free variables touch (attr_vdp_d14_K after its sign symmetry,
@@ -977,9 +831,8 @@ static int dd_build_factor(const Problem *P, const DBlk *b, int nb, int m, dd *M
          * the bordered system is nonsingular (the augmented-Lagrangian form). gam = max diag M / max diag Af Af' (1 when
          * M's diagonal is 0). From here on the endgame factors that form (dd_solve_b adds gam Af g to every right-hand
          * side; the refinement's residuals are those of the original system); the symbolic setup is made again for its
-         * pattern. BRISK_DDAUG=0: off */
-        static int aug_env = -1; if (aug_env < 0) { const char *e = getenv("BRISK_DDAUG"); aug_env = !(e && atoi(e) == 0); }
-        if (aug_env) {
+         * pattern. */
+        {
             double mm = 0, ma = 0;
             for (int i = 0; i < m; i++) mm = fmax(mm, dd_d(M[i + (size_t)i * m]));
             for (int i = 0; i < m; i++) { double t = 0; for (int f = 0; f < nf; f++) { const double v = dd_d(Af[i + (size_t)f * m]); t += v * v; } ma = fmax(ma, t); }
@@ -1003,11 +856,10 @@ static int dd_build_factor(const Problem *P, const DBlk *b, int nb, int m, dd *M
     if (nf > 0) {
         /* (9 November 2026) the free variables' columns V = M^-1 A_f and A_f' V on the threads: each column and each entry
          * by itself, in a fixed order, the same bits at any thread count (attr_henon_d10_K, SDP, 198 pairs: 1.28 of the
-         * endgame's 1.69 s at one thread, a column at a time). BRISK_DDBORDPAR=0: serial */
-        static int bpar = -1; if (bpar < 0) { const char *e = getenv("BRISK_DDBORDPAR"); bpar = !(e && atoi(e) == 0); }
+         * endgame's 1.69 s at one thread, a column at a time). */
         int nthr = 1;
 #ifdef _OPENMP
-        if (bpar) nthr = omp_get_max_threads();
+        nthr = omp_get_max_threads();
 #endif
         if (nthr < 1) nthr = 1;
         dd *tw = dalloc((size_t)m * nthr);
@@ -1067,7 +919,6 @@ static int dd_solve_b(const Problem *P, DBlk *b, int nb, const DSp *SP, int nf, 
             r2[f] = v; rn += dd_d(v) * dd_d(v);
         }
         rel = bn > 0 ? sqrt(rn) / bn : 0;
-        if (getenv("BRISK_DDREFDBG")) printf("        [refine pass %d: %.2e]\n", pass, rel);
         if (rel <= 1e-24) break;
         if (prev >= 0 && rel > 0.9 * prev) { ok = 0; break; }      /* not converging: the factor is too stale */
         prev = rel;
@@ -1107,7 +958,7 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
      * its slots stay out of the cone terms, and the Newton system is bordered,
      *     M dy + A_f f_new = rhs,   A_f' dy = c_f - A_f' y,
      * solved through S = A_f' M^-1 A_f (nf x nf, Cholesky in dd). */
-    FreePair *prs = NULL; const int nfree = getenv("BRISK_DDNOFREE") ? 0 : free_pairs_detect(P, &prs);
+    FreePair *prs = NULL; const int nfree = free_pairs_detect(P, &prs);
     dd *Af = NULL, *Vf = NULL, *Sf = NULL, *LSf = NULL, *fnew = NULL, *gf = NULL;
     if (nfree > 0) {
         for (int f = 0; f < nfree; f++) {
@@ -1125,13 +976,10 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
             for (int t = 0; t < B->ncon; t++) { const SpSym *S = &B->A[t]; for (int q = 0; q < S->nnz; q++) if (S->row[q] == prs[f].ip) Af[B->con[t] + (size_t)f * m] = dd_add(Af[B->con[t] + (size_t)f * m], dd_of(S->val[q])); }
         }
     }
-    static int ddqr_on = -1; if (ddqr_on < 0) ddqr_on = getenv("BRISK_DDQR") != NULL;
     /* 5.16: each solve refined with two passes against the dd system through the operator (dd_solve_b) */
     static int reuse_on = 1;
-    int n_asm = 0;
-    dd *M = ddqr_on ? NULL : dalloc((size_t)m * m);
+    dd *M = dalloc((size_t)m * m);
     DSp SP; memset(&SP, 0, sizeof SP);
-    DDQR QRF; memset(&QRF, 0, sizeof QRF);
     /* best iterate so far (the time limit may stop the loop at a worse point) */
     double **Xb = malloc(sizeof(double *) * nb), **Zb = malloc(sizeof(double *) * nb);
     for (int k = 0; k < nb; k++) { Xb[k] = malloc(sizeof(double) * b[k].len); Zb[k] = malloc(sizeof(double) * b[k].len); }
@@ -1141,11 +989,6 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
     double best_d = 1e300, sd0 = 1e300; int nostall_d = 0, improved_d = 0;
     double *brest = calloc((size_t)maxit + maxit / 2 + 4, sizeof(double)); double best_r = 1e300;   /* the best measure without the primal residual, step by step */
     double last_ap = 0, last_ad = 0;   /* the last corrector step's lengths (printed) */
-    /* BRISK_DDDIAG (14 October): sigma, mu_aff/mu and the block (and LP entry) that bounds each step, with its
-     * smallest eigenvalues: the creeping of the endgame on blocks heading for a face was diagnosed with it
-     * (ISSUES 86) */
-    double last_sig = 0, last_frac = 0; int last_lp = -1, last_ld = -1;
-    const int dddiag = getenv("BRISK_DDDIAG") != NULL;
     dd *rp = dalloc(m), *rhs = dalloc(m), *dy = dalloc(m), *yv = dalloc(m);
     /* `col` is used as a per-block scratch column: size it by the largest block, not m
      * (ss30 has m = 132 and a block of 294, which overran the buffer) */
@@ -1166,9 +1009,10 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
      * A block whose smallest eigenvalue is negative is shifted by twice it (X += 2|lambda_min| I, the
      * same for Z: lambda_min becomes |lambda_min|), a perturbation of the residuals of that size that
      * the first dd iterations remove. SDPLIB OPTIMAL 70 -> 72, occupation measures +2, option pricing
-     * unchanged (14 October). BRISK_DDSHIFT=<f> sets the factor, 0 turns it off; -vv prints lambda_min. */
+     * unchanged (14 October). -vv prints lambda_min. */
     {
-        static double shift_on = -1; if (shift_on < 0) { const char *e = getenv("BRISK_DDSHIFT"); shift_on = e ? atof(e) : 2.0; }   /* the factor on |lambda_min|; default 2 (5.16), 0 off */
+#define DD_SHIFT 2.0   /* the factor on |lambda_min| by which a block is shifted into the cone */
+        const double shift_on = DD_SHIFT;
         for (int k = 0; k < nb; k++) {
             const int n = b[k].n; double lx = 1e300, lz = 1e300;
             if (b[k].type == BLK_LP) {
@@ -1192,20 +1036,11 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
         }
     }
     double best_inf = 1e300, prev_score = 1e300;
-    int started = 0, extra = 0, nsmall_first = 0;
+    int started = 0, extra = 0;
     const int maxit0 = maxit;
-    /* 1 November 2026 (ISSUES 269): the margin of the projection rule below, and the rule on the first three steps.
-     * BRISK_DDPROJM=<m> sets the margin (10 until this date), BRISK_DDFIRST=0 turns the first-steps rule off */
-    static double proj_margin = -1; static int first_rule = -1;
-    if (proj_margin < 0) { const char *e = getenv("BRISK_DDPROJM"); proj_margin = e ? atof(e) : 3.0; if (!(proj_margin > 0)) proj_margin = 3.0; }
-    /* (2 November 2026: the first-steps rule off by default, BRISK_DDFIRST=1 turns it on. The macro bench found two
-     * endgames that start with three short steps and then succeed: dlyap_30 5.6e-6 -> 5.3e-9 and an option-pricing SDP
-     * 1.4e-5 -> OPTIMAL, both OPTIMAL without the rule and at numerical difficulties with it. Its premise, read from seven
-     * traces, does not hold) */
-    if (first_rule < 0) { const char *e = getenv("BRISK_DDFIRST"); first_rule = e && atoi(e) != 0; }
-    static int ddtime = -1; if (ddtime < 0) ddtime = getenv("BRISK_DDTIME") != NULL;
-    double tph[8] = {0,0,0,0,0,0,0,0}, tp0 = dd_now();
-    #define DDPH(i) do { if (ddtime) { const double _t = dd_now(); tph[i] += _t - tp0; tp0 = _t; } } while (0)
+    /* 1 November 2026 (ISSUES 269): the margin of the projection rule below (10 until this date) */
+#define DD_PROJ_MARGIN 3.0
+    const double proj_margin = DD_PROJ_MARGIN;
     for (int it = 0; it <= maxit; it++) {
         if (t_limit > 0 && dd_now() - t_start > t_limit) {
             if (verbose > 0) printf("   dd endgame: time limit (%.1fs) reached\n", t_limit);
@@ -1247,17 +1082,6 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
                    it, pinf, dinf, gap, comp, mu, last_ap, last_ad);
         {   extern void brisk_ddtab_row(int, double, double, double, double, double, double, double);   /* (the default log's table) */
             brisk_ddtab_row(it, po + P->obj_off, dob + P->obj_off, pinf, dinf, gap, mu, fmin(last_ap, last_ad)); }
-        if (verbose > 0 && dddiag && it > 0) {
-            printf("      (sigma %.3g, mu_aff/mu %.3g; the step bounded by block %d on X, block %d on Z)\n", last_sig, last_frac, last_lp + 1, last_ld + 1);
-            for (int side = 0; side < 2; side++) {
-                const int k = side ? last_ld : last_lp;
-                if (k >= 0 && b[k].type != BLK_LP) { double lx, lz; dd_blk_lmin(&b[k], &lx, &lz); printf("      (SDP block %d of order %d bounds the %s step: now lambda_min(X) %.3e, lambda_min(Z) %.3e, mu %.3e)\n", k + 1, b[k].n, side ? "Z" : "X", lx, lz, mu); }
-                if (k >= 0 && b[k].type == BLK_LP) {
-                    double r, v, d, v2, d2; int i; dd_lp_limiter(&b[k], side, &r, &i, &v, &d, &v2, &d2);
-                    if (i >= 0) printf("      (LP block %d, %s side: entry %d of %d bounds the step at %.3g: %s %.3e d%s %.3e, %s %.3e d%s %.3e)\n", k + 1, side ? "Z" : "X", i, b[k].n, r, side ? "z" : "x", v, side ? "z" : "x", d, side ? "x" : "z", v2, side ? "x" : "z", d2);
-                }
-            }
-        }
         if (score0 < 0) score0 = score;
         /* stall exit: stop after 6 iterations that do not improve the best score by 10%
          * (the endgame is also bounded by its work budget; on the LMI families it
@@ -1318,10 +1142,9 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
          * before the rule can act; the inner region-of-attraction files, SDP, ran their whole budget of 6-8 steps at 0.9 s
          * each and were rejected, ISSUES 760. On 234 files where the endgame runs (the occupation measures, the control
          * LMIs, SDPLIB-like, option pricing) no status, iteration count or endgame outcome changed, 423.6 -> 421.1 s;
-         * dlyap_30, whose endgame starts with three short steps, kept. BRISK_DDPROJ4=0: from the tenth step only) */
-        static int proj4 = -1; if (proj4 < 0) { const char *e = getenv("BRISK_DDPROJ4"); proj4 = !(e && atoi(e) == 0); }
-        const int pit0 = proj4 && maxit0 < 10 ? 4 : 10;
-        if (meas && bar > 0 && it >= pit0 && it <= maxit + maxit / 2 + 2 && brest[it] > bar && brest[it - 4] > 0 && !ENV_ON("BRISK_DDNOPROJ")) {
+         * dlyap_30, whose endgame starts with three short steps, kept) */
+        const int pit0 = maxit0 < 10 ? 4 : 10;
+        if (meas && bar > 0 && it >= pit0 && it <= maxit + maxit / 2 + 2 && brest[it] > bar && brest[it - 4] > 0) {
             double r = pow(brest[it] / brest[it - 4], 0.25); if (!(r < 1)) r = 1;
             const double proj = brest[it] * pow(r, (double)(maxit - it));
             /* (a tenth of the way short is not evidence: the runs that end accepted speed up after their first steps;
@@ -1342,7 +1165,6 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
         prev_score = score;
         if (!(mu > 0) || it == maxit || nostall >= 6) break;
 
-        DDPH(0);
         /* ---- Z^{-1}, Schur complement, Cholesky */
         int fail = 0;
         for (int k = 0; k < nb && !fail; k++) {
@@ -1356,29 +1178,13 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
             }
         }
         if (fail) break;
-        DDPH(1);
         const int stale = 0;   /* (reuse of the factor across iterations was tried on 14 October: the matrix changes by orders of magnitude between dd iterations, the refinement never converged) */
-        if (ddqr_on) {
-            if (ddqr_build(P, b, nb, m, &QRF, verbose)) { if (verbose > 0) printf("   dd endgame: the square-root factor failed: stopping\n"); break; }
-            if (nfree > 0) {
-                memcpy(Vf, Af, sizeof(dd) * (size_t)m * nfree);
-                for (int f = 0; f < nfree; f++) { memcpy(qv, Af + (size_t)f * m, sizeof(dd) * m); ddqr_solve(P, b, nb, &QRF, qv, Vf + (size_t)f * m, verbose); }
-                for (int f = 0; f < nfree; f++) for (int g = 0; g <= f; g++) {
-                    dd s = dd_of(0.0);
-                    for (int i = 0; i < m; i++) s = dd_add(s, dd_mul(Af[i + (size_t)f * m], Vf[i + (size_t)g * m]));
-                    Sf[f + (size_t)g * nfree] = s; Sf[g + (size_t)f * nfree] = s;
-                }
-                if (dd_chol(nfree, Sf, LSf)) { if (verbose > 0) printf("   dd endgame: the free variables' system is not positive definite: stopping\n"); break; }
-            }
-        } else if (!stale) {
-            n_asm++;
+        if (!stale) {
             if (dd_build_factor(P, b, nb, m, M, &SP, nfree, Af, Vf, Sf, LSf, verbose)) break;
-            DDPH(2);
-        }
+            }
         /* the dual residual of the free variables: c_f - A_f' y (Rd of the + slot, Z = 0 there) */
         for (int f = 0; f < nfree; f++) gf[f] = b[prs[f].blk].Rd[prs[f].ip];
 
-        DDPH(3);
         /* ---- right-hand side pieces: a0 = A(Zi), h = A(Zi Rd X) */
         memset(a0, 0, sizeof(dd) * m);
         memset(hv, 0, sizeof(dd) * m);
@@ -1396,19 +1202,15 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
             dd_Aop(B, &b[k], b[k].T1, hv, 1.0);
         }
 
-        DDPH(4);
         /* ---- predictor: M dy = b + h ; dZ = Rd - A'dy ; dX = -sym(Zi dZ X) - X */
         for (int i = 0; i < m; i++) rhs[i] = dd_add(dd_of(P->b[i]), hv[i]);
-        if (ddqr_on) { ddqr_solve(P, b, nb, &QRF, rhs, dy, verbose); if (nfree > 0) dd_border(m, nfree, Af, Vf, LSf, gf, dy, fnew); }
-        else {
+        {
             dd_solve_b(P, b, nb, &SP, nfree, Af, Vf, LSf, rhs, gf, dy, fnew, reuse_on ? 2 : 0, NULL);
         }
         for (int k = 0; k < nb; k++) dd_dir(&P->blk[k], &b[k], dy, dd_of(0.0), 0);
         if (nfree > 0) dd_free_dir(b, prs, nfree, fnew);
         dd ap, ad;
-        DDPH(5);
         dd_steps(P, b, nb, &ap, &ad);
-        DDPH(6);
 
         /* ---- centering parameter from the affine step */
         dd xza = dd_of(0.0);
@@ -1422,12 +1224,10 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
         double mn0 = fmin(dd_d(ap), dd_d(ad));
         double expo = gap > 1e-6 ? fmax(1.0, 3.0 * mn0 * mn0) : 3.0;
         double sigma = fmin(1.0, pow(frac, expo));
-        last_sig = sigma; last_frac = frac;
         /* (a pure centering first iteration was tried on 14 October for the creeping runs: sigma is already ~1
          * there, the affine step being short; the obstacle is the boundary, not the centrality) */
         dd smu = dd_muld(dd_of(mu), sigma);
 
-        DDPH(4);
         /* ---- corrector: Q = sym(Zi dZa dXa); rhs = b - sigma mu a0 + A(Q) + h */
         memset(qv, 0, sizeof(dd) * m);
         for (int k = 0; k < nb; k++) {
@@ -1444,12 +1244,10 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
         }
         for (int i = 0; i < m; i++)
             rhs[i] = dd_add(dd_sub(dd_of(P->b[i]), dd_mul(a0[i], smu)), dd_add(qv[i], hv[i]));
-        if (ddqr_on) { ddqr_solve(P, b, nb, &QRF, rhs, dy, verbose); if (nfree > 0) dd_border(m, nfree, Af, Vf, LSf, gf, dy, fnew); }
-        else dd_solve_b(P, b, nb, &SP, nfree, Af, Vf, LSf, rhs, gf, dy, fnew, reuse_on ? 2 : 0, NULL);
+        dd_solve_b(P, b, nb, &SP, nfree, Af, Vf, LSf, rhs, gf, dy, fnew, reuse_on ? 2 : 0, NULL);
         for (int k = 0; k < nb; k++) dd_dir(&P->blk[k], &b[k], dy, smu, 1);
         if (nfree > 0) dd_free_dir(b, prs, nfree, fnew);
         dd_steps(P, b, nb, &ap, &ad);
-        DDPH(7);   /* (21 October 2026: the corrector's direction and steps were booked nowhere) */
 
         double mn = fmin(dd_d(ap), dd_d(ad));
         double gam = 0.9 + (par->gamma_max - 0.9) * mn;
@@ -1461,10 +1259,6 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
          * (primal and dual) is stuck from its start: sat_roa_n32 (0.013, 0.029, 0.052) and mvu_100 crawled for their
          * whole budget and were rejected; the accepted endgames that run long start with a step of at least 0.1 (qap10
          * 0.16, attr_henon_d10_K 0.27, hinf11 0.41, qap8 0.15; most near 1). The third such step is not taken */
-        if (first_rule && it < 3) {
-            if (fmax(dd_d(sp), dd_d(sdd)) < 0.1) nsmall_first++;
-            if (it == 2 && nsmall_first == 3) { if (verbose > 0) printf("   dd endgame: its first three steps were all shorter than 0.1: stopping\n"); break; }
-        }
         for (int k = 0; k < nb; k++) {
             for (size_t i = 0; i < b[k].len; i++) {
                 b[k].X[i] = dd_add(b[k].X[i], dd_mul(sp, b[k].dX[i]));
@@ -1472,7 +1266,7 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
             }
             if (b[k].type != BLK_LP) { dd_sym(b[k].n, b[k].X); dd_sym(b[k].n, b[k].Z); }
         }
-        last_ap = dd_d(ap); last_ad = dd_d(ad); last_lp = g_lim_p; last_ld = g_lim_d;
+        last_ap = dd_d(ap); last_ad = dd_d(ad);
         for (int i = 0; i < m; i++) yv[i] = dd_add(yv[i], dd_mul(sdd, dy[i]));
         used = 1; started = 1;
     }
@@ -1493,13 +1287,9 @@ int dd_endgame(const Problem *P, double **Xio, double **Zio, double *y, const Pa
     for (int k = 0; k < nb; k++) free(b[k].fr);
     free(prs); free(Af); free(Vf); free(Sf); free(LSf); free(fnew); free(gf);
     dsp_free(&SP);
-    if (ddtime) printf("   [dd endgame: %d assemblies; assembly: products %.2f, gather %.2f, LP blocks %.2f s; factorization %.2f s (blocked: panels %.2f, trailing updates %.2f)]\n", n_asm, g_dds_prod, g_dds_gath, g_dds_lp, g_ddf_fact, g_ddp_panel, g_ddp_syrk);
-    if (ddtime) printf("   [dd phases: residuals %.2f, Zi+chol %.2f, assembly %.2f, factor %.2f, rhs %.2f, predictor %.2f, steps %.2f, corrector %.2f s]\n", tph[0], tph[1], tph[2], tph[3], tph[4], tph[5], tph[6], tph[7]);
-    #undef DDPH
     for (int k = 0; k < nb; k++) { free(Xc[k]); free(Zc[k]); }
     free(Xc); free(Zc); free(yc);
     free(brest); free(b); free(M); free(rp); free(rhs); free(dy); free(yv);
-    free(QRF.G); free(QRF.D); free(QRF.Lq);
     free(a0); free(hv); free(qv); free(col);
     if (meas) improved = improved_d;
     return used && improved ? 1 : started ? 0 : -1;       /* 1: an improved point is returned; -1: no step could be taken */

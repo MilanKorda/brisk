@@ -101,10 +101,9 @@ static int cmp_kn(const void *a, const void *b) { const KN *x = a, *y = b; retur
 /* 23 October 2026: the refinement's sort by a least-significant-digit radix sort of the 64-bit keys (the bytes that
  * vary only): stable, and the nodes come in index order, so the order is that of qsort by (key, node) and the colourings
  * are the same; several times faster on tens of thousands of nodes (hamming_11_2, DIMACS, SDP: 58,369 nodes, the
- * sorts a quarter of the 33 s search). BRISK_SYMRADIX=0: qsort */
+ * sorts a quarter of the 33 s search) */
 static void kn_sort(KN *a, int n, KN *tmp) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_SYMRADIX"); on = e ? atoi(e) : 1; }
-    if (!on || n < 512 || !tmp) { qsort(a, n, sizeof(KN), cmp_kn); return; }
+    if (n < 512 || !tmp) { qsort(a, n, sizeof(KN), cmp_kn); return; }
     KN *src = a, *dst = tmp;
     for (int sh = 0; sh < 64; sh += 8) {
         int cnt[257]; memset(cnt, 0, sizeof cnt);
@@ -117,13 +116,9 @@ static void kn_sort(KN *a, int n, KN *tmp) {
     if (src != a) memcpy(a, src, sizeof(KN) * (size_t)n);
 }
 
-static int g_symrdbg = -1; static long g_symr_rounds = 0, g_symr_calls = 0; static double g_symr_changed = 0, g_symr_items = 0;   /* (experiment: BRISK_SYMRDBG=1) */
-static double g_symr_tgain = 0, g_symr_thash = 0, g_symr_tsort = 0;
-static void symr_report(void) { fprintf(stderr, "[symmetry refinement: %ld calls, %ld rounds, %.3g of %.3g vertex colours changed; gain tests %.3f s, hashing %.3f s, sorting %.3f s]\n", g_symr_calls, g_symr_rounds, g_symr_changed, g_symr_items, g_symr_tgain, g_symr_thash, g_symr_tsort); }
 /* refine col in place to a stable colouring (colours 0..K-1 ranked canonically); returns K */
 static int as_refine(ASearch *A, int *col) {
     const int N = A->N;
-    if (g_symrdbg < 0) { g_symrdbg = getenv("BRISK_SYMRDBG") != NULL; if (g_symrdbg) atexit(symr_report); }
     KN *kn = sx(sizeof(KN) * N), *kn2 = N >= 512 ? malloc(sizeof(KN) * N) : NULL;
     int K = 0;
     { uint64_t *tmp = sx(sizeof(uint64_t) * N); for (int u = 0; u < N; u++) tmp[u] = col[u]; qsort(tmp, N, sizeof(uint64_t), cmp_u64); for (int u = 0; u < N; u++) if (u == 0 || tmp[u] != tmp[u - 1]) K++; free(tmp); }
@@ -133,9 +128,8 @@ static int as_refine(ASearch *A, int *col) {
          * its classes rule out the gain asked for (automorphisms preserve the classes of every round) */
         /* 5.18: an item costs twice as much when the entry arrays (about 24 bytes an entry) do not fit in the last-level
          * cache (32 MB): G48_mb, whose dense row <J, X> = 0 has 4.5 million entries, ran at 7.5e7 items a second against
-         * the calibrated 1.25e8, and its 20 s budget took 33 s (69 s on a slower machine); BRISK_SYMMEM=0 off */
-        static int symmem = -1; if (symmem < 0) { const char *e = getenv("BRISK_SYMMEM"); symmem = e ? atoi(e) : 1; }
-        const double fmem = symmem && 24.0 * (double)A->ne > 32.0 * 1048576.0 ? 2.0 : 1.0;
+         * the calibrated 1.25e8, and its 20 s budget took 33 s (69 s on a slower machine) */
+        const double fmem = 24.0 * (double)A->ne > 32.0 * 1048576.0 ? 2.0 : 1.0;
         const double wround = fmem * (double)A->adjp[N] + N * (log2((double)N + 2.0) + 4.0);   /* the items hashed, the sort */
         /* (inside the search as well: a node's refinement on 3,000 indices of one class took 20 s on G48_mb and
          * four nodes 79 s against a budget of 20 s; a refinement cut short gives a coarser leaf, whose candidate
@@ -143,13 +137,10 @@ static int as_refine(ASearch *A, int *col) {
         if (brisk_stop_flag || (round > 0 && (A->work + wround > A->wmax || wtime() - A->t0 > A->tclock))) { A->budget_hit = 1; break; }
         /* 23 October 2026: the initial refinement's first round when it alone costs more than the whole budget: the
          * search could not start afterwards, so nothing it finds is lost (bf_40_28, SDP: 0.23 s against 0.05 s) */
-        if (round == 0 && A->work == 0 && A->nodes == 0 && wround > A->wmax && !(getenv("BRISK_SYMR0") && atoi(getenv("BRISK_SYMR0")) == 0)) { A->budget_hit = 1; break; }
-        { const double tg0 = g_symrdbg ? wtime() : 0;
-          const int ng_ = A->gain_check && round > 0 && !as_gain_possible(A, col);
-          if (g_symrdbg) g_symr_tgain += wtime() - tg0;
+        if (round == 0 && A->work == 0 && A->nodes == 0 && wround > A->wmax) { A->budget_hit = 1; break; }
+        { const int ng_ = A->gain_check && round > 0 && !as_gain_possible(A, col);
           if (ng_) { A->no_gain = 1; break; } }
         A->work += wround;
-        const double th0 = g_symrdbg ? wtime() : 0;
         /* per node: sorted list of item hashes */
         for (int u = 0; u < N; u++) {
             const int d0 = A->adjp[u], d1 = A->adjp[u + 1];
@@ -170,18 +161,14 @@ static int as_refine(ASearch *A, int *col) {
             kn[u].key = ((uint64_t)col[u] << 40) ^ (h64(acc) >> 24);   /* old colour first: refinement, not re-colouring */
             kn[u].node = u;
         }
-        const double ts0_ = g_symrdbg ? wtime() : 0; if (g_symrdbg) g_symr_thash += ts0_ - th0;
         kn_sort(kn, N, kn2);
-        if (g_symrdbg) g_symr_tsort += wtime() - ts0_;
         int K2 = 0;
         for (int q = 0; q < N; q++) { if (q > 0 && kn[q].key != kn[q - 1].key) K2++; A->ncol[kn[q].node] = K2; }
         K2++;
-        if (g_symrdbg) { long ch = 0; for (int u = 0; u < N; u++) ch += A->ncol[u] != col[u]; g_symr_rounds++; g_symr_changed += ch; g_symr_items += N; }
         memcpy(col, A->ncol, sizeof(int) * N);
         if (K2 == K) break;
         K = K2;
     }
-    if (g_symrdbg) g_symr_calls++;
     free(kn); free(kn2);
     return K;
 }
@@ -222,13 +209,12 @@ static void sp_print(void) { static const char *nm[8] = { "invariants", "target 
  * colouring the global refinement reaches (the same partition), numbered canonically in another way (a function of the
  * parent's colours and the hashes alone, so the same in every branch). The global refinement re-hashed all 25,000 nodes
  * and their entries in every round: a user's unsteady Navier-Stokes relaxation, SDP, 194 refinements of 1.24 rounds, 1.2 s.
- * BRISK_SYMINC=0: the global refinement */
+ */
 static int as_individualize_inc(ASearch *A, const int *col, const uint64_t *pkey, int v, int *out, uint64_t *key) {
     const int N = A->N;
     const double tsp0 = g_sp_on > 0 ? wtime() : 0;
     memcpy(out, col, sizeof(int) * (size_t)N);
     memcpy(key, pkey, sizeof(uint64_t) * (size_t)N);      /* (8 November 2026: the parent's hashes, each node's as_nhash) */
-    if (getenv("BRISK_SYMDCHK")) { static long nb2 = 0; for (int u = 0; u < N && nb2 < 10; u++) if (as_nhash(A, col, u) != pkey[u]) { nb2++; fprintf(stderr, "[SYMDCHK entry (rs %ld, v %d): node %d's parent hash wrong]\n", A->rs, v, u); } }
     int K = 0; for (int u = 0; u < N; u++) if (out[u] + 1 > K) K = out[u] + 1;
     /* the classes as segments of lab (a counting sort by colour); start and size per colour; room for N colours */
     int *start = sx(sizeof(int) * ((size_t)N + 1)), *size = calloc((size_t)N + 1, sizeof(int)), *lab = sx(sizeof(int) * (size_t)N), *pos = sx(sizeof(int) * (size_t)N);
@@ -259,14 +245,13 @@ static int as_individualize_inc(ASearch *A, const int *col, const uint64_t *pkey
          * the colours before and after (an end that changed in the last round has its colour before in prevc). The
          * hashes are those as_nhash gives, so the classes and their colours are the same; the work is that of the
          * changed nodes' entries, not of every entry of every node next to them (a constraint of thousands of entries
-         * re-hashed whole whenever one of its indices changed colour). BRISK_SYMDELTA=0: the nodes re-hashed whole */
-        static int sdelta = -1; if (sdelta < 0) { const char *e = getenv("BRISK_SYMDELTA"); sdelta = !(e && atoi(e) == 0); }
+         * re-hashed whole whenever one of its indices changed colour) */
 #define AS_OLDC(y) ((uint64_t)(A->isch[y] == rs ? A->prevc[y] : out[y]))
         for (int k = 0; k < nchg; k++) {
             const int w = chg[k];
             for (int q = A->adjp[w]; q < A->adjp[w + 1]; q++) {
                 const int e = A->adj[q], ends[3] = { A->ea[e], A->eb[e], A->ec[e] };
-                if (sdelta) {
+                {
                     if (A->emk[e] == rs) continue;
                     A->emk[e] = rs;
                     const int a = ends[0], b = ends[1], c = ends[2];
@@ -278,17 +263,12 @@ static int as_individualize_inc(ASearch *A, const int *col, const uint64_t *pkey
                         if (mark[x] != stamp) { mark[x] = stamp; aff[naff++] = x; }
                         wk += 2;     /* (two terms: the work unit is one term of a hash, as in the re-hashing it replaces) */
                     }
-                } else
-                    for (int t = 0; t < 3; t++) { const int x = ends[t]; if (x < 0 || mark[x] == stamp) continue; mark[x] = stamp; aff[naff++] = x; }
+                }
             }
             wk += A->adjp[w + 1] - A->adjp[w];
         }
 #undef AS_OLDC
-        if (sdelta && getenv("BRISK_SYMDCHK")) {    /* (debug: the updated hashes against as_nhash) */
-            static long nbad = 0;
-            for (int k = 0; k < naff; k++) { const int x = aff[k]; const uint64_t h = as_nhash(A, out, x); if (h != key[x] && nbad < 20) { nbad++; fprintf(stderr, "[SYMDCHK round %ld: node %d (NI %d) hash differs; changed %d, deg %d]\n", rs, x, A->NI, nchg, A->adjp[x + 1] - A->adjp[x]); } }
-        }
-        for (int k = 0; k < naff; k++) { const int x = aff[k]; if (!sdelta) { key[x] = as_nhash(A, out, x); wk += A->adjp[x + 1] - A->adjp[x]; } if (cmark[out[x]] != stamp) { cmark[out[x]] = stamp; tcls[nt++] = out[x]; } }
+        for (int k = 0; k < naff; k++) { const int x = aff[k]; if (cmark[out[x]] != stamp) { cmark[out[x]] = stamp; tcls[nt++] = out[x]; } }
         /* the touched classes in colour order (a canonical order for the new colours) */
         qsort(tcls, (size_t)nt, sizeof(int), cmp_int_asc);
         /* each touched class's unaffected representative and its hash, under the round's colours (before any split) */
@@ -296,7 +276,7 @@ static int as_individualize_inc(ASearch *A, const int *col, const uint64_t *pkey
             const int c = tcls[ti], s0 = start[c], n0 = size[c];
             trep[ti] = -1;
             for (int p2 = s0; p2 < s0 + n0; p2++) if (mark[lab[p2]] != stamp) { trep[ti] = lab[p2]; break; }
-            if (trep[ti] >= 0) { if (sdelta) tkey[ti] = key[trep[ti]]; else { tkey[ti] = as_nhash(A, out, trep[ti]); wk += A->adjp[trep[ti] + 1] - A->adjp[trep[ti]]; } }
+            if (trep[ti] >= 0) { tkey[ti] = key[trep[ti]]; }
         }
         nchg = 0;
         for (int ti = 0; ti < nt; ti++) {
@@ -345,11 +325,7 @@ static int as_individualize_inc(ASearch *A, const int *col, const uint64_t *pkey
     return K;
 }
 static int as_individualize(ASearch *A, const int *col, const uint64_t *pkey, int v, int *out, uint64_t *key) {
-    static int inc = -1; if (inc < 0) { const char *e = getenv("BRISK_SYMINC"); inc = !(e && atoi(e) == 0); }
-    if (inc) return as_individualize_inc(A, col, pkey, v, out, key);
-    const int N = A->N;
-    for (int u = 0; u < N; u++) out[u] = 2 * col[u] + (col[u] == col[v] && u != v ? 1 : 0);
-    return as_refine(A, out);
+    return as_individualize_inc(A, col, pkey, v, out, key);
 }
 /* target cell: the smallest non-singleton cell among the index nodes, ties by the colour
  * (a canonical choice: colours are canonical ranks, so the same cell is chosen in every
@@ -366,7 +342,7 @@ static int as_target(const ASearch *A, const int *col, int *cell) {
     return n;
 }
 static uint64_t as_cert(const ASearch *A, const int *col) {
-    ((ASearch *)A)->work += (24.0 * (double)A->ne > 32.0 * 1048576.0 && !(getenv("BRISK_SYMMEM") && atoi(getenv("BRISK_SYMMEM")) == 0) ? 4.0 : 2.0) * (double)A->ne_act;
+    ((ASearch *)A)->work += (24.0 * (double)A->ne > 32.0 * 1048576.0 ? 4.0 : 2.0) * (double)A->ne_act;
     uint64_t *hk = sx(sizeof(uint64_t) * A->ne);
     for (size_t e = 0; e < A->ne; e++) {
         if (A->skip && A->skip[e]) { hk[e] = 0; continue; }     /* the same for every leaf (see sym_auto) */
@@ -703,9 +679,8 @@ static void as_dfs(ASearch *A, const int *col, const uint64_t *key, int depth, c
             /* 4 November 2026: the reference descent ends at a leaf, where every index has a colour of its own; a descent
              * that cannot get there within the node cap finds nothing (a user's unsteady Navier-Stokes relaxation, SDP: 501
              * nodes in 4.6 s, no leaf). From its 32nd node on, it stops when the indices it still has to separate exceed
-             * twice what its rate so far separates in the nodes left. BRISK_SYMDESC=0: off */
-            static int dstop = -1; if (dstop < 0) { const char *e = getenv("BRISK_SYMDESC"); dstop = !(e && atoi(e) == 0); }
-            int *seenc = dstop ? calloc((size_t)A->N + 1, sizeof(int)) : NULL; int stamp = 0, c0 = -1, t0n = 0;
+             * twice what its rate so far separates in the nodes left */
+            int *seenc = brisk_try_calloc((size_t)A->N + 1, sizeof(int)); int stamp = 0, c0 = -1, t0n = 0;
             for (;;) { int k; SP_T(1, k = as_target(A, cur, cc)); if (k == 0) break; if (A->nodes > A->maxnodes || as_out(A)) { A->nodes = A->maxnodes + 1; break; }
                 if (seenc) {
                     int cells = 0; stamp++;
@@ -744,7 +719,7 @@ static void as_dfs(ASearch *A, const int *col, const uint64_t *key, int depth, c
 static double sym_cost_gain(const Problem *P, int m, int mr, double c0, double c1) {
     int nsdp = 0;
     for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) nsdp++;
-    if (nsdp > 4 || m > 20000 || mr <= 0 || getenv("BRISK_NOSYMCOST")) return 0.0;
+    if (nsdp > 4 || m > 20000 || mr <= 0) return 0.0;
     const double t0 = (double)m * m * m / 3.0 + 30.0 * c0, t1 = (double)mr * mr * mr / 3.0 + 30.0 * c1;
     return t0 / fmax(t1, 1.0);
 }
@@ -785,8 +760,7 @@ static int sym_pretest_classes(const uint64_t *v, int n, uint64_t *w) {
     return c;
 }
 static int sym_pretest_no_gain(const Problem *P, const int *off, int NI, double symmin) {
-    static int on = -1; if (on < 0) { const char *e = getenv("BRISK_SYMPRE"); on = e ? atoi(e) : 1; }
-    if (!on || !(symmin > 1)) return 0;
+    if (!(symmin > 1)) return 0;
     const int m = P->m, nb = P->nblk;
     if (m <= 0) return 0;
     uint64_t *ch = calloc((size_t)m, sizeof(uint64_t)), *ih = calloc((size_t)NI + 1, sizeof(uint64_t));
@@ -794,15 +768,14 @@ static int sym_pretest_no_gain(const Problem *P, const int *off, int NI, double 
     uint64_t *w = sx(sizeof(uint64_t) * ((size_t)(m > NI ? m : NI) + 1));
     /* (9 November 2026) the passes over the entries on the threads: every class hash is a sum modulo 2^64, independent of
      * the order, so each thread sums into its own copy and the copies are added: the same bits at any thread count. A
-     * D-optimal design (SDP with SOCP, 18.8 million entries): the pretest 0.88 s on one thread. BRISK_SYMPREPAR=0: serial */
-    static int ppar = -1; if (ppar < 0) { const char *e = getenv("BRISK_SYMPREPAR"); ppar = !(e && atoi(e) == 0); }
+     * D-optimal design (SDP with SOCP, 18.8 million entries): the pretest 0.88 s on one thread */
     size_t nitem = 0, nent = 0;
     for (int k = 0; k < nb; k++) { nitem += (size_t)P->blk[k].ncon + 1; for (int t = 0; t < P->blk[k].ncon; t++) nent += (size_t)P->blk[k].A[t].nnz; }
     int *itk = sx(sizeof(int) * (nitem + 1)), *itt = sx(sizeof(int) * (nitem + 1));
     { size_t a = 0; for (int k = 0; k < nb; k++) for (int t = -1; t < P->blk[k].ncon; t++) { itk[a] = k; itt[a] = t; a++; } }
     int nthr = 1;
 #ifdef _OPENMP
-    if (ppar && nent >= 1000000) nthr = omp_get_max_threads();
+    if (nent >= 1000000) nthr = omp_get_max_threads();
 #endif
     if (nthr < 1) nthr = 1;
     uint64_t *cacc = nthr > 1 ? calloc((size_t)m * nthr, sizeof(uint64_t)) : NULL, *iacc = nthr > 1 ? calloc(((size_t)NI + 1) * nthr, sizeof(uint64_t)) : NULL;
@@ -875,22 +848,8 @@ static int sym_pretest_no_gain(const Problem *P, const int *off, int NI, double 
     free(ch); free(ih); free(ch2); free(ih2); free(w); free(itk); free(itt); free(cacc); free(iacc);
     return no_gain;
 }
-double g_sym_est_div = 1.0;   /* 4 November 2026 (ISSUES 759): the facial reduction's cost ratio, measured on a copy (main.c) */
-/* 4 November 2026 (ISSUES 759): the search's budget is a share of the expected solve of the problem at hand; when the
- * facial reduction that follows makes that problem much smaller, it is a share of a solve that will not happen (a user's
- * moment relaxations, SDP: 4.6 s of a 5.7 s run in a search on |data| that found nothing, its budget from an estimate of
- * 516 s, while the reduction cut the cost 2,800 times and the solve took 0.5 s). main.c sets g_sym_fr_div, which runs the
- * reduction on a copy and returns its cost ratio (1: none); it is called once per run, only when a search is about to
- * start (past the gain bound) with a budget of half a second or more, and the budget is then the one the estimate divided
- * by that ratio gives (on the large frame relaxations the copy costs 0.8-1.9 s where the search, skipped by the gain
- * bound, costs 0.02 s). g_sym_est_now: the estimate the running search's budget came from */
-double (*g_sym_fr_div)(void) = NULL;
-static double g_sym_est_now = 0, g_sym_symtime = 0, g_sym_tleft = 0;
-static double sym_budget_of(double est) {
-    double tb = fmin(fmax(g_sym_symtime, fmin(900.0, 0.01 * est)), fmax(0.05, 0.15 * est));
-    if (g_sym_tleft > 0) tb = fmin(tb, fmax(0.05, 0.1 * g_sym_tleft));
-    return tb;
-}
+/* (4 November 2026, ISSUES 759: the search's budget cut by the facial reduction's cost ratio measured on a copy; off since 8
+ * November, the search stops on its work budget alone; removed in the code audit of 18 November 2026) */
 /* seed (nseed generators, NI each, with their constraint maps seedcp, m + 1 each): automorphisms already known, which
  * prune the search from its start; only the generators found beyond them are returned */
 static int *sym_auto(const Problem *P, const int *off, int NI, int nsdp, const SEnt *E, size_t ne, int *ngen_out, int **gcps_out, int verbose, double tmax, long maxnodes, double symmin, int absval,
@@ -915,14 +874,14 @@ static int *sym_auto(const Problem *P, const int *off, int NI, int nsdp, const S
      * theta problems' objective, J without the graph's edges and the diagonal (hamming_11_2, DIMACS, SDP: S holds the
      * 56,320 edges where the matrix had 2.1 million entries, which were 96 % of every round's work), the dense rows
      * <J, X> = 0 (G48_mb: 4.5 million entries, S empty). Applied when the matrix holds at least a quarter of the block's
-     * pairs and S at most half as many entries as the matrix. BRISK_SYMCONST=0: off */
+     * pairs and S at most half as many entries as the matrix */
     int *kof = NULL, *kc = NULL; double *ka = NULL, *kbt = NULL, *cal = NULL, *cbt = NULL; char *cconst = NULL;
     size_t ns = 0, nscap = 0; int *sa_ = NULL, *sb_ = NULL, *sc_ = NULL; double *sv_ = NULL;
     #define SPUSH(a_, b_, c_, v_) do { if (ns == nscap) { nscap = nscap ? 2 * nscap : 4096; sa_ = realloc(sa_, sizeof(int) * nscap); sb_ = realloc(sb_, sizeof(int) * nscap); sc_ = realloc(sc_, sizeof(int) * nscap); sv_ = realloc(sv_, sizeof(double) * nscap); \
                                     if (!sa_ || !sb_ || !sc_ || !sv_) { fprintf(stderr, "brisk: out of memory (symmetry search)\n"); exit(1); } } \
                                     sa_[ns] = (a_); sb_[ns] = (b_); sc_[ns] = (c_); sv_[ns] = (v_); ns++; } while (0)
-    {   const char *e = getenv("BRISK_SYMCONST");
-        if (!e || atoi(e) != 0) {
+    {
+        {
             kof = sx(sizeof(int) * (NI + 1));
             for (int k = 0; k < nb; k++) for (int i = off[k]; i < off[k + 1]; i++) kof[i] = k;
             /* the entries by owner (constraint c, or m for C); E is sorted by (i, j), so each owner's list is too */
@@ -1061,43 +1020,14 @@ static int *sym_auto(const Problem *P, const int *off, int NI, int nsdp, const S
         for (int u = 0; u < NI; u++) { const int x = uf_find(A.ufp, u), y = uf_find(A.ufp, seed[(size_t)s2 * NI + u]); if (x != y) A.ufp[x] = y; }
     }
     A.ngen = nseed;
-    { const char *e = getenv("BRISK_SYMMCKAY"); if (!e || atoi(e) != 0) A.finv = calloc((size_t)NI + 2, sizeof(uint64_t)); }   /* 0: the search as before */
+    A.finv = brisk_try_calloc((size_t)NI + 2, sizeof(uint64_t));
     /* 8 November 2026: the arrays of the hash updates (as_individualize_inc) and the root's hashes */
     A.emk = calloc(A.ne + 1, sizeof(long)); A.isch = calloc((size_t)A.N + 1, sizeof(long)); A.prevc = sx(sizeof(int) * ((size_t)A.N + 1)); A.rs = 0;
     uint64_t *rkey = NULL;
     if (ncls < NI) { rkey = sx(sizeof(uint64_t) * ((size_t)A.N + 1)); for (int u = 0; u < A.N; u++) rkey[u] = as_nhash(&A, col, u); }
     if (ncls < NI) {
         int *path = sx(sizeof(int) * (NI + 1));
-        /* (ISSUES 759: above) a search with a budget over half a second first runs within half a second; one that is still
-         * running then measures the facial reduction on a copy (once per run) and goes on within the budget of the reduced
-         * estimate: from the root again, the generators it found kept (they prune the orbits). A search that ends within
-         * the slice never pays for the copy (equalG11, SDP: 0.42 s, four generators; the copy would cost 0.36 s) */
-        const double slice = 0.5;
-        const int sliced = g_sym_fr_div && g_sym_est_now > 0 && A.tmax > slice && g_sym_est_div == 0;
-        const double wmax0 = A.wmax, tclock0 = A.tclock;
-        if (sliced) { A.wmax = fmin(wmax0, A.work + slice * SYM_WORK_RATE); A.tclock = fmin(tclock0, wtime() - A.t0 + 2.0 * slice + 0.5); }
         as_dfs(&A, col, rkey, 0, P->b, E, ne, cnt, path, 1);
-        /* (5 November 2026) a refinement the slice's work cap cut short (budget_hit, set before a round that would pass
-         * the cap) is an exhausted slice as well: as_out alone missed it, and the search ended without its generator
-         * (shmup5, Mittelmann, SDP: order 2 lost, 157.8 -> 365.2 s) */
-        if (sliced && (as_out(&A) || A.budget_hit) && !brisk_stop_flag) {   /* (a budget stop in the first descent also sets the node count to the cap: as_out tells them apart) */
-            g_sym_est_div = g_sym_fr_div();
-            double tb = A.tmax;
-            if (g_sym_est_div > 1) {
-                const double er = g_sym_est_now / g_sym_est_div;
-                tb = er < 0.2 && symmin > 1 ? 0 : fmin(A.tmax, sym_budget_of(er));
-                if (verbose > 0) printf("   symmetry search: %s (the expected solve after the facial reduction %.2f s)\n", tb > slice ? "budget lowered" : "stopped", er);
-            }
-            if (tb > slice) {
-                A.wmax = fmin(wmax0, tb * SYM_WORK_RATE); A.tclock = fmin(tclock0, 2.0 * tb + 0.5); A.nodes = 0;
-                /* (5 November 2026) the first path's invariants of the sliced pass are cleared: a refinement the slice cut
-                 * short left them wrong, and they pruned the true leaf (shmup5, Mittelmann, SDP: the generator of order 2
-                 * lost, 157.8 -> 365.2 s) */
-                if (A.finv) memset(A.finv, 0, sizeof(uint64_t) * ((size_t)NI + 2));
-                A.unwind = 0; A.budget_hit = 0;
-                as_dfs(&A, col, rkey, 0, P->b, E, ne, cnt, path, 1);
-            }
-        } else if (sliced) { A.wmax = wmax0; A.tclock = tclock0; }
         free(path);
     }
     free(rkey); free(A.emk); free(A.isch); free(A.prevc); A.emk = A.isch = NULL; A.prevc = NULL;
@@ -1105,7 +1035,6 @@ static int *sym_auto(const Problem *P, const int *off, int NI, int nsdp, const S
     if (verbose > 0) printf("   symmetry search: %ld nodes, %d generator(s), %d index orbits, %.2fs\n", A.nodes, A.ngen, norb, wtime() - A.t0);
     if (verbose > 1 && A.finv) printf("   [symmetry search: %ld nodes pruned by their invariant]\n", A.pruned);
     free(A.finv);
-    if (getenv("BRISK_SYMWORKDBG")) printf("   [symmetry search: work %.3e units in %.3f s: %.3e units/s; budget %.3e]\n", A.work, wtime() - A.t0, A.work / fmax(wtime() - A.t0, 1e-9), A.wmax);
     g_sym_work_s = A.work / SYM_WORK_RATE;
     g_sym_budget_hit = A.work > A.wmax || A.budget_hit || wtime() - A.t0 > A.tclock;
     if (nseed > 0) {      /* the seeds are the caller's already */
@@ -1121,44 +1050,10 @@ static int *sym_auto(const Problem *P, const int *off, int NI, int nsdp, const S
 }
 
 
-/* ---- would a reduction take the chordal decomposition away? ------------------------------
- * The moment form of the chordal conversion handles one large sparse block; a reduction that
- * leaves two or more blocks of at least chordal_minn indices, cut from sparse blocks (pattern
- * density at most chordal_density), is not applied in automatic mode (AC-OPF case300: the
- * sign split 739 -> 139 + 600 lost the conversion, 0.9 -> 28 s). */
-static void sym_block_density(const Problem *P, double *dens) {
-    for (int k = 0; k < P->nblk; k++) {
-        const Block *B = &P->blk[k]; dens[k] = 1.0;
-        if (B->type != BLK_SDP || B->n < 2) continue;
-        size_t ne = B->C.nnz; for (int t = 0; t < B->ncon; t++) ne += B->A[t].nnz;
-        uint64_t *key = sx(sizeof(uint64_t) * (ne + 1)); size_t q0 = 0;
-        for (int t = -1; t < B->ncon; t++) { const SpSym *A = t < 0 ? &B->C : &B->A[t];
-            for (int q = 0; q < A->nnz; q++) { int i = A->row[q], j = A->col[q]; if (i > j) { const int tt = i; i = j; j = tt; } key[q0++] = ((uint64_t)i << 32) | (uint64_t)j; } }
-        qsort(key, q0, sizeof(uint64_t), cmp_u64);
-        size_t nd = 0; for (size_t q = 0; q < q0; q++) if (q == 0 || key[q] != key[q - 1]) nd++;
-        dens[k] = (double)nd / ((double)B->n * (B->n + 1) / 2);
-        free(key);
-    }
-}
+/* (4.34: the test whether a reduction would take the chordal decomposition away, the 4.33 rule kept for comparisons
+ * and off by default since then, removed in the code audit of 18 November 2026: the moment form takes any number of
+ * blocks, ISSUES 1) */
 /* nred reduced SDP blocks of sizes nr[] cut from the original blocks parent[] */
-static int sym_chordal_conflict(const Problem *P, int nred, const int *nr, const int *parent, int minn, double maxdens) {
-    /* 4.34: the moment form takes any number of blocks (ISSUES 1 closed): no conflict unless
-     * asked for (BRISK_SYMCONF, the 4.33 rule, kept for comparisons) */
-    if (!getenv("BRISK_SYMCONF")) return 0;
-    /* the moment form takes one block of at least minn indices (sparse) with every other SDP
-     * block of at most 64 indices: a conflict is losing that shape */
-    const int maxsmall = 64;
-    double *dens = sx(sizeof(double) * (P->nblk + 1));
-    sym_block_density(P, dens);
-    int big0 = 0, other0 = 0;
-    for (int k = 0; k < P->nblk; k++) { if (P->blk[k].type != BLK_SDP) continue; if (P->blk[k].n >= minn && dens[k] <= maxdens) big0++; else if (P->blk[k].n > maxsmall) other0++; }
-    const int orig_mom = big0 == 1 && other0 == 0;
-    int big1 = 0, other1 = 0, any1 = 0;
-    for (int r = 0; r < nred; r++) { if (nr[r] >= minn) any1 = 1; if (nr[r] >= minn && dens[parent[r]] <= maxdens) big1++; else if (nr[r] > maxsmall) other1++; }
-    const int red_mom = big1 == 1 && other1 == 0;
-    free(dens);
-    return orig_mom && any1 && !red_mom;
-}
 
 /* ---- 4.33: symmetry-adapted basis (block diagonalisation) ------------------------------
  * An invariant X (P_g X P_g' = X for all g) lies in the commutant of the permutation
@@ -1246,10 +1141,9 @@ static const char *bd_block(int k, int n, int nh, int **hg, signed char **hs, BD
     { double wq; int info, nn = maxs > 1 ? maxs : 1; BL(dsyev_)("V", "U", &nn, M, &nn, lam, &wq, &lwork, &info); lwork = (int)wq + 1; work = sx(sizeof(double) * lwork); }
     /* 23 October 2026: orbits of 256 indices or more by divide and conquer (dsyevd), several times faster with the
      * vectors (hamming_11_2, DIMACS, SDP: an orbit of 2,048, about 5 s by dsyev); the smaller ones as before.
-     * BRISK_SYMEVD=0: dsyev always */
-    static int evd = -1; if (evd < 0) { const char *e = getenv("BRISK_SYMEVD"); evd = e ? atoi(e) : 1; }
+ */
     int lworkd = 0, liworkd = 0; double *workd = NULL; int *iworkd = NULL;
-    if (evd && maxs >= 256) {
+    if (maxs >= 256) {
         double wq; int iq, info, nn = maxs, m1 = -1;
         BL(dsyevd_)("V", "U", &nn, M, &nn, lam, &wq, &m1, &iq, &m1, &info);
         lworkd = (int)wq + 1; liworkd = iq + 1; workd = sx(sizeof(double) * lworkd); iworkd = sx(sizeof(int) * liworkd);
@@ -1276,7 +1170,7 @@ static const char *bd_block(int k, int n, int nh, int **hg, signed char **hs, BD
         size_t r = 0;
         for (size_t p = 0; p < ss; p++) if (par2[p] == (int)p && z2[p] != 2) r++;
         /* 22 October 2026: a block that is one orbit may be multiplicity-free (below); the limit is then not needed */
-        const int mfree = norb == 1 && nh > 0 && !getenv("BRISK_SYMMFREE0");
+        const int mfree = norb == 1 && nh > 0;
         if (!mfree && (size_t)s > (size_t)SYM_BDMAXD * r) { why = "an irreducible representation is too large"; break; }
         int attempt, ok = 0;
         const int ncp0 = *ncp, ntype0 = ntype;
@@ -1656,7 +1550,7 @@ static int sym_blockdiag(const Problem *P, PSSym *S, const int *cls, const int *
             why = bd_block(k, n, nh, hg, hs, &cp, &ncp, &cpcap, &nbt[k], &bdt[k], verbose);
             /* 13 November 2026: refused for a large irreducible: several orbits, each multiplicity-free (bd_block_mfm) */
             int signed_ = 0; for (int t = 0; t < nh; t++) if (hs[t]) signed_ = 1;
-            if (why && strcmp(why, "an irreducible representation is too large") == 0 && !getenv("BRISK_SYMMFM0") && !(signed_ && getenv("BRISK_SYMMFMSIGN0"))) {
+            if (why && strcmp(why, "an irreducible representation is too large") == 0) {
                 for (int q = ncpb; q < ncp; q++) { free(cp[q].U); free(cp[q].idx); }
                 ncp = ncpb;
                 const char *w2 = bd_block_mfm(k, n, nh, hg, signed_ ? hs : NULL, &cp, &ncp, &cpcap, &nbt[k], &bdt[k], verbose);
@@ -1680,11 +1574,10 @@ static int sym_blockdiag(const Problem *P, PSSym *S, const int *cls, const int *
          * clique relaxations' slacks and free variables, whose duplicate columns made the free variables' saddle
          * matrix singular, ISSUES 231 and 233). On invariant points x_i = x_g(i): one variable t per orbit, x_i = t on
          * the orbit, its column and cost the sums over the orbit; the postsolve copies t back. Not when an orbit
-         * leaves its LP block or a generator changes the sign of an LP variable (BRISK_SYMLP=0: never) */
+         * leaves its LP block or a generator changes the sign of an LP variable */
         int *lpos = NULL, *lpn = NULL;
         {
-            static int lpon = -1; if (lpon < 0) { const char *e = getenv("BRISK_SYMLP"); lpon = !(e && atoi(e) == 0); }
-            int ok = lpon;
+            int ok = 1;
             int *upar = sx(sizeof(int) * (NI + 1)); for (int u = 0; u < NI; u++) upar[u] = u;
             for (int s = 0; s < ngen && ok; s++) for (int k = 0; k < nb && ok; k++) {
                 if (P->blk[k].type != BLK_LP) continue;
@@ -1761,7 +1654,7 @@ static int sym_blockdiag(const Problem *P, PSSym *S, const int *cls, const int *
          * it is appended: the unmerged list of the signed d = 5 reduction does not fit in memory */
         size_t nt = 0, ct = 1024;
         int *tc = sx(sizeof(int) * ct), *tb = sx(sizeof(int) * ct), *ti = sx(sizeof(int) * ct), *tj = sx(sizeof(int) * ct); double *tv = sx(sizeof(double) * ct);
-        const double droptol = getenv("BRISK_SYMDROP") ? atof(getenv("BRISK_SYMDROP")) : 1e-13;
+        const double droptol = 1e-13;   /* entries below this times the class's largest are dropped */
         size_t nl_ = 0, cl_ = 1024; STrip *L_ = sx(sizeof(STrip) * cl_);
         double *lpacc = calloc((size_t)nlp1 + 1, sizeof(double));   /* 22 October 2026: the 1 x 1 pieces of the class being built */
         #define EMIT(c_, b_, i_, j_, v_) do { if (nl_ == cl_) { cl_ *= 2; L_ = realloc(L_, sizeof(STrip) * cl_); if (!L_) { fprintf(stderr, "brisk: out of memory (symmetry reduction)\n"); exit(1); } } \
@@ -1782,7 +1675,6 @@ static int sym_blockdiag(const Problem *P, PSSym *S, const int *cls, const int *
         { int *fill = sx(sizeof(int) * ((size_t)S->mr + 1)); memcpy(fill, mst, sizeof(int) * S->mr);
           for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; if (B->type != BLK_LP && brep[k] != k) continue; for (int t = 0; t < B->ncon; t++) { const int c = cls[B->con[t]]; if (c >= 0) { mk_[fill[c]] = k; mt_[fill[c]] = t; fill[c]++; } } }
           free(fill); }
-        static int bdblas = -1; if (bdblas < 0) { const char *e = getenv("BRISK_SYMBDBLAS"); bdblas = e ? atoi(e) : 1; }
         double **Uall = calloc((size_t)nb + 1, sizeof(double *)); int *Ucols = calloc((size_t)nb + 1, sizeof(int)), *qoff = calloc((size_t)ncp + 1, sizeof(int));
         for (int c = -1; c < S->mr; c++) {
             const int w0 = c < 0 ? 0 : mst[c], w1 = c < 0 ? nb : mst[c + 1];
@@ -1798,8 +1690,8 @@ static int sym_blockdiag(const Problem *P, PSSym *S, const int *cls, const int *
                  * A_ab sum_i U[a,i] U[b,i]: for a dense A, n^2 entries times the copies' dimensions in scalar code
                  * (hamming_11_2, DIMACS, SDP: the objective's 2.1 million entries, 14.7 s). Here Y = A U for all the
                  * block's copies by one product, and each pair's trace from Y: the same values up to the order of the
-                 * sums. BRISK_SYMBDBLAS=0: the entry loop */
-                if (!islp && bdblas && B->n >= 64 && 2.0 * (double)A->nnz >= 0.25 * (double)B->n * (B->n + 1) && 24.0 * (double)B->n * B->n <= 1e9) {
+                 * sums */
+                if (!islp && B->n >= 64 && 2.0 * (double)A->nnz >= 0.25 * (double)B->n * (B->n + 1) && 24.0 * (double)B->n * B->n <= 1e9) {
                     const int nk = B->n;
                     if (!Uall[k]) {
                         int nc_ = 0;
@@ -1898,7 +1790,7 @@ static size_t sym_merge_trips(size_t nt, int *tc, int *tb, int *ti, int *tj, dou
 double g_sym_est_cap = 0;
 double g_sym_time_left = 0;   /* 22 October 2026: the time left under -timelimit when the search starts (0: no limit; main.c) */
 int g_sym_cap_bound = 0;      /* the last search stopped on the capped budget without a generator */
-PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, long symnodes, int symbd, double symmin, int chordal_minn, double chordal_density, int symsigned) {
+PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, long symnodes, int symbd, double symmin, int symsigned) {
     const int m = P->m, nb = P->nblk;
     const int auto_mode = !strcmp(fname, "auto");
     /* global SDP indices */
@@ -1944,25 +1836,23 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
         for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) sp += (double)P->blk[k].ncon * P->blk[k].ncon;
         if (pow(sp, 1.5) < est) est = pow(sp, 1.5);     /* a sparse Schur complement (many small blocks) factors for about nnz^1.5 */
         /* 5.18: ... or for what its symbolic analysis says, when that is less (a chain of blocks fills linearly;
-         * BRISK_SYMEST=0: the nnz^1.5 estimate alone). 4 November 2026 (a user's Navier-Stokes moment relaxations, SDP,
+         * the nnz^1.5 estimate before). 4 November 2026 (a user's Navier-Stokes moment relaxations, SDP,
          * ISSUES 755): the analysis can only lower the budget, and costs about 1.5e-7 s per entry of the Schur pattern
          * (5 s on 2.8e7 entries, where it did not lower the estimate and the searches ended in 0.02 s and 1.9 s). When it
          * would cost more than a tenth of the budget the cheap estimate gives, it is deferred: the first search runs within
          * a budget no larger than the analysis's own cost, and only a search that runs into it pays for the analysis and
-         * runs again with the budget it gives. BRISK_SYMLAZY=0: the analysis always first, as before */
-        static int se = -1; if (se < 0) { const char *e = getenv("BRISK_SYMEST"); se = e ? atoi(e) : 1; }
-        static int slazy = -1; if (slazy < 0) { const char *e = getenv("BRISK_SYMLAZY"); slazy = !(e && atoi(e) == 0); }
+         * runs again with the budget it gives */
         extern double schur_sparse_cost(const Problem *P, double cap);
         const double est_cheap0 = est, an_cost = 1.5e-7 * sp;   /* (the analysis's expected seconds) */
         int an_deferred = 0;
-        if (se && m >= 200) {
+        if (m >= 200) {
             /* (the budget the cheap estimate gives, computed as below) */
             double e0 = est_cheap0;
             for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) e0 += 20.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n + 4e5;
             e0 /= 1e9;
             const double tb0 = fmin(fmax(symtime, fmin(900.0, 0.01 * e0)), fmax(0.05, 0.15 * e0));
-            if (slazy && e0 >= 0.2 && an_cost > 0.1 * tb0) an_deferred = 1;
-            else if (slazy && e0 < 0.2 && an_cost > 0.1 * tb0) { }   /* (4 November 2026: the analysis can only lower an estimate that already skips the search) */
+            if (e0 >= 0.2 && an_cost > 0.1 * tb0) an_deferred = 1;
+            else if (e0 < 0.2 && an_cost > 0.1 * tb0) { }   /* (4 November 2026: the analysis can only lower an estimate that already skips the search) */
             else {
                 const double c = schur_sparse_cost(P, est);
                 if (c > 0 && c < est) est = c;
@@ -1972,7 +1862,7 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
         /* 5.18: and a fixed cost per semidefinite block (the step lengths, factorizations and
          * products of a small block cost about 30 us an iteration whatever its flops: 998 blocks of
          * 10 spend 0.4 s of a 1.0 s solve there), in the units above */
-        if (getenv("BRISK_SYMEST") == NULL || atoi(getenv("BRISK_SYMEST")) != 0) { int nbs = 0; for (int k = 0; k < nb; k++) nbs += P->blk[k].type == BLK_SDP; est += 4e5 * nbs; }
+        { int nbs = 0; for (int k = 0; k < nb; k++) nbs += P->blk[k].type == BLK_SDP; est += 4e5 * nbs; }
         est /= 1e9;
         const double est_full = est;
         if (g_sym_est_cap > 0 && est > g_sym_est_cap) est = g_sym_est_cap;   /* 5.7: the matrix-free method was asked for (main.c) */
@@ -1989,7 +1879,6 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
             tb = an_cost;
         } else an_deferred = 0;
         if (!an_deferred && verbose > 0) printf("   symmetry search: time budget %.2f s (expected solve ~%.1f s)\n", tb, est);
-        g_sym_symtime = symtime; g_sym_tleft = g_sym_time_left; g_sym_est_now = est;
         int *ga = sym_auto(P, off, NI, nsdp, E, ne, &na, &gc, verbose, tb, symnodes, auto_mode ? symmin : 0.0, 0, NULL, NULL, 0);
         if (an_deferred && g_sym_budget_hit) {
             /* the search ran into the analysis's cost: the analysis, the budget it gives, and the search again with it */
@@ -1997,7 +1886,7 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
             const double c = schur_sparse_cost(P, e2);
             if (c > 0 && c < e2) e2 = c;
             for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) e2 += 20.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
-            if (getenv("BRISK_SYMEST") == NULL || atoi(getenv("BRISK_SYMEST")) != 0) { int nbs = 0; for (int k = 0; k < nb; k++) nbs += P->blk[k].type == BLK_SDP; e2 += 4e5 * nbs; }
+            { int nbs = 0; for (int k = 0; k < nb; k++) nbs += P->blk[k].type == BLK_SDP; e2 += 4e5 * nbs; }
             e2 /= 1e9;
             if (g_sym_est_cap > 0 && e2 > g_sym_est_cap) e2 = g_sym_est_cap;
             double tb2a = fmin(fmax(symtime, fmin(900.0, 0.01 * e2)), fmax(0.05, 0.15 * e2));
@@ -2007,7 +1896,6 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
             if (tb2a > tb) {
                 free(ga); free(gc); ga = NULL; gc = NULL; na = 0;
                 tb = tb2a;
-                g_sym_est_now = e2;
                 ga = sym_auto(P, off, NI, nsdp, E, ne, &na, &gc, verbose, tb, symnodes, auto_mode ? symmin : 0.0, 0, NULL, NULL, 0);
             }
         }
@@ -2032,7 +1920,7 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
              * orbits mr in place of m in the factorization's term (the blocks' term kept: they may shrink, not grow), the
              * same share. copo68 (DIMACS, SDP): the first search took 154,905 constraints to 1,157 and the solve to 0.12 s;
              * the second spent 65 s (1.5.5: 74 s) on 16 automorphisms of |data| of which none lifts to the data */
-            if (na > 0 && !getenv("BRISK_SYMB2FULL")) {
+            if (na > 0) {
                 int *cu = sx(sizeof(int) * (m + 1)); for (int c = 0; c < m; c++) cu[c] = c;
                 for (int s2 = 0; s2 < na; s2++) for (int c = 0; c < m; c++) { const int x = uf_find(cu, c), y = uf_find(cu, gc[(size_t)s2 * (m + 1) + c]); if (x != y) cu[x] = y; }
                 int mr = 0; for (int c = 0; c < m; c++) if (uf_find(cu, c) == c) mr++;
@@ -2041,12 +1929,10 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
                 for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) est_r += 20.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n + 4e5;
                 est_r /= 1e9;
                 const double cap2 = fmax(0.05, 0.15 * est_r);
-                if (cap2 < tb2) g_sym_est_now = est_r;
                 if (cap2 < tb2) { if (verbose > 0) printf("   symmetry search on |data|: budget %.2f s (the problem the first search reduced: %d constraint orbits, expected solve ~%.1f s)\n", cap2, mr, est_r); tb2 = cap2; }
             }
             int nab = 0, *gcb = NULL;
-            static int seedon = -1; if (seedon < 0) { const char *e = getenv("BRISK_SYMSEED"); seedon = !(e && atoi(e) == 0); }   /* 0: the second search from scratch */
-            int *gab = sym_auto(P, off, NI, nsdp, E, ne, &nab, &gcb, verbose, tb2, symnodes, auto_mode ? symmin : 0.0, 1, ga, gc, seedon ? na : 0);
+            int *gab = sym_auto(P, off, NI, nsdp, E, ne, &nab, &gcb, verbose, tb2, symnodes, auto_mode ? symmin : 0.0, 1, ga, gc, na);
             if (est < est_full && na == 0 && nab == 0 && wfirst + g_sym_work_s >= 0.5 * tb) g_sym_cap_bound = 1;      /* (the same for the signed search) */
             char *islp = sx(NI + 1); for (int k = 0; k < nb; k++) for (int i = off[k]; i < off[k + 1]; i++) islp[i] = P->blk[k].type == BLK_LP;
             signed char *sg = sx(NI + 1), *ce = sx(m + 1);
@@ -2059,7 +1945,7 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
              * SDP: 23 generators, 276 products, 0.29 s for a solve of 0.25 s; none lifts) */
             const double wlmax = fmax(0.0, tb2 - g_sym_work_s) * SYM_WORK_RATE; double wl = 0;
             for (int s = 0; s < nab + nnl * (nnl + 1) / 2 + 1; s++) {
-                if (wl > wlmax && !(getenv("BRISK_SYMLIFTCAP") && atoi(getenv("BRISK_SYMLIFTCAP")) == 0)) break;
+                if (wl > wlmax) break;
                 wl += 2.0 * (double)ne + NI + m;
                 const int *g, *cpp;
                 if (s < nab) { g = gab + (size_t)s * NI; cpp = gcb + (size_t)s * (m + 1); }
@@ -2085,13 +1971,6 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
             free(gab); free(gcb); free(islp); free(sg); free(ce); free(nl); free(gg); free(cc);
         }
         free(ga); free(gc);
-        {   /* 4.37 (research hook, inert): the generators found, for offline analysis */
-            const char *dp = getenv("BRISK_SYMDUMP");
-            FILE *fd = dp ? fopen(dp, "w") : NULL;
-            if (fd) { fprintf(fd, "%d %d %d\n", NI, m, ngen);
-                      for (int s = 0; s < ngen; s++) { for (int u = 0; u < NI; u++) fprintf(fd, gsg[s] && gsg[s][u] < 0 ? "-%d " : "%d ", gen[s][u]); fprintf(fd, "\n"); for (int c = 0; c < m; c++) fprintf(fd, gce[s] && gce[s][c] < 0 ? "-%d " : "%d ", autocp[s][c]); fprintf(fd, "\n"); }
-                      fclose(fd); }
-        }
         if (ngen == 0) { if (verbose >= 0) printf("presolve: symmetry search found no automorphism\n"); free(gen); free(gsg); free(gce); free(autocp); free(off); free(E); return NULL; }
     } else {
     FILE *f = fopen(fname, "r");
@@ -2293,17 +2172,8 @@ PSSym *sym_reduce(Problem *P, const char *fname, int verbose, double symtime, lo
         for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) c0 += (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
         for (int k = 0; k < nbq; k++) if (bsz[k] > 0) c1 += (double)bsz[k] * bsz[k] * bsz[k];
         const double gain = fmax(fmax((double)m / (mr > 0 ? mr : 1), c0 / (c1 > 0 ? c1 : 1)), sym_cost_gain(P, m, mr, c0, c1));
-        int conflict = 0;
-        if (gain >= symmin) {
-            int *nr = sx(sizeof(int) * (nbq + 1)), *parent = sx(sizeof(int) * (nbq + 1)), nred = 0;
-            if (S->bd) { for (int r = 0; r < S->nsb; r++) if (S->sb[r].t >= 0 && !S->sb[r].lp) { nr[nred] = S->sb[r].n; parent[nred] = S->sb[r].k; nred++; } }
-            else for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_SDP) { nr[nred] = P->blk[k].n; parent[nred] = k; nred++; }
-            conflict = sym_chordal_conflict(P, nred, nr, parent, chordal_minn, chordal_density);
-            free(nr); free(parent);
-        }
-        if (gain < symmin || conflict) {
-            if (verbose >= 0) printf(conflict ? "presolve: symmetry reduction not applied: it would take the chordal conversion away (one large sparse block with small ones)\n"
-                                              : "presolve: symmetry reduction not applied: too small a gain (%.2f < %g)\n", gain, symmin);
+        if (gain < symmin) {
+            if (verbose >= 0) printf("presolve: symmetry reduction not applied: too small a gain (%.2f < %g)\n", gain, symmin);
             free(tc); free(tb); free(ti); free(tj); free(tv); if (!S->bd) free(bsz);
             for (int t = 0; t < ng; t++) free(CP[t]);
             free(CP); free(E); free(cnt); free(par); free(root2cls); free(tmp); free(hash);
@@ -2533,27 +2403,24 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
     const int NI = off[nb];
     char *issdp = sx(NI + 2);
     for (int k = 0; k < nb; k++) for (int i = off[k]; i < off[k + 1]; i++) issdp[i] = P->blk[k].type == BLK_SDP;
-    /* 14 November 2026 (ISSUES 885): split free pairs take part (on by default since 15 November 2026; BRISK_SIGNFREE=0: every LP index fixed, as before): the
+    /* 14 November 2026 (ISSUES 885): split free pairs take part (on by default since 15 November 2026; before, every LP index fixed): the
      * '+' index gets a sign, tied to the virtual index Z0 = NI, which is fixed (+1): an entry a of the pair in constraint c
      * gives s_+ = e_c (the pair Z0 - '+' as an off-diagonal entry), a cost gives s_+ = 0; the '-' index's entries are the
      * same equations and are skipped. A pair whose sign is odd under the group is zero in the reduced problem (dropped). */
-    static int sfree = -1; if (sfree < 0) { const char *e_ = getenv("BRISK_SIGNFREE"); sfree = e_ ? atoi(e_) != 0 : 1; }   /* (on since 15 November 2026, with ISSUES 886 and 887: bench/signfree_1115b) */
     char *fp = calloc((size_t)NI + 2, 1); int *mate = sx(sizeof(int) * (NI + 2));
-    const int npair = sfree ? sign_pairs(P, off, NI, fp, mate) : 0;
+    const int npair = sign_pairs(P, off, NI, fp, mate);   /* (on since 15 November 2026, with ISSUES 886 and 887: bench/signfree_1115b) */
     const int Z0 = NI, NIx = NI + (npair ? 1 : 0);
     if (npair) { for (int i = 0; i < NI; i++) if (fp[i] == 1) issdp[i] = 1; issdp[Z0] = 1; }
-    if (verbose > 0 && sfree) printf("   sign symmetry: %d split free pair(s) found in the LP blocks\n", npair);
+    if (verbose > 0) printf("   sign symmetry: %d split free pair(s) found in the LP blocks\n", npair);
     PUF U; U.p = sx(sizeof(int) * (NI + 2)); U.par = calloc(NI + 2, sizeof(int)); for (int i = 0; i < NIx; i++) U.p[i] = i;
     /* the entries of each constraint over all blocks (global indices), CSR: only the off-diagonal entries of the
      * semidefinite blocks, which carry the sign equations; a diagonal or LP entry only fixes e_c = 0 (fixed[c]).
      * (9 November 2026: a D-optimal design's 18.8 million entries, nearly all in its LP block, were all listed; the step
-     * 0.45 s. BRISK_SIGNALL=1: every entry listed, as before) */
-    static int sall = -1; if (sall < 0) sall = getenv("BRISK_SIGNALL") && atoi(getenv("BRISK_SIGNALL")) != 0;
+     * 0.45 s) */
     int *cp = calloc(m + 2, sizeof(int));
     char *fixed = calloc((size_t)m + 1, 1);
     for (int k = 0; k < nb; k++) { const Block *B = &P->blk[k]; const int lp = B->type == BLK_LP, sdp = B->type == BLK_SDP;
         for (int t = 0; t < B->ncon; t++) { const SpSym *A = &B->A[t]; const int c = B->con[t];
-            if (sall) { cp[c + 1] += A->nnz; continue; }
             for (int q = 0; q < A->nnz; q++) {
                 if (lp && fp[off[k] + A->row[q]]) { if (fp[off[k] + A->row[q]] == 1) cp[c + 1]++; continue; }   /* a free pair's entry */
                 if (lp || !sdp || A->row[q] == A->col[q]) fixed[c] = 1; else cp[c + 1]++; } } }
@@ -2565,7 +2432,7 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
           for (int t = 0; t < B->ncon; t++) { const SpSym *A = &B->A[t]; const int c = B->con[t];
               for (int q = 0; q < A->nnz; q++) {
                   if (lp && fp[off[k] + A->row[q]]) { if (fp[off[k] + A->row[q]] == 1) { const int w = fill[c]++; ci[w] = off[k] + A->row[q]; cj[w] = Z0; } continue; }
-                  if (!sall && (lp || !sdp || A->row[q] == A->col[q])) continue;
+                  if ((lp || !sdp || A->row[q] == A->col[q])) continue;
                   const int w = fill[c]++; ci[w] = off[k] + A->row[q]; cj[w] = off[k] + (lp ? A->row[q] : A->col[q]); } } }
       free(fill); }
     /* e_c: -1 unknown, 0, 1 (bit 2: its entries are in the union-find) */
@@ -2599,7 +2466,6 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
     /* LP indices are fixed (+1): each LP index is its own component with s = 0: equations r = 0 */
     /* sparse GF(2) elimination on the K root variables (rows as sorted column lists; the
      * systems are local, dense bitsets cost K^2 on TSSOS files with 20 000 components) */
-    const double tsg0 = wtime(); const int sgdbg = getenv("BRISK_SETUPT") != NULL;
     typedef struct { int *c; int n; } SRow;
     SRow *prow = sx(sizeof(SRow) * (K + 1)); int npiv = 0;
     int *pivof = sx(sizeof(int) * (K + 1)); for (int r = 0; r < K; r++) pivof[r] = -1;   /* column -> pivot row */
@@ -2630,7 +2496,6 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
         }
     }
     #undef ADDROW
-    if (sgdbg) printf("   [sign: union-find %d rounds, %d components, elimination %d pivots, fill %zu at %.2fs]\n", rounds, K, npiv, fill, wtime() - tsg0);
     /* reduced echelon form: from the last pivot (largest column) down, remove the later pivot
      * columns of each row (their rows are already reduced: pivot + free columns only) */
     if (ok) {
@@ -2671,7 +2536,6 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
     }
     for (int pv = 0; pv < npiv; pv++) free(prow[pv].c);
     free(prow); free(pivof); free(wa); free(wb);
-    if (sgdbg) printf("   [sign: %d generators at %.2fs]\n", ngen, wtime() - tsg0);
     PSSign *S = NULL;
     if (ok && ngen > 0) {
         /* sign patterns -> classes per block; constraints kept when D A_c D = A_c for every generator */
@@ -2715,16 +2579,8 @@ PSSign *sign_reduce(Problem *P, int verbose, int auto_mode, double symmin, int c
         for (int q = 0; q < ncls; q++) c1 += (double)csz[q] * csz[q] * csz[q];
         for (int k = 0; k < nb; k++) if (P->blk[k].type == BLK_LP) c1 -= (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
         const double gain = fmax(fmax((double)m / (mk > 0 ? mk : 1), c0 / (c1 > 0 ? c1 : 1)), sym_cost_gain(P, m, mk, c0, c1));
-        int conflict = 0;
-        if (auto_mode && gain >= symmin) {
-            int *nr = sx(sizeof(int) * (ncls + 1)), *parent = sx(sizeof(int) * (ncls + 1)), nred = 0;
-            for (int k = 0; k < nb; k++) { if (P->blk[k].type == BLK_LP) continue; for (int q = bcls0[k]; q < (k + 1 < nb ? bcls0[k + 1] : ncls); q++) { nr[nred] = csz[q]; parent[nred] = k; nred++; } }
-            conflict = sym_chordal_conflict(P, nred, nr, parent, chordal_minn, chordal_density);
-            free(nr); free(parent);
-        }
-        if (auto_mode && (gain < symmin || conflict)) {
-            if (verbose >= 0) printf(conflict ? "presolve: sign symmetry: %d generator(s), reduction not applied: it would take the chordal conversion away (one large sparse block with small ones)\n"
-                                              : "presolve: sign symmetry: %d generator(s), reduction not applied: too small a gain (%.2f < %g)\n", ngen, gain, symmin);
+        if (auto_mode && (gain < symmin)) {
+            if (verbose >= 0) printf("presolve: sign symmetry: %d generator(s), reduction not applied: too small a gain (%.2f < %g)\n", ngen, gain, symmin);
         } else {
             S = calloc(1, sizeof(PSSign));
             S->m = m; S->mk = mk; S->nblk = nb; S->ncls = ncls; S->ngen = ngen; S->NI = NI;

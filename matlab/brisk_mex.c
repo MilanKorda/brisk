@@ -35,6 +35,12 @@
  * of an MPS file of the same LP); y and z are empty when the route gives no exact duals, x empty when no point is returned;
  * brisk_lp.m builds the arguments (11 November 2026).
  *
+ * (8 December 2026, ISSUES 978) The outputs x, X, y, Z and z hold points only: a primal point, and a dual point with its
+ * multipliers. A certificate is in info: info.primal_kind (0 nothing, 1 a point, 2 a ray: info.ray, a vector, or a cell of
+ * blocks for the semidefinite form) and info.dual_kind (0 nothing, 1 a dual point, 2 a Farkas certificate: info.farkas_y and
+ * info.farkas_z, z = -A'y, or info.farkas_Z, a cell of blocks), each certificate checked on the data as given; info.dobj is
+ * NaN without a dual point. Until then a certificate came in x or y and could not be told from a point.
+ *
  * The data goes to brisk_run_data in memory (4.39; until 4.38 a temporary SDPA file) and is
  * solved by the same code as the command-line solver (brisk_run in main.c, built with
  * -DBRISK_LIBRARY): the same numbers as the file path, without the disk.
@@ -226,14 +232,23 @@ static void mex_sedumi(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[
         if (rc < 0) mexErrMsgIdAndTxt("brisk:aborted", "BRISK stopped (code %d): an invalid option or out of memory; see the messages above", -rc == 1000 ? 0 : -rc);
         mexErrMsgIdAndTxt("brisk:input", "BRISK could not solve the problem (code %d): see the messages above", rc);
     }
-    const int have_x = P.ns == 0 || R.have_x;
+    /* (8 December 2026, ISSUES 978) what the result holds, the certificates checked on P: x, y and z points only */
+    int pk = 0, dk = 0;
+    sedumi_kinds(&P, R.status, P.ns == 0 || R.have_x, R.x, R.y, R.z, &pk, &dk);
+    const int have_x = pk == 1;
     plhs[0] = mxCreateDoubleMatrix((mwSize)P.n, 1, mxREAL);
     if (R.x && have_x) memcpy(mxGetPr(plhs[0]), R.x, sizeof(double) * (size_t)P.n);
-    if (nlhs > 1) { plhs[1] = mxCreateDoubleMatrix((mwSize)P.m, 1, mxREAL); if (R.y) memcpy(mxGetPr(plhs[1]), R.y, sizeof(double) * (size_t)P.m); }
-    if (nlhs > 2) { plhs[2] = mxCreateDoubleMatrix((mwSize)P.n, 1, mxREAL); if (R.z) memcpy(mxGetPr(plhs[2]), R.z, sizeof(double) * (size_t)P.n); }
+    if (nlhs > 1) { plhs[1] = mxCreateDoubleMatrix((mwSize)P.m, 1, mxREAL); if (R.y && dk == 1) memcpy(mxGetPr(plhs[1]), R.y, sizeof(double) * (size_t)P.m); }
+    if (nlhs > 2) { plhs[2] = mxCreateDoubleMatrix((mwSize)P.n, 1, mxREAL); if (R.z && dk == 1) memcpy(mxGetPr(plhs[2]), R.z, sizeof(double) * (size_t)P.n); }
     if (nlhs > 3) {
-        const char *fields[] = { "status", "statuscode", "exitcode", "iter", "pobj", "dobj", "dimacs", "time", "have_x", "version", "bounds" };
-        mxArray *info = mxCreateStructMatrix(1, 1, 11, fields);
+        const char *fields[] = { "status", "statuscode", "exitcode", "iter", "pobj", "dobj", "dimacs", "time", "have_x", "version", "bounds",
+                                 "primal_kind", "dual_kind", "ray", "farkas_y", "farkas_z" };
+        mxArray *info = mxCreateStructMatrix(1, 1, 16, fields);
+        mxSetField(info, 0, "primal_kind", mxCreateDoubleScalar(pk));
+        mxSetField(info, 0, "dual_kind", mxCreateDoubleScalar(dk));
+        mxSetField(info, 0, "ray", vec_or_empty(pk == 2 ? R.x : NULL, P.n));
+        mxSetField(info, 0, "farkas_y", vec_or_empty(dk == 2 ? R.y : NULL, P.m));
+        mxSetField(info, 0, "farkas_z", vec_or_empty(dk == 2 ? R.z : NULL, P.n));
         {   /* bound mode: each side asked for, with its certificate (x for p, y for d) */
             const char *sf[] = { "p", "d" };
             int ns_ = 0; const char *names[2];
@@ -250,7 +265,7 @@ static void mex_sedumi(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[
         mxSetField(info, 0, "exitcode", mxCreateDoubleScalar(rc));
         mxSetField(info, 0, "iter", mxCreateDoubleScalar(R.iters));
         mxSetField(info, 0, "pobj", mxCreateDoubleScalar(R.pobj));
-        mxSetField(info, 0, "dobj", mxCreateDoubleScalar(R.dobj));
+        mxSetField(info, 0, "dobj", mxCreateDoubleScalar(dk == 1 ? R.dobj : mxGetNaN()));
         mxArray *d = mxCreateDoubleMatrix(1, 6, mxREAL);
         for (int e = 0; e < 6; e++) mxGetPr(d)[e] = R.err[e];
         mxSetField(info, 0, "dimacs", d);
@@ -276,6 +291,11 @@ void brisk_result_dimacs(const BriskResult *r, double *err);
 const double *brisk_result_sx(const BriskResult *r);
 const double *brisk_result_sz(const BriskResult *r);
 const double *brisk_result_y(const BriskResult *r);
+int brisk_result_primal_kind(const BriskResult *r);
+int brisk_result_dual_kind(const BriskResult *r);
+const double *brisk_result_ray_sx(const BriskResult *r);
+const double *brisk_result_farkas_y(const BriskResult *r);
+const double *brisk_result_farkas_sz(const BriskResult *r);
 void brisk_set_output(int mode, int (*cb)(const char *s, int is_err));
 int brisk_solve_file(const char *fname, int nopt, const char *const *opts, BriskResult *res);
 int brisk_solve_lp(int n, int m, const int *Ap, const int *Ai, const double *Ax, const double *c, double c0,
@@ -290,15 +310,22 @@ void *brisk_qp_create(int n, int m, const int *Hp, const int *Hi, const double *
 int brisk_qp_set_var_bounds(void *h, int j, double lo, double hi);
 int brisk_qp_set_row_bounds(void *h, int i, double lo, double hi);
 int brisk_qp_set_cost(void *h, const double *c);
+int brisk_qp_update(void *h, const double *c, const double *xl, const double *xu, const double *rl, const double *ru);
 int brisk_qp_resolve(void *h, BriskResult *res);
 void brisk_qp_destroy(void *h);
+#include "brisk_mpc.h"   /* (10 December 2026) the MPC model's public header, as a C user includes it */
 
 /* the QP models of this MEX file, numbered from 1; freed by 'qp_free' and when the MEX file is cleared */
 #define QP_MODELS 4096
 static void *g_qp[QP_MODELS];
-static int g_qp_silent[QP_MODELS], g_qp_n[QP_MODELS];
-static const char *const qp_modes[] = { "qp", "lp", "qp_create", "qp_set_var_bounds", "qp_set_row_bounds", "qp_set_cost", "qp_solve", "qp_free", "qp_file" };
-static void qp_free_all(void) { for (int k = 0; k < QP_MODELS; k++) if (g_qp[k]) { brisk_qp_destroy(g_qp[k]); g_qp[k] = NULL; } }
+static int g_qp_silent[QP_MODELS], g_qp_n[QP_MODELS], g_qp_m[QP_MODELS];
+static const char *const qp_modes[] = { "qp", "lp", "qp_create", "qp_set_var_bounds", "qp_set_row_bounds", "qp_set_cost", "qp_update", "qp_solve", "qp_free", "qp_file",
+                                        "mpc_create", "mpc_set", "mpc_solve", "mpc_get", "mpc_free" };
+/* (9 December 2026, the QP developer) the MPC models (brisk_mpc, mpc.c), numbered from 1 */
+static void *g_mpc[QP_MODELS];
+static void qp_free_all(void) {
+    for (int k = 0; k < QP_MODELS; k++) { if (g_qp[k]) { brisk_qp_destroy(g_qp[k]); g_qp[k] = NULL; } if (g_mpc[k]) { brisk_mpc_destroy(g_mpc[k]); g_mpc[k] = NULL; } }
+}
 
 /* a QP's data from H, f, A, l, u, lb, ub (prhs[0..6]): H's lower triangle and A by columns as int arrays */
 typedef struct { int n, m, *Hp, *Hi, *Ap, *Ai; double *Hx, *f, *Ax, *l, *u, *lb, *ub; } MexQp;
@@ -355,8 +382,14 @@ static void qp_outputs(int nlhs, mxArray *plhs[], BriskResult *r) {
     if (nlhs > 1) plhs[1] = m > 0 ? vec_or_empty(brisk_result_y(r), m) : mxCreateDoubleMatrix(0, 1, mxREAL);
     if (nlhs > 2) plhs[2] = vec_or_empty(brisk_result_sz(r), n);
     if (nlhs > 3) {
-        const char *fields[] = { "status", "statuscode", "obj", "iter", "time", "errors", "version" };
-        mxArray *info = mxCreateStructMatrix(1, 1, 7, fields);
+        const char *fields[] = { "status", "statuscode", "obj", "iter", "time", "errors", "version",
+                                 "primal_kind", "dual_kind", "ray", "farkas_y", "farkas_z" };
+        mxArray *info = mxCreateStructMatrix(1, 1, 12, fields);
+        mxSetField(info, 0, "primal_kind", mxCreateDoubleScalar(brisk_result_primal_kind(r)));     /* (8 December 2026, ISSUES 978) */
+        mxSetField(info, 0, "dual_kind", mxCreateDoubleScalar(brisk_result_dual_kind(r)));
+        mxSetField(info, 0, "ray", vec_or_empty(brisk_result_ray_sx(r), n));
+        mxSetField(info, 0, "farkas_y", vec_or_empty(brisk_result_farkas_y(r), m));
+        mxSetField(info, 0, "farkas_z", vec_or_empty(brisk_result_farkas_sz(r), n));
         double err[6]; brisk_result_dimacs(r, err);
         mxArray *e = mxCreateDoubleMatrix(1, 3, mxREAL);
         mxGetPr(e)[0] = err[0]; mxGetPr(e)[1] = err[2]; mxGetPr(e)[2] = err[4];
@@ -413,7 +446,7 @@ static void mex_qp(const char *mode, int nlhs, mxArray *plhs[], int nrhs, const 
         if (k == QP_MODELS) fail("brisk:input", "brisk_mex: too many QP models (free some with 'qp_free')");
         g_qp[k] = brisk_qp_create(Q.n, Q.m, Q.Hp, Q.Hi, Q.Hx, Q.f, 0.0, Q.Ap, Q.Ai, Q.Ax, Q.l, Q.u, Q.lb, Q.ub, na, (const char *const *)av);
         if (!g_qp[k]) fail("brisk:input", "brisk_mex: the QP model was not created (an unknown option, or bad data)");
-        g_qp_silent[k] = silent; g_qp_n[k] = Q.n;
+        g_qp_silent[k] = silent; g_qp_n[k] = Q.n; g_qp_m[k] = Q.m;
         plhs[0] = mxCreateDoubleScalar(k + 1);
         return;
     }
@@ -429,6 +462,14 @@ static void mex_qp(const char *mode, int nlhs, mxArray *plhs[], int nrhs, const 
         if (nrhs != 3) fail("brisk:input", "brisk_mex: usage brisk_mex('qp_set_cost', h, f)");
         qp_vec(prhs[2], g_qp_n[k], "f");
         brisk_qp_set_cost(g_qp[k], mxGetPr(prhs[2]));
+    } else if (!strcmp(mode, "qp_update")) {
+        /* (9 December 2026, the QP developer) a step's vectors in one call: brisk_mex('qp_update', h, f, l, u, lb, ub), [] for
+         * a vector that does not change (a receding-horizon controller's step: one call in place of one per bound) */
+        if (nrhs != 7) fail("brisk:input", "brisk_mex: usage brisk_mex('qp_update', h, f, l, u, lb, ub), [] for a vector kept");
+        const double *v[5] = { NULL, NULL, NULL, NULL, NULL };
+        const char *nm[5] = { "f", "l", "u", "lb", "ub" }; const int len[5] = { g_qp_n[k], g_qp_m[k], g_qp_m[k], g_qp_n[k], g_qp_n[k] };
+        for (int t = 0; t < 5; t++) if (!mxIsEmpty(prhs[2 + t])) { qp_vec(prhs[2 + t], len[t], nm[t]); v[t] = mxGetPr(prhs[2 + t]); }
+        if (brisk_qp_update(g_qp[k], v[0], v[3], v[4], v[1], v[2])) fail("brisk:input", "brisk_mex: a cost that is not finite, or a lower bound above an upper one");
     } else if (!strcmp(mode, "qp_solve")) {
         g_silent = g_qp_silent[k];
         BriskResult *r = brisk_result_new();
@@ -439,12 +480,149 @@ static void mex_qp(const char *mode, int nlhs, mxArray *plhs[], int nrhs, const 
     } else fail("brisk:input", "brisk_mex: unknown QP mode");
 }
 
+/* brisk_mex('mpc_create', N, nx, nu, ng, args) -> h; ('mpc_set', h, field, k, value), k = -1 for every stage; ('mpc_solve', h, x0)
+ * -> [u0, info]; ('mpc_get', h, field, k) -> v; ('mpc_free', h). Stages k = 0..N as in the problem's statement. */
+static int mpc_ints(const mxArray *a, int len, int *out, const char *name) {
+    if (!mxIsDouble(a) || mxIsComplex(a) || mxIsSparse(a)) { char msg[160]; snprintf(msg, sizeof msg, "brisk_mex: %s must be a real vector or a number", name); fail("brisk:input", msg); }
+    const int ne = (int)mxGetNumberOfElements(a); const double *v = mxGetPr(a);
+    if (ne != 1 && ne != len) { char msg[160]; snprintf(msg, sizeof msg, "brisk_mex: %s must have %d entries or one", name, len); fail("brisk:input", msg); }
+    for (int i = 0; i < len; i++) { const double x = v[ne == 1 ? 0 : i]; if (x < 0 || x != floor(x) || x > 1e7) { char msg[160]; snprintf(msg, sizeof msg, "brisk_mex: %s must hold counts", name); fail("brisk:input", msg); } out[i] = (int)x; }
+    return 0;
+}
+/* (10 December 2026, the QP developer) set_stages: every stage that has the field at once, from a cell array with one entry
+ * per stage (each checked against its stage's shape), or a matrix: for a vector field one column per stage (a matrix with
+ * one row per stage has as many entries and was taken silently in the wrong order), for a matrix field the stages' matrices
+ * side by side or stacked in the third dimension (any array of the right number of entries, column by column). A flat
+ * vector goes the caller's way. Checks in C: nothing is added to the step's interpreted code */
+static void mpc_set_stages(void *M, const char *field, int total, const mxArray *v) {
+    int ns = 0, c0 = 0, rk, ck;
+    while (!brisk_mpc_size(M, field, ns, &rk, &ck)) { if (!ns) c0 = ck; ns++; }   /* (a field is absent only at stage N) */
+    char msg[240];
+    if (!mxIsCell(v)) {
+        if (!mxIsDouble(v) || mxIsComplex(v) || mxIsSparse(v)) fail("brisk:input", "brisk_mex: the value must be a full real matrix or vector");
+        if (c0 == 1 && (mxGetNumberOfDimensions(v) > 2 || (int)mxGetN(v) != ns)) {
+            snprintf(msg, sizeof msg, "brisk_mex: %s takes a matrix with one column per stage that has it (%d columns), not %d%s", field, ns,
+                     (int)mxGetN(v), (int)mxGetM(v) == ns && mxGetNumberOfDimensions(v) == 2 ? ": pass its transpose" : "");
+            fail("brisk:input", msg);
+        }
+        if ((int)mxGetNumberOfElements(v) != total) {
+            snprintf(msg, sizeof msg, "brisk_mex: the stages that have %s take %d values in all, not %d", field, total, (int)mxGetNumberOfElements(v));
+            fail("brisk:input", msg);
+        }
+        const int rc = brisk_mpc_set(M, field, -2, total ? mxGetPr(v) : (double[1]){ 0 });
+        if (rc == 2) fail("brisk:input", "brisk_mex: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)");
+        if (rc) fail("brisk:input", "brisk_mex: the field could not be set");
+        return;
+    }
+    if ((int)mxGetNumberOfElements(v) != ns) {
+        snprintf(msg, sizeof msg, "brisk_mex: %s: %d stages have it, the cell array has %d entries", field, ns, (int)mxGetNumberOfElements(v));
+        fail("brisk:input", msg);
+    }
+    double *buf = mxMalloc(sizeof(double) * (size_t)(total > 0 ? total : 1));
+    size_t o = 0;
+    for (int kk = 0; kk < ns; kk++) {
+        const mxArray *a = mxGetCell(v, kk);
+        brisk_mpc_size(M, field, kk, &rk, &ck);
+        const int ne = a ? (int)mxGetNumberOfElements(a) : 0;
+        int ok = a && mxIsDouble(a) && !mxIsComplex(a) && !mxIsSparse(a) && mxGetNumberOfDimensions(a) == 2;
+        if (ok) ok = ck == 1 ? ne == rk && (ne <= 1 || mxGetM(a) == 1 || mxGetN(a) == 1)
+                             : ((int)mxGetM(a) == rk && (int)mxGetN(a) == ck) || ((rk == 1 || ck == 1) && ne == rk * ck);
+        if (!ok || o + (size_t)ne > (size_t)total) {
+            mxFree(buf);
+            if (ck == 1) snprintf(msg, sizeof msg, "brisk_mex: %s at stage %d must be a real vector of %d entries", field, kk, rk);
+            else snprintf(msg, sizeof msg, "brisk_mex: %s at stage %d must be a real %d x %d matrix", field, kk, rk, ck);
+            fail("brisk:input", msg);
+        }
+        if (ne) memcpy(buf + o, mxGetPr(a), sizeof(double) * (size_t)ne);
+        o += (size_t)ne;
+    }
+    const int rc = o == (size_t)total ? brisk_mpc_set(M, field, -2, buf) : 1;
+    mxFree(buf);
+    if (rc == 2) fail("brisk:input", "brisk_mex: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)");
+    if (rc) fail("brisk:input", "brisk_mex: the field could not be set");
+}
+
+static void mex_mpc(const char *mode, int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
+    if (!strcmp(mode, "mpc_create")) {
+        if (nrhs < 5 || nrhs > 6) fail("brisk:input", "brisk_mex: usage brisk_mex('mpc_create', N, nx, nu, ng, args)");
+        const int N = (int)scalar_arg(prhs[1], "N");
+        if (N < 1 || N > 10000000) fail("brisk:input", "brisk_mex: N must be at least 1");
+        int *nx = mxCalloc(N + 1, sizeof(int)), *nu = mxCalloc(N + 1, sizeof(int)), *ng = mxCalloc(N + 1, sizeof(int));
+        mpc_ints(prhs[2], N + 1, nx, "nx"); mpc_ints(prhs[3], N, nu, "nu");
+        if (!mxIsEmpty(prhs[4])) mpc_ints(prhs[4], N + 1, ng, "ng");
+        int na, silent; char **av = qp_args(nrhs == 6 ? prhs[5] : NULL, &na, &silent);
+        (void)silent;
+        int k = 0; while (k < QP_MODELS && g_mpc[k]) k++;
+        if (k == QP_MODELS) fail("brisk:input", "brisk_mex: too many MPC models (free some with 'mpc_free')");
+        g_mpc[k] = brisk_mpc_create(N, nx, nu, ng, na, (const char *const *)av);
+        mxFree(nx); mxFree(nu); mxFree(ng);
+        if (!g_mpc[k]) fail("brisk:input", "brisk_mex: the MPC model was not created (an unknown option, or bad dimensions)");
+        plhs[0] = mxCreateDoubleScalar(k + 1);
+        return;
+    }
+    if (nrhs < 2) fail("brisk:input", "brisk_mex: the MPC model is missing");
+    const int h = (int)scalar_arg(prhs[1], "the MPC model") - 1;
+    if (h < 0 || h >= QP_MODELS || !g_mpc[h]) fail("brisk:input", "brisk_mex: not an MPC model (freed, or never created)");
+    void *M = g_mpc[h];
+    if (!strcmp(mode, "mpc_free")) { brisk_mpc_destroy(M); g_mpc[h] = NULL; return; }
+    if (!strcmp(mode, "mpc_solve")) {
+        if (nrhs != 3) fail("brisk:input", "brisk_mex: usage [u0, info] = brisk_mex('mpc_solve', h, x0)");
+        int r, c; brisk_mpc_size(M, "x", 0, &r, &c);
+        qp_vec(prhs[2], r, "x0");
+        brisk_mpc_size(M, "u", 0, &r, &c);
+        plhs[0] = mxCreateDoubleMatrix(r, 1, mxREAL);
+        double info[9];
+        const int rc = brisk_mpc_solve(M, mxGetPr(prhs[2]), mxGetPr(plhs[0]), info);
+        if (rc < 0) fail("brisk:solve", "brisk_mex: the MPC step was not solved (x0 not finite, or the problem could not be set up)");
+        if (nlhs > 1) {
+            const char *fn[] = { "status", "iterations", "obj", "errors", "time", "method" };
+            mxArray *s = mxCreateStructMatrix(1, 1, 6, fn), *e = mxCreateDoubleMatrix(1, 3, mxREAL);
+            static const char *const st[] = { "OPTIMAL", "PRIMAL INFEASIBLE", "DUAL INFEASIBLE", "ITERATION LIMIT", "NUMERICAL DIFFICULTIES", "SOLVED TO REDUCED ACCURACY", "TIME LIMIT" };
+            const int sc = (int)info[0];
+            mxSetField(s, 0, "status", mxCreateString(sc >= 0 && sc <= 6 ? st[sc] : "UNKNOWN"));
+            mxSetField(s, 0, "iterations", mxCreateDoubleScalar(info[1]));
+            mxSetField(s, 0, "obj", mxCreateDoubleScalar(info[2]));
+            memcpy(mxGetPr(e), info + 3, 3 * sizeof(double)); mxSetField(s, 0, "errors", e);
+            mxSetField(s, 0, "time", mxCreateDoubleScalar(info[6]));
+            mxSetField(s, 0, "method", mxCreateString((int)info[7] == 1 ? "active-set (condensed)" : (int)info[7] == 5 ? "stage-wise interior-point" : "interior-point (all variables)"));
+            plhs[1] = s;
+        }
+        return;
+    }
+    if (nrhs < 4 || !mxIsChar(prhs[2])) fail("brisk:input", "brisk_mex: usage brisk_mex('mpc_set', h, field, k, value) or brisk_mex('mpc_get', h, field, k)");
+    char field[8]; if (mxGetString(prhs[2], field, sizeof field)) fail("brisk:input", "brisk_mex: unknown field");
+    const int k = (int)scalar_arg(prhs[3], "the stage");
+    int r, c;
+    if (brisk_mpc_size(M, field, k, &r, &c)) fail("brisk:input", "brisk_mex: an unknown field, or a stage that has no such field");
+    if (!strcmp(mode, "mpc_get")) {
+        if (nrhs != 4) fail("brisk:input", "brisk_mex: usage v = brisk_mex('mpc_get', h, field, k)");
+        plhs[0] = mxCreateDoubleMatrix(r, 1, mxREAL);
+        double one; if (brisk_mpc_get(M, field, k, r ? mxGetPr(plhs[0]) : &one)) fail("brisk:input", "brisk_mex: no solution yet (solve first), or an unknown field");
+        return;
+    }
+    if (nrhs != 5) fail("brisk:input", "brisk_mex: usage brisk_mex('mpc_set', h, field, k, value)");
+    const mxArray *v = prhs[4];
+    if (k == -2 && (mxIsCell(v) || mxGetNumberOfDimensions(v) > 2 || (mxGetM(v) > 1 && mxGetN(v) > 1))) { mpc_set_stages(M, field, r, v); return; }
+    if (!mxIsDouble(v) || mxIsComplex(v) || mxIsSparse(v)) fail("brisk:input", "brisk_mex: the value must be a full real matrix or vector");
+    const int ne = (int)mxGetNumberOfElements(v);
+    /* (10 December 2026) a vector field's value must be a vector: a matrix of as many entries was taken silently */
+    const int okshape = c == 1 ? ne == r && (ne <= 1 || ((mxGetM(v) == 1 || mxGetN(v) == 1) && mxGetNumberOfDimensions(v) == 2))
+                               : ((int)mxGetM(v) == r && (int)mxGetN(v) == c) || ((r == 1 || c == 1) && ne == r * c);
+    /* (k = -1 and a soft weight: the end stage takes the entries of the states and the rows: its size differs, the first
+     * stage's is the one given) */
+    if (!okshape) { char msg[200]; snprintf(msg, sizeof msg, "brisk_mex: %s must be %d x %d", field, r, c); fail("brisk:input", msg); }
+    double one = 0;
+    const int rc = brisk_mpc_set(M, field, k, ne ? mxGetPr(v) : &one);
+    if (rc == 2) fail("brisk:input", "brisk_mex: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)");
+    if (rc) fail("brisk:input", "brisk_mex: the field could not be set (its size differs between the stages: set it stage by stage)");
+}
+
 void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     const mxArray *acell = NULL;
     if (nrhs >= 1 && mxIsChar(prhs[0])) {
         char *mode = mxArrayToString(prhs[0]);
         for (size_t q = 0; mode && q < sizeof qp_modes / sizeof *qp_modes; q++)
-            if (!strcmp(mode, qp_modes[q])) { mxFree(mode); mex_qp(qp_modes[q], nlhs, plhs, nrhs, prhs); return; }
+            if (!strcmp(mode, qp_modes[q])) { mxFree(mode); if (!strncmp(qp_modes[q], "mpc_", 4)) { mexAtExit(qp_free_all); mex_mpc(qp_modes[q], nlhs, plhs, nrhs, prhs); } else mex_qp(qp_modes[q], nlhs, plhs, nrhs, prhs); return; }
         mxFree(mode);
     }
     if (nrhs > 2 && mxIsChar(prhs[0])) {
@@ -496,6 +674,7 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     mxFree(argv);
     if (!own_file) mxFree(fname);
     cleanup_tmp();
+    brisk_result_kinds(&res);       /* (8 December 2026, ISSUES 978: what the result holds; y, X and Z points only) */
     if (rc < 0 || res.status < 0) {
         brisk_result_free(&res);
         if (rc < 0) mexErrMsgIdAndTxt("brisk:aborted", "BRISK stopped (code %d): an invalid option or out of memory; see the messages above", -rc == 1000 ? 0 : -rc);
@@ -503,13 +682,18 @@ void mexFunction(int nlhs, mxArray *plhs[], int nrhs, const mxArray *prhs[]) {
     }
     /* outputs */
     plhs[0] = mxCreateDoubleMatrix((mwSize)res.m, 1, mxREAL);
-    if (res.y) memcpy(mxGetPr(plhs[0]), res.y, sizeof(double) * (size_t)res.m);
-    if (nlhs > 1) plhs[1] = block_cell(&res, res.have_x ? res.X : NULL);
-    if (nlhs > 2) plhs[2] = block_cell(&res, res.Z);
+    if (res.y && res.dkind == 1) memcpy(mxGetPr(plhs[0]), res.y, sizeof(double) * (size_t)res.m);
+    if (nlhs > 1) plhs[1] = block_cell(&res, res.pkind == 1 ? res.X : NULL);
+    if (nlhs > 2) plhs[2] = block_cell(&res, res.dkind == 1 ? res.Z : NULL);
     if (nlhs > 3) {
         const char *fields[] = { "status", "statuscode", "exitcode", "iter", "pobj", "dobj", "dimacs", "time", "have_x", "version",
-                                 "bound", "resolves", "cause", "bounds" };
-        mxArray *info = mxCreateStructMatrix(1, 1, 14, fields);
+                                 "bound", "resolves", "cause", "bounds", "primal_kind", "dual_kind", "ray", "farkas_y", "farkas_Z" };
+        mxArray *info = mxCreateStructMatrix(1, 1, 19, fields);
+        mxSetField(info, 0, "primal_kind", mxCreateDoubleScalar(res.pkind));
+        mxSetField(info, 0, "dual_kind", mxCreateDoubleScalar(res.dkind));
+        mxSetField(info, 0, "ray", res.pkind == 2 ? block_cell(&res, res.X) : mxCreateDoubleMatrix(0, 0, mxREAL));
+        mxSetField(info, 0, "farkas_y", vec_or_empty(res.dkind == 2 ? res.y : NULL, res.m));
+        mxSetField(info, 0, "farkas_Z", res.dkind == 2 ? block_cell(&res, res.Z) : mxCreateDoubleMatrix(0, 0, mxREAL));
         {   /* bound mode: each side asked for (info.bounds.p / .d), with its certificate (a cell of X blocks for p, y for d) */
             const char *sf[] = { "p", "d" };
             int ns_ = 0; const char *names[2];

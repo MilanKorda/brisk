@@ -7,28 +7,7 @@
 \version\verbatim $Id: timers.c 10711 2011-08-31 22:23:04Z karypis $ \endverbatim
 */
 
-
 #include <GKlib.h>
-
-
-
-
-/*************************************************************************
-* This function returns the CPU seconds
-**************************************************************************/
-double gk_WClockSeconds(void)
-{
-#ifdef __GNUC__
-  struct timeval ctime;
-
-  gettimeofday(&ctime, NULL);
-
-  return (double)ctime.tv_sec + (double).000001*ctime.tv_usec;
-#else
-  return (double)time(NULL);
-#endif
-}
-
 
 /*************************************************************************
 * This function returns the CPU seconds

@@ -146,11 +146,7 @@ static int db_factor(DB *d, const double *y, int want_inv) {
         if (schol_factor(d->SC, 0.0)) return 0;
         d->logdet = schol_logdet(d->SC);
         if (want_inv) {
-            if (getenv("BRISK_DSOLD")) {
-                memset(d->Zi, 0, sizeof(double) * nn);
-                for (int j = 0; j < n; j++) d->Zi[j + (size_t)j * n] = 1.0;
-                schol_solve_many(d->SC, d->Zi, n, d->W);
-            } else schol_inverse(d->SC, d->Zi, n);   /* 5.12: half-solves on the paths to the root, the dense root by panels */
+            schol_inverse(d->SC, d->Zi, n);   /* 5.12: half-solves on the paths to the root, the dense root by panels */
         }
         return 1;
     }
@@ -525,7 +521,7 @@ int dual_solve(Problem *P, const Params *par, Result *R, double *yout, double **
         }
         if (!ndg) d->alldiag = 0;
         if (!d->alldiag) for (int t = 0; t < d->ncon; t++) d->dg_p[t] = -1;
-        if (d->n >= 50 && !getenv("BRISK_DUALDENSE")) d->SC = db_pattern(d);
+        if (d->n >= 50) d->SC = db_pattern(d);
     }
     if (par->verbose >= 0)
         printf("dual method: %d block(s), m = %d%s\n", nb, m,
@@ -540,7 +536,7 @@ int dual_solve(Problem *P, const Params *par, Result *R, double *yout, double **
     S.r = dm(sizeof(double) * mm); S.t = dm(sizeof(double) * mm); S.fr = dm(sizeof(float) * mm);
     double *a0 = dm(sizeof(double) * mm), *db_ = dm(sizeof(double) * mm), *da = dm(sizeof(double) * mm);
     double *dy = dm(sizeof(double) * mm), *ytry = dm(sizeof(double) * mm), *dycert = dm(sizeof(double) * mm);
-    const int use_float = (mm >= 400) && !getenv("BRISK_DUALDOUBLE");
+    const int use_float = (mm >= 400);
 
     double mu = 0;
     for (int k = 0; k < nb; k++) {
@@ -557,7 +553,7 @@ int dual_solve(Problem *P, const Params *par, Result *R, double *yout, double **
      * is usually a handful of iterations; if r never goes negative the dual has no
      * interior and the trace penalty stays. */
     int phase1_its = 0, phase1_ok = 0;
-    if (penalty && !getenv("BRISK_NOPHASE1")) {
+    if (penalty) {
         const int nb1 = nb - 1;                           /* without the r >= 0 slack */
         double *b1 = dm(sizeof(double) * mm);
         b1[m] = -1.0;
@@ -771,7 +767,6 @@ int dual_solve(Problem *P, const Params *par, Result *R, double *yout, double **
             if (phi < phibest) { phibest = phi; abest = a; }
         }
         if (abest == 0) abest = amax * 0.5;
-        if (getenv("BRISK_DUALSTEP")) printf("     [step: amax %.3e (%d halvings), taken %.3e, mu %.3e, |dy| %.3e, slope %.3e, a_db %.3e, cert %s]\n", amax, tries, abest, muk, sqrt(({double q=0; for (int i=0;i<mm;i++) q+=dy[i]*dy[i]; q;})), slope, a_db, cert_now ? "yes" : "no");
         for (int i = 0; i < mm; i++) y[i] += abest * dy[i];
         if (!have_ub) mu *= (abest > 0.9 ? 0.3 : abest > 0.5 ? 0.6 : 0.9);
     }

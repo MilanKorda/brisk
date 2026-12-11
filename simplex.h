@@ -9,7 +9,8 @@
  * iteration, one plain store, and its objective and largest violation on the problem as read at the end of an optimal solve,
  * which it computes anyway; nothing is computed for the log. The default route's log reads them (main.c) for display only */
 typedef struct { volatile long it; volatile double obj, pinf; volatile int started, ended;
-                 volatile long ninf, nsamp; volatile double tpub, ninf0, tpub0; } SimplexProgress;   /* (10 November 2026: the infeasible rows every
+                 volatile long ninf, nsamp; volatile double tpub, ninf0, tpub0;
+                 volatile double zs, zst; volatile long zn; volatile int zdir; } SimplexProgress;   /* (10 November 2026: the infeasible rows every
                  1,000 dual iterations (ninf at tpub; the first sample ninf0 at tpub0; nsamp the samples), for the race's retirement rule) */
 
 typedef struct {
@@ -18,8 +19,8 @@ typedef struct {
                                    optimal wins; on one thread, or with deterministic, the interior-point method when the
                                    simplex method passes its predicted work), 1 dual simplex,
                                    2 primal simplex, 3 the interior-point method, then the crossover to an optimal basis */
-    double tol_primal;          /* feasibility tolerance on the scaled problem; <= 0: 1e-7 */
-    double tol_dual;            /* optimality (dual feasibility) tolerance; <= 0: 1e-7 */
+    double tol_primal;          /* feasibility tolerance on the scaled problem; <= 0: 1e-6 */
+    double tol_dual;            /* optimality (dual feasibility) tolerance; <= 0: 1e-6 */
     double timelimit;           /* seconds; <= 0: none */
     long maxit;                 /* <= 0: none */
     int verbose;                /* 0 silent, 1 summary lines, 2 iteration log */
@@ -34,6 +35,10 @@ typedef struct {
     const double *xstart;       /* an optimal point that is not basic (n): a basis by the crossover (pushes), then the
                                    primal method; NULL: none */
     const double *ystart;       /* with xstart: optimal row duals (m, as returned in y), for the dual pushes; may be NULL */
+    int ipm_maxit;              /* (a test, 23 November 2026) > 0: the iteration limit of that interior-point method (0: its own) */
+    double ipm_tol;             /* (a test, 23 November 2026) > 0: the tolerance of the interior-point method that gives the crossover its point (0: 1e-8) */
+    double xo_workcap;          /* with xstart (a test, 23 November 2026), > 0: the pushes stop (status 9, SimplexInfo.xo_gaveup) when the work they
+                                   still need, by the work of those made, exceeds this many entries touched */
     int nosymmetry;             /* 1: no reduction by the problem's symmetry */
     double workbudget;          /* > 0: stop (status 6) once the work (entries touched, SimplexInfo.work) exceeds it */
     double (*budget_cb)(void *ctx, double work);   /* if set: called then; a value above the work is the new budget */
@@ -46,13 +51,11 @@ typedef struct {
     int given_perturb;          /* (internal, the sifting on rows: a given basis that is dual feasible is solved with the
                                    costs perturbed, as from the slack basis, instead of the dual method's phase 2 alone) */
     int dual_race;              /* (internal: dual_route as one of the race's two simplex routes, the direct one beside it) */
+    int on_dual;                /* (internal: the problem being solved is the dual of the one given, built by dual_route) */
     int in_dual;                /* (internal: the interior-point route on the dual of a tall problem; dual_route then runs
                                    the interior-point method and the crossover on the dual, which is not dualized again) */
     int ipm_kcorr;              /* the interior-point method's centrality correctors per iteration, plus one (0: chosen
                                    from the cost of a factorization against a solve; k + 1: k, the command line's -lpcorr k) */
-    int aggb_only;              /* (28 October 2026) 1: only the problem presolved once more with the bounded substitution
-                                   (the race's second simplex job); the status -1 when it does not apply or ends without a
-                                   result (a job beside other methods: they decide then) */
     int no_dual_route;          /* (28 October 2026) 1: not through the dual problem of a tall problem (the direct job beside
                                    another simplex job that takes that route) */
     SimplexProgress *prog;      /* (4 November 2026) if not NULL: the progress the race's log shows (above) */
@@ -61,9 +64,22 @@ typedef struct {
                                    that a job beside it that solves the problem itself, which would repeat this solve, stops;
                                    read by simplex_solve at its top level only (its routes get NULL) */
     int *dr_declined;           /* (internal, set by simplex_solve for dual_route: 1 when the route declines) */
-    struct SxCanon *canon;      /* (7 November 2026, BRISK_LPFOLDSCALE) if not NULL: the problem as read on its scaling that does not
-                                   depend on the input's, shared with the caller's folding check (simplex_pre.h, sxpre_canon_get) */
+    int prog_noobj;             /* (3 December 2026; internal) 1: the solve is of an auxiliary problem with another objective (the
+                                   crossover's corner step): its objectives are not published as bounds for race_pause */
+    int prog_neg; double prog_off;   /* (3 December 2026; internal) the map from this solve's objective (minimized, with the problem's
+                                   constant) to that of the problem the race runs on: z = (prog_neg ? -1 : 1) * objective + prog_off.
+                                   The route through the dual problem sets it for its solve; the dual simplex method's second phase
+                                   publishes z in SimplexProgress (zs at the time zst, the count zn, zdir = +1 when z rises to the
+                                   optimal value, -1 when it falls to it), for race_pause */
     int in_rowsift;             /* (internal) a solve on a set of rows of the row sifting */
+    /* (2 December 2026; internal) the interior-point job's hooks in the default route's race (simplex.c, race_pause): called
+     * at each iteration of the interior-point method (LpIpmOpts.iter_cb) and when its iterations have ended; the wall time of
+     * its last factorization in milliseconds (LpIpmOpts.fact_ms) */
+    void (*ipm_iter)(void *ctx, int it, double pobj, double err, double zp, double zd, double zpc, double zdc); void (*ipm_end)(void *ctx); void *ipm_ctx; volatile int *ipm_fact_ms;
+    /* (2 December 2026; internal, a test) the crossover's pushes in the same race: called about every 50 ms of the pushes with
+     * the phase (0 the dual pushes, 1 the primal ones, 2 their end), the pushes made in the phase and the pushes left of each
+     * kind (race_xo_push, simplex.c) */
+    void (*xo_push)(void *ctx, int phase, long done, long dleft, long pleft);
 } SimplexOpts;
 
 /* basis status of a column or row */
@@ -82,11 +98,15 @@ typedef struct {
                                    dir_j = +1 for a column that may increase, -1 for one that may decrease */
     int ray_sign;
     int m_reduced, n_reduced;   /* the presolved problem's size */
+    int n_narrow;               /* (24 November 2026) columns the presolve took as fixed because their bounds differ by less than the accuracy */
     int dualized;               /* 1: solved through its dual problem (a tall problem), then from the dual's basis */
     int sym_m, sym_n;           /* > 0: solved on the classes of its symmetry (rows x columns), then the crossover */
     long pushes;                /* the crossover's pushes */
+    double t_xo;                /* the crossover's time: its pushes and the simplex iterations that follow them */
+    double xo_rest;             /* (with xo_gaveup) the work the pushes still needed by their estimate, in entries touched */
+    int xo_gaveup;              /* (23 November 2026, a test) the crossover's pushes stopped at their work limit (SimplexOpts.xo_workcap) */
     int ipm_iters; double t_ipm;  /* method 3: the interior-point method's iterations and time */
-    int auto_ipm;               /* method 0: the interior-point method was chosen, after iters_first iterations of the
+    int auto_ipm;               /* (2: because the memory left did not hold both methods at once, 8 December 2026) method 0: the interior-point method was chosen, after iters_first iterations of the
                                    simplex method in t_first seconds (counted in iters and time) */
     long iters_first; double t_first;
     int raced;                  /* method 0: the interior-point method ran beside the simplex method (the race by the clock) */
@@ -98,14 +118,13 @@ typedef struct {
     int st_presolved; double t_presolved;
     int fin_target;             /* status 4 only from the final check on the problem as given: its violations stayed above the
                                    target while the basis is optimal by the method's own tolerances */
+    int fin_above;              /* status 0 with a basis above the target: the final rounds tried the target, did not reach it,
+                                   and accepted a basis within 1e-6 on the scaled problem (8 December 2026) */
 } SimplexInfo;
 
 /* x (n), the row activities ax (m, may be NULL), the row duals y (m) and the reduced costs z (n) with z = c - A'y
  * (for a maximization: of the problem as written, so that z >= 0 at a lower bound means optimal for the minimum of -c);
  * the basis status of the columns cstat (n) and of the rows rstat (m) (may be NULL). Returns the status. */
-/* (28 October 2026) whether the bounded substitution can remove enough columns to be tried on L (an upper bound by a scan,
- * no presolve): the default LP route starts its job (SimplexOpts.aggb_only) only then */
-int simplex_aggb_possible(const LpProb *L);
 /* (28 October 2026) whether the simplex method would solve L through its dual problem (its size rule on L as read) */
 int simplex_dual_route_possible(const LpProb *L);
 /* every column at the bound its cost prefers, when that point satisfies every row: optimal (1, the outputs filled as
@@ -136,5 +155,6 @@ int simplex_solve_sedumi(const SedumiProb *P, const SimplexOpts *o, double *x, d
 void *sx_asread_new(const LpProb *asread, const LpProb *presolved, int verbose);
 int sx_asread_cb(void *ctx, double flops);
 int sx_asread_declined(const void *ctx);
+double sx_asread_dthr(const void *ctx);   /* (16 November 2026: the dense-column choice the comparison made on the problem as read) */
 void sx_asread_free(void *ctx);
 #endif

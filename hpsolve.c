@@ -40,7 +40,6 @@ typedef struct {
     double level_best;                     /* the best error of the last level (best_err is that of the iterate handed over) */
     double ray_res;                        /* an infeasibility verdict: the relative residual of the iterate's improving direction */
     double accept;                         /* the error at which the level's end counts as reached (no handover below it) */
-    double sick;                           /* > 0: a level ends once <X,Z> is below sick * error twice in a row (off) */
     int maxit, verbose;
     double fast;                           /* the fast end: 1 - gamma = fast * rho (0: off) */
     int method, cgmax;                     /* 0 interior point, 1 ALM / semismooth Newton, 2 low rank */
@@ -478,7 +477,7 @@ static double hp_envelope(const HPJob *J, const int *pos, int **rowfst) {
 static int *hp_schur_order(HPJob *J) {
     const int m = J->m;
     J->mfst = NULL;
-    if (m < 64 || getenv("BRISK_HPNOORDER")) return NULL;
+    if (m < 64) return NULL;
     const double env0 = hp_envelope(J, NULL, NULL);
     if (env0 < 0.05 * (double)m * m) { (void)hp_envelope(J, NULL, &J->mfst); return NULL; }   /* narrow as it is */
     /* cliques: SDP blocks and LP variables; members by clique, cliques by constraint */
@@ -787,7 +786,7 @@ int brisk_lammin_ge_mp(int n, const double *M, double need, int bits) {
     for (int it = 0; it < 4; it++) c = need + (2.02 * (g * (tr + n * fabs(c)) + u * fmax(dmax, fabs(c))) + 1e-290);
     fesetround(rm0);
     if (!(c > need)) { mpx_L = L0; mpx_W = W0; return -1; }
-    uint64_t *W = (uint64_t *)calloc((size_t)n * n * Wm + 1, sizeof(uint64_t));
+    uint64_t *W = (uint64_t *)brisk_try_calloc((size_t)n * n * Wm + 1, sizeof(uint64_t));
     if (!W) { mpx_L = L0; mpx_W = W0; return -1; }
     uint64_t cm[MPX_MAXL + 2], t[MPX_MAXL + 2];
     mpx_setd(cm, c);
@@ -958,8 +957,9 @@ static double hp_interior1(HPJob *J, double relerr, double sfac, double fixmu, d
         const double pinf = J->best_pinf, dinf = sqrt(dz2) / (1 + sqrt(nz));
         *perr = fmax(pinf, dinf);
         if (fixmu > 0) break;
-        if (!(ximin > (getenv("BRISK_HPXI") ? atof(getenv("BRISK_HPXI")) : 1e-12) * ximax) && murel < 1e-1 && trial < 9) continue;
-        if (fmax(pinf, dinf) <= (getenv("BRISK_HPSTARTK") ? atof(getenv("BRISK_HPSTARTK")) : kacc) * murel || murel >= 1e-1 || trial >= 9) break;
+#define HP_START_XIRATIO 1e-12   /* the start: the smallest lifted eigenvalue at least this fraction of the largest, else a larger mu */
+        if (!(ximin > HP_START_XIRATIO * ximax) && murel < 1e-1 && trial < 9) continue;
+        if (fmax(pinf, dinf) <= kacc * murel || murel >= 1e-1 || trial >= 9) break;
     }
     for (int k = 0; k < nb; k++) { free(Vs[k]); free(ws[k]); free(Zt[k]); }
     free(Vs); free(ws); free(Zt); free(Xd); free(Zd);
@@ -987,7 +987,7 @@ static double hp_interior(HPJob *J, double relerr) {
     static const double sf[4] = { 1.0, 1e-3, 1e3, 1e-6 };
     double e = 0, murel = hp_interior1(J, relerr, 1.0, 0.0, 3000.0, Xin, Zin, &e);
     const double mu0 = fmin(fmax(10.0 * relerr, 1e-9), 1e-1);
-    if ((murel > 999.0 * mu0 || e > 1e-2) && !getenv("BRISK_HPNOBAL")) {
+    if (murel > 999.0 * mu0 || e > 1e-2) {
         int best = 0, last = 0; double bmu = murel, be = e;
         for (int c = 1; c < 4; c++) {
             double ec = 0; const double mc = hp_interior1(J, relerr, sf[c], 0.0, 100.0, Xin, Zin, &ec);
@@ -1017,6 +1017,11 @@ static double hp_interior(HPJob *J, double relerr) {
  * their check, brisk_hp_cert_digits(); the solution with those of -prec)
  * (blocks from 0; a matrix block row by row, n*n values; an LP block its n values). */
 static struct { int digits, cdigits, Lm, m, nb, *bs; uint64_t **X, **Z, *y, *pobj, *dobj; int bside; uint64_t *bound, *bnd[2], **certX, *certy; } g_hp_last;
+static void hp_last_free(void);
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the last
+ * high-precision result freed (the next high-precision solve replaces it) */
+void hp_abort_reset(void) { hp_last_free(); }
 static void hp_last_free(void) {
     for (int k = 0; k < g_hp_last.nb; k++) { if (g_hp_last.X) free(g_hp_last.X[k]); if (g_hp_last.Z) free(g_hp_last.Z[k]); if (g_hp_last.certX) free(g_hp_last.certX[k]); }
     free(g_hp_last.X); free(g_hp_last.Z); free(g_hp_last.y); free(g_hp_last.pobj); free(g_hp_last.dobj); free(g_hp_last.bs); free(g_hp_last.bound);
@@ -1029,11 +1034,11 @@ static void hp_last_free(void) {
 #define HP_API
 #endif
 void brisk_hp_clear(void) { hp_last_free(); }
-HP_API int brisk_hp_digits(void) { return g_hp_last.digits; }
-HP_API int brisk_hp_cert_digits(void) { return g_hp_last.cdigits ? g_hp_last.cdigits : g_hp_last.digits; }
-HP_API int brisk_hp_nblk(void) { return g_hp_last.nb; }
-HP_API int brisk_hp_blocksize(int block) { return block >= 0 && block < g_hp_last.nb ? g_hp_last.bs[block] : 0; }   /* negative: LP */
-HP_API long long brisk_hp_count(int what, int block) {
+HP_API int brisk_hp_digits(void) { BRISK_API_GUARD(); return g_hp_last.digits; }
+HP_API int brisk_hp_cert_digits(void) { BRISK_API_GUARD(); return g_hp_last.cdigits ? g_hp_last.cdigits : g_hp_last.digits; }
+HP_API int brisk_hp_nblk(void) { BRISK_API_GUARD(); return g_hp_last.nb; }
+HP_API int brisk_hp_blocksize(int block) { BRISK_API_GUARD(); return block >= 0 && block < g_hp_last.nb ? g_hp_last.bs[block] : 0; }   /* negative: LP */
+HP_API long long brisk_hp_count(int what, int block) { BRISK_API_GUARD();
     if (!g_hp_last.digits) return 0;
     if (what == 0 || what == 1) return g_hp_last.pobj ? 1 : 0;
     if (what == 5) return g_hp_last.bound ? 1 : 0;                 /* the rigorous bound of -bound / -certify-x / -certify-y */
@@ -1044,7 +1049,7 @@ HP_API long long brisk_hp_count(int what, int block) {
     if ((what == 3 || what == 4) && block >= 0 && block < g_hp_last.nb) { const long long n = g_hp_last.bs[block]; return n < 0 ? -n : n * n; }
     return 0;
 }
-HP_API long long brisk_hp_text(int what, int block, char *buf, long long len) {
+HP_API long long brisk_hp_text(int what, int block, char *buf, long long len) { BRISK_API_GUARD();
     const long long cnt = brisk_hp_count(what, block);
     if (cnt <= 0) return 0;
     const int nd = what >= 8 ? brisk_hp_cert_digits() : g_hp_last.digits;
@@ -1084,7 +1089,9 @@ static double hp_tolf(double v) { return v < 1e-290 ? 1e-290 : v; }
  * Returns 1 (certified), 0 (not), -1 (not run); *viol the violation. */
 static int g_hp_inray = 0;
 int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, const BriskResult *warm, const Params *par, int kind, int digits, double tol, const char *yfile, const char *xfile, const char *zfile);
-static int hp_ray_check(const PSOrig *O, int dinf, const Params *par, double tleft, int kind, int digits, double *viol, int *prec) {
+/* (8 December 2026, ISSUES 978: the certificate was checked and then dropped; the iterate went out in its place) keep: the
+ * result whose y (primal infeasible) or X (dual infeasible) certified the verdict, handed to the caller (NULL: freed) */
+static int hp_ray_check(const PSOrig *O, int dinf, const Params *par, double tleft, int kind, int digits, double *viol, int *prec, BriskResult *keep) {
     *viol = INFINITY;
     const int m = O->m, nb = O->nblk;
     size_t nid = 0;
@@ -1132,6 +1139,7 @@ static int hp_ray_check(const PSOrig *O, int dinf, const Params *par, double tle
     const int have0 = r0.status >= 0 && r0.status != 1 && r0.status != 2 && r0.have_x && r0.X && r0.y;
     if (have0) ok = ps_infeas_check(O, dinf ? r0.X : NULL, dinf ? NULL : r0.y, dinf ? 2 : 1, &obj, viol, NULL) == 1;
     *prec = 0;
+    if (ok && keep) { *keep = r0; memset(&r0, 0, sizeof r0); }
     if (!ok) {
         BriskResult r; memset(&r, 0, sizeof r);
         g_hp_inray = 1;
@@ -1139,6 +1147,7 @@ static int hp_ray_check(const PSOrig *O, int dinf, const Params *par, double tle
         g_hp_inray = 0;
         *prec = 1;
         if (r.have_x && (rr == 0 || rr == 10)) ok = ps_infeas_check(O, dinf ? r.X : NULL, dinf ? NULL : r.y, dinf ? 2 : 1, &obj, viol, NULL) == 1;
+        if (ok && keep) { *keep = r; memset(&r, 0, sizeof r); }
         brisk_result_free(&r);
     }
     brisk_result_free(&r0);
@@ -1192,7 +1201,7 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
      * eliminations then leave the reduced problem exact to the working precision */
     const int use_pre = !getenv("BRISK_HPNOPRE");
     /* (and the room for the extension levels: twice the target) */
-    const int max_ext = getenv("BRISK_HPEXT") ? atoi(getenv("BRISK_HPEXT")) : par->hp_ext;
+    const int max_ext = par->hp_ext;
     { const int g = use_pre ? 192 : 64; mpx_set_prec(target_bits + (max_ext > 0 && target_bits + 64 > g ? target_bits + 64 : g)); }
     J->Lm = mpx_L;
     if (data ? hp_from_data(data, J) : hp_read(fname, J)) { hp_free(J); return 2; }
@@ -1239,7 +1248,7 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
             /* the double solution in the reduced layout (none after a chordal decomposition:
              * the reduced problem then starts in its own double level) */
             double **X3 = NULL, **Z3 = NULL, *y3 = NULL;
-            const int wok = warm && warm->nblk == red_.Jfull.nblk && warm->m == red_.Jfull.m && warm->X && warm->y && !getenv("BRISK_HPREDCOLD")
+            const int wok = warm && warm->nblk == red_.Jfull.nblk && warm->m == red_.Jfull.m && warm->X && warm->y
                             && hp_red_fwd(&red_, warm->X, warm->Z, warm->y, &X3, &Z3, &y3);
             if (warm == &warm2_) { for (int k = 0; k < warm2_.nblk; k++) { free(warm2_.X[k]); if (warm2_.Z) free(warm2_.Z[k]); } free(warm2_.X); free(warm2_.Z); }
             if (wok) { warm3_ = *warm_in; warm3_.nblk = J->nblk; warm3_.m = J->m; warm3_.X = X3; warm3_.Z = Z3; warm3_.y = y3; warm = &warm3_; }
@@ -1259,7 +1268,7 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
         const int want = ed ? atoi(ed) : (par->fom <= 0 && par->lralm <= 0 && npos - m_orig <= 0.6 * m_orig && npos < 2e5 && (!warm || warm->Z));   /* (interior-point method only) */
         if (want && hp_dualize(J, &Jd_) == 0) { JB = &Jd_; dualized = 1; }
     }
-    HPPre *pre = use_pre ? hp_presolve(JB, &Jr_, par->verbose >= 0, !dualized || !getenv("BRISK_HPNODUALFACE")) : NULL;
+    HPPre *pre = use_pre ? hp_presolve(JB, &Jr_, par->verbose >= 0, 1) : NULL;
     if (dualized && !pre) { hp_free(&Jd_); JB = J; dualized = 0; pre = hp_presolve(JB, &Jr_, par->verbose >= 0, 1); }
     if (dualized && par->verbose >= 0) printf("presolve: the dual form (%d rows over the positions of the cone, %d after the elimination of y; m was %d)\n", JB->m, Jr_.m, m_orig);
     const int nb_base = JB->nblk, m_base = JB->m;
@@ -1297,11 +1306,13 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
     J->maxit = par->maxit > 0 ? 10 * par->maxit : 1000;
     J->method = par->lralm > 0 ? 2 : par->fom > 0 ? 1 : 0;
     if (J->method == 2) lr_build(J);
-    J->cgmax = getenv("BRISK_HPCG") ? atoi(getenv("BRISK_HPCG")) : 0; J->sigfac = getenv("BRISK_HPSIG") ? atof(getenv("BRISK_HPSIG")) : 0;
-    { const char *e = getenv("BRISK_HPREG"); J->pivreg = e ? atof(e) : 0.0; }
-    J->dep = getenv("BRISK_HPNODEP") ? NULL : (int *)calloc((size_t)m + 1, sizeof(int));
-    J->ncen = getenv("BRISK_HPCEN") ? atoi(getenv("BRISK_HPCEN")) : 6;
-    J->fast = getenv("BRISK_HPFAST") ? atof(getenv("BRISK_HPFAST")) : 1.0;
+    J->cgmax = 0; J->sigfac = 0;      /* (0: each method's own CG limit and penalty growth; read by hpfom.inc and hplr.inc) */
+    J->pivreg = 0.0;
+    J->dep = (int *)calloc((size_t)m + 1, sizeof(int));
+#define HP_NCEN 6       /* the centring steps after a fast step */
+#define HP_FAST 1.0     /* the fast end: 1 - gamma = HP_FAST * rho */
+    J->ncen = HP_NCEN;
+    J->fast = HP_FAST;
     J->timelimit = par->timelimit;
     /* the ladder: double, dd, [qd], [mpx at doubling precisions up to the target] */
     int lk[40], lb[40], nl = 0;
@@ -1394,7 +1405,8 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
         J->best_err = 1e300;
         J->have_iter = 1; lev0 = 1;
         if (dualized) { for (int k = 0; k < nb_base; k++) free(WX[k]); free(WX); free(Wy); }
-        if (nx > 0 && nz > 0) J->sigma = sqrt(nx / nz) * (getenv("BRISK_HPSIG0") ? atof(getenv("BRISK_HPSIG0")) : 1e6);
+#define HP_ALM_SIGMA0 1e6   /* the first ALM penalty, times |X| / |Z| of the double solution */
+        if (nx > 0 && nz > 0) J->sigma = sqrt(nx / nz) * HP_ALM_SIGMA0;
     } else if (warm_ok && !dualized) {
         /* the double solution as the starting point: X, y exactly; sigma from the sizes of X and Z */
         double nx = 0, nz = 0;
@@ -1407,7 +1419,7 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
         }
         for (int p = 0; p < m; p++) mpx_setd(J->y + (size_t)p * Wm, warm->y[p]);
         J->have_iter = 1; lev0 = 1;
-        if (nx > 0 && nz > 0) J->sigma = sqrt(nx / nz) * (getenv("BRISK_HPSIG0") ? atof(getenv("BRISK_HPSIG0")) : 1e6);
+        if (nx > 0 && nz > 0) J->sigma = sqrt(nx / nz) * HP_ALM_SIGMA0;
     }
     if (lev0 == 1 && J->method == 0) {
         /* interior-point method from a double solution: an interior, centred point near it
@@ -1429,10 +1441,6 @@ int brisk_hp_run(const char *fname, const BriskData *data, BriskResult *res, con
     HPJob keep; int have_keep = 0, keep_lev = 0, keep_it[40];
     if (lev0 == 1 && J->method == 0) start_err = hp_start_err;
     levs = lev0;
-    /* experiment (14 October, a user's suggestion: "start with the selected high precision right from the
-     * first iteration"): BRISK_HPLEV0=<k> starts the ladder cold at level k (1 dd, 2 qd, 3 the first mp level)
-     * instead of from the double solution */
-    if (getenv("BRISK_HPLEV0")) { const int k = atoi(getenv("BRISK_HPLEV0")); if (k >= 0 && k < nl) { J->have_iter = 0; lev0 = 0; levs = k; if (J->verbose > 1) printf("     cold start at level %d\n", k); } }
 /* BRISK_HPDBG: the iterate remeasured (Z = C - A*(y) formed again) at the bookkeeping points after the ladder */
 #define HP_DBG_MEASURE(tag) do { if (getenv("BRISK_HPDBG") && J->have_iter) { const double e0 = J->best_err, p0 = J->best_pinf, d0 = J->best_dinf; hp_measure(J, J->X, J->y, J->Z, J->tol); printf("       [%s: remeasured err %.1e pinf %.1e dinf %.1e (recorded err %.1e pinf %.1e dinf %.1e)]\n", tag, J->best_err, J->best_pinf, J->best_dinf, e0, p0, d0); J->best_err = e0; J->best_pinf = p0; J->best_dinf = d0; } } while (0)
 hp_again:
@@ -1446,8 +1454,6 @@ hp_again:
         {   /* can a higher precision follow? (the next level, or an extension: see below) */
             const int nbx = lk[nl - 1] == 1 ? 212 : 2 * lb[nl - 1] > 64 * (J->Lm - 1) ? 64 * (J->Lm - 1) : 2 * lb[nl - 1];
             J->more = J->method == 0 && lev >= 1 && (lev < nl - 1 || (next < max_ext && nl < 39 && nbx > lb[nl - 1] + 32));
-            J->sick = getenv("BRISK_HPSICK") ? atof(getenv("BRISK_HPSICK")) : 0.0;
-            if (getenv("BRISK_HPNOHAND")) J->more = 0;
             J->accept = J->level_tol > J->tol ? J->level_tol : tol > 0 ? tol : hp_tolf(ldexp(1.0, -(int)(0.60 * final_bits)));
         }
         if (lk[lev] == 3) { mpx_set_prec(lb[lev]); if (mpx_L > J->Lm) { mpx_L = J->Lm; mpx_W = mpx_L + 2; } }
@@ -1461,7 +1467,7 @@ hp_again:
              * whose Schur complement becomes singular in the limit (no interior: moment
              * relaxations, gpp) skipping gains many digits; on others (hinf2) it loses them.
              * The higher levels use the winner (the decision is made where it is cheap). */
-            const int retry = lev == 1 && J->have_iter && !getenv("BRISK_HPNORETRY") && !getenv("BRISK_HPREG");
+            const int retry = lev == 1 && J->have_iter;
             const int have0 = J->have_iter;
             uint64_t **sX = NULL, **sZ = NULL, *sy = NULL;
             const size_t Wm_ = (size_t)J->Lm + 2;
@@ -1475,7 +1481,7 @@ hp_again:
                 sy = (uint64_t *)malloc((size_t)m * Wm_ * sizeof(uint64_t)); memcpy(sy, J->y, (size_t)m * Wm_ * sizeof(uint64_t));
             }
 #define HP_IPM_LEVEL() (lk[lev] == 0 ? ipm_f64(J) : lk[lev] == 1 ? ipm_dd(J) : lk[lev] == 2 ? ipm_qd(J) : ipm_mp(J))
-            if (!getenv("BRISK_HPREG")) J->pivreg = skip_pref ? 0.9 : 0.0;
+            J->pivreg = skip_pref ? 0.9 : 0.0;
             const double pm[5] = { J->best_pinf, J->best_dinf, J->best_gap, J->best_compl, J->best_err };
             const int upper = lev > levs || next > 0;       /* a level above another one (an extension level starts at levs) */
             const int have_spare = spare_.have && upper;
@@ -1671,7 +1677,6 @@ hp_again:
         J->have_iter = JR->have_iter; J->ray_res = JR->ray_res;
         if (JR->have_iter) {
             const double red_err = JR->best_err;
-            const double accept0 = tol > 0 ? tol : hp_tolf(ldexp(1.0, -(int)(0.60 * final_bits)));
             if (getenv("BRISK_HPDBG")) { const double e0 = JR->best_err, p0 = JR->best_pinf; hp_measure(JR, JR->X, JR->y, JR->Z, JR->tol); printf("       [reduced problem remeasured: err %.1e pinf %.1e dinf %.1e gap %.1e (solver: err %.1e pinf %.1e)]\n", JR->best_err, JR->best_pinf, JR->best_dinf, JR->best_gap, e0, p0); }
             hp_postsolve(pre, J, JR, JR->X, JR->y, J->X, J->y, 0.0);
             hp_measure(J, J->X, J->y, J->Z, JR->tol);
@@ -1680,20 +1685,10 @@ hp_again:
              * positive semidefinite on the face (V' Z V is the Z of the reduced problem), which
              * with A_p X = 0 for the certificates is all that weak duality needs: b'y is a lower
              * bound and <X, Z> the gap. Its semidefiniteness is therefore measured on the face
-             * (the reduced problem's value). BRISK_HPFACEDUAL: instead a multiplier large enough
-             * for Z itself to be positive semidefinite to the tolerance (of the order 1 / tol). */
+             * (the reduced problem's value). */
             if (pre->nface) {
-                double tface = 0;
-                for (int tr = 0; getenv("BRISK_HPFACEDUAL") && J->best_dinf > accept0 && tr < 5; tr++) {
-                    tface = (tr == 0 ? 1.0 : tface * accept0 * 1e4) / accept0;
-                    hp_postsolve(pre, J, JR, JR->X, JR->y, J->X, J->y, tface);
-                    hp_measure(J, J->X, J->y, J->Z, JR->tol);
-                }
-                if (tface > 0) { if (J->verbose) printf("presolve: the constraints removed by face reductions have the multiplier %.0e\n", tface); }
-                else {
-                    J->best_dinf = JR->best_dinf; face_dual = 1;
-                    J->best_err = fmax(fmax(J->best_pinf, J->best_dinf), fmax(fabs(J->best_gap), fabs(J->best_compl)));
-                }
+                J->best_dinf = JR->best_dinf; face_dual = 1;
+                J->best_err = fmax(fmax(J->best_pinf, J->best_dinf), fmax(fabs(J->best_gap), fabs(J->best_compl)));
             }
             if (J->verbose > 1) printf("     postsolve: error %.1e on the reduced problem, %.1e on the problem as read\n", red_err, J->best_err);
             const double accept = tol > 0 ? tol : hp_tolf(ldexp(1.0, -(int)(0.60 * final_bits)));
@@ -1884,13 +1879,15 @@ hp_again:
     }
     for (int a = 0; a < nap; a++) { hpc_free_blocks(ap[a].X, nb_orig); free(ap[a].y); }
     hpc_free_blocks(DirX, nb_orig); free(diry);
-    /* 23 October 2026 (ISSUES 256): an infeasibility verdict checked by the solution of its ray problem (hp_ray_check;
-     * BRISK_HPRAYCHECK=0: not) */
+    /* 23 October 2026 (ISSUES 256): an infeasibility verdict checked by the solution of its ray problem (hp_ray_check) */
     int ray_cert = -1, ray_prec = 0; double ray_viol = INFINITY, t_ray = 0;
-    if ((rc == 4 || rc == 5) && !g_hp_inray && !bside && !(getenv("BRISK_HPRAYCHECK") && atoi(getenv("BRISK_HPRAYCHECK")) == 0)) {
+    BriskResult rayres; memset(&rayres, 0, sizeof rayres); rayres.status = -1;     /* (the certificate kept for the result) */
+    int ray_nb = 0, *ray_bs = NULL;                                                  /* (the blocks of the problem it was checked on) */
+    if ((rc == 4 || rc == 5) && !g_hp_inray && !bside) {
         const double tr0 = wtime();
         PSOrig *Oc = hp_psorig(J);
-        ray_cert = hp_ray_check(Oc, rc == 5, par, par->timelimit > 0 ? par->timelimit - (tr0 - J->tstart) : 0, kind, digits, &ray_viol, &ray_prec);
+        ray_cert = hp_ray_check(Oc, rc == 5, par, par->timelimit > 0 ? par->timelimit - (tr0 - J->tstart) : 0, kind, digits, &ray_viol, &ray_prec, res ? &rayres : NULL);
+        if (ray_cert == 1 && (ray_bs = (int *)brisk_try_malloc(sizeof(int) * (size_t)(Oc->nblk + 1)))) { ray_nb = Oc->nblk; memcpy(ray_bs, Oc->bs, sizeof(int) * (size_t)ray_nb); }
         ps_orig_free(Oc);
         t_ray = wtime() - tr0;
     }
@@ -2098,6 +2095,22 @@ hp_again:
             for (size_t i = 0; i < len; i++) { res->X[k][i] = mpx_getd(J->X[k] + i * Wm); res->Z[k][i] = mpx_getd(J->Z[k] + i * Wm); }
         }
         res->have_x = J->have_iter;
+        /* (8 December 2026, ISSUES 978) an infeasibility verdict: the certificate its ray problem gave, checked on the problem as
+         * read (hp_ray_check), in place of the iterate: y and Z = -A'y (the ray problem's Z on these blocks: its C is 0 there)
+         * for primal infeasibility, X for dual infeasibility. A verdict without that check (in the bound mode) claims none */
+        if (res->status == 1 || res->status == 2) {
+            int same = ray_cert == 1 && ray_nb == nb && rayres.status >= 0;
+            for (int k = 0; same && k < nb; k++) same = ray_bs[k] == J->bs[k];
+            res->pkind = res->dkind = 0;
+            if (same && res->status == 1 && rayres.y) {
+                memcpy(res->y, rayres.y, sizeof(double) * (size_t)m);
+                for (int k = 0; k < nb; k++) { free(res->Z[k]); res->Z[k] = rayres.Z ? rayres.Z[k] : NULL; if (rayres.Z) rayres.Z[k] = NULL; }
+                res->dkind = 2;
+            } else if (same && res->status == 2 && rayres.X && rayres.have_x) {
+                for (int k = 0; k < nb; k++) { free(res->X[k]); res->X[k] = rayres.X[k]; rayres.X[k] = NULL; }
+                res->pkind = 2;
+            }
+        }
         res->bound_side = 0; res->bound_rigorous = NAN; res->n_resolves = 0; res->t_resolves = 0;
         for (int sd = 1; sd <= 2; sd++) {
             /* each side asked for; the certificate rounded to doubles (all its digits: -boundx /
@@ -2131,6 +2144,7 @@ hp_again:
         }
         snprintf(res->cause, sizeof(res->cause), "%s", rc == 0 ? "" : rc == 1 ? "the accuracy this precision can reach on this problem; a higher -prec goes further" : "");
     }
+    brisk_result_free(&rayres); free(ray_bs);
     /* the solution stays available as text (brisk_hp_text) */
     hp_last_free();
     g_hp_last.digits = nd; g_hp_last.cdigits = ndw; g_hp_last.Lm = J->Lm; g_hp_last.m = m; g_hp_last.nb = nb;

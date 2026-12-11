@@ -14,7 +14,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************/
 /*! This function performs a node-based FM refinement */
 /**************************************************************************/
@@ -146,7 +145,6 @@ void FM_2WayNodeRefine2Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
       moved[higain] = nswaps;
       swaps[nswaps] = higain;  
 
-
       /**********************************************************
       * Update the degrees of the affected nodes
       ***********************************************************/
@@ -193,7 +191,6 @@ void FM_2WayNodeRefine2Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
             printf("Moved %6"PRIDX" to %3"PRIDX", Gain: %5"PRIDX" [%5"PRIDX"] [%4"PRIDX" %4"PRIDX"] \t[%5"PRIDX" %5"PRIDX" %5"PRIDX"]\n", higain, to, g[to], g[other], vwgt[u[to]], vwgt[u[other]], pwgts[0], pwgts[1], pwgts[2]));
 
     }
-
 
     /****************************************************************
     * Roll back computation 
@@ -251,7 +248,6 @@ void FM_2WayNodeRefine2Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
 
   WCOREPOP;
 }
-
 
 /*************************************************************************/
 /*! This function performs a node-based FM refinement. 
@@ -362,7 +358,6 @@ void FM_2WayNodeRefine1Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
       where[higain]  = to;
       swaps[nswaps]  = higain;  
 
-
       /**********************************************************
       * Update the degrees of the affected nodes
       ***********************************************************/
@@ -402,14 +397,12 @@ void FM_2WayNodeRefine1Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
       mptr[nswaps+1] = nmind;
       IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->Aux1Tmr));
 
-
       IFSET(ctrl->dbglvl, METIS_DBG_MOVEINFO,
             printf("Moved %6"PRIDX" to %3"PRIDX", Gain: %5"PRIDX" [%5"PRIDX"] \t[%5"PRIDX" %5"PRIDX" %5"PRIDX"] [%3"PRIDX" %2"PRIDX"]\n", 
                 higain, to, (vwgt[higain]-rinfo[higain].edegrees[other]), vwgt[higain], 
                 pwgts[0], pwgts[1], pwgts[2], nswaps, limit));
     }
     IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->Aux3Tmr));
-
 
     /****************************************************************
     * Roll back computation 
@@ -467,7 +460,6 @@ void FM_2WayNodeRefine1Sided(ctrl_t *ctrl, graph_t *graph, idx_t niter)
 
   WCOREPOP;
 }
-
 
 /*************************************************************************/
 /*! This function balances the left/right partitions of a separator 
@@ -560,7 +552,6 @@ void FM_2WayNodeBalance(ctrl_t *ctrl, graph_t *graph)
 
     IFSET(ctrl->dbglvl, METIS_DBG_MOVEINFO,
           printf("Moved %6"PRIDX" to %3"PRIDX", Gain: %3"PRIDX", \t[%5"PRIDX" %5"PRIDX" %5"PRIDX"]\n", higain, to, vwgt[higain]-rinfo[higain].edegrees[other], pwgts[0], pwgts[1], pwgts[2]));
-
 
     /**********************************************************
     * Update the degrees of the affected nodes

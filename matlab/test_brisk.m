@@ -88,8 +88,14 @@ Am = [Aq, sprandn(5, 9, 0.5)]; bm = Am * [xq; Sx(:)]; cm = Am' * randn(5, 1) + [
 [x, ~, info] = brisk_sedumi(Am, bm, cm, Km, struct('verbose', 0));
 nfail = nfail + check('SeDuMi second-order cones with a PSD block', info.numerr <= 1 && norm(Am * x - bm) < 1e-6 * (1 + norm(bm)) && ...
     abs(info.pobj - info.dobj) < 1e-6 * (1 + abs(info.pobj)) && x(6) >= norm(x(7:9)) - 1e-7 && min(eig(reshape(x(17:25), 3, 3))) > -1e-7);
-[~, ~, info] = brisk_sedumi(sparse([0 1 0]), 0, [1; 0; 2], struct('q', 3), struct('verbose', 0));   % x2 = 0 on the cone, min x1 + 2 x3: unbounded along (1, 0, -1)
+[xu, ~, info] = brisk_sedumi(sparse([0 1 0]), 0, [1; 0; 2], struct('q', 3), struct('verbose', 0));   % x2 = 0 on the cone, min x1 + 2 x3: unbounded along (1, 0, -1)
 nfail = nfail + check('an unbounded second-order cone program is reported (dinf)', info.dinf == 1);
+% (8 December 2026) the certificates: the MEX gives them apart from the points (info.brisk.ray, farkas_y), brisk_sedumi in x and y as SeDuMi
+nfail = nfail + check('dinf: x is the ray (c''x < 0, A x = 0, x in the cone)', info.brisk.primal_kind == 2 && xu(1) + 2 * xu(3) < 0 && ...
+    abs(xu(2)) <= 1e-9 * abs(xu(1)) && xu(1) >= norm(xu(2:3)) - 1e-9 && isequal(info.brisk.ray, xu));
+[~, yp, info] = brisk_sedumi(sparse([1 0 0]), -1, [1; 0; 0], struct('q', 3), struct('verbose', 0));    % x1 = -1 on the cone: infeasible
+nfail = nfail + check('pinf: y is the Farkas certificate (b''y > 0, -A''y in the cone)', info.pinf == 1 && info.brisk.dual_kind == 2 && ...
+    -yp(1) > 0 && isequal(info.brisk.farkas_y, yp) && isnan(info.brisk.dobj));
 ok = false;
 try
     brisk_sedumi(Aq, bq, cq, struct('f', 2, 'l', 3, 'q', [4 4], 'r', 4));
@@ -202,9 +208,11 @@ for meth = 1:5
     okm = okm && strcmp(im.status, 'OPTIMAL') && norm(xm - [3; 1]) < 1e-6;
 end
 nfail = nfail + check('LP: every method gives the optimum', okm);
-[~, ii] = brisk_lp(1, 1, 2, [], 0, 1);
-[~, iun] = brisk_lp([-1; 0], [1 -1], [], 1, [0; 0], []);
+[xi, ii] = brisk_lp(1, 1, 2, [], 0, 1);
+[xun, iun] = brisk_lp([-1; 0], [1 -1], [], 1, [0; 0], []);
 nfail = nfail + check('LP: infeasible and unbounded', ii.statuscode == 1 && iun.statuscode == 2);
+nfail = nfail + check('LP: no point for a verdict, the ray apart (8 December 2026)', isempty(xi) && isempty(xun) && iun.primal_kind == 2 && ...
+    iun.ray(1) > 0 && iun.ray(1) - iun.ray(2) <= 1e-9 * iun.ray(1) && isempty(iun.y) && (ii.dual_kind == 2) == ~isempty(ii.farkas_y));
 thrown = false; try, brisk_lp([NaN; -2], Al, ll, ul, lbl, ubl); catch, thrown = true; end
 nfail = nfail + check('LP: a NaN cost refused', thrown);
 
@@ -229,9 +237,72 @@ mdl.set_row_bounds(1, 40, Inf);
 [x3c, i3c] = brisk_qp(Hq, [1; 0], Aq, 40, Inf, [3; -50], ubq);
 nfail = nfail + check('QP model: the cost and a row changed, as a cold solve', strcmp(i3.status, 'OPTIMAL') && norm(x3 - x3c) < 1e-8 ...
                        && abs(i3.obj - i3c.obj) < 1e-10);
+mdl.update([0; 1], 20, [], [2; -50], []);
+[x4, i4] = mdl.solve();
+[x4c, i4c] = brisk_qp(Hq, [0; 1], Aq, 20, Inf, [2; -50], ubq);
+nfail = nfail + check('QP model: the cost and the bounds by update, as a cold solve', strcmp(i4.status, 'OPTIMAL') && norm(x4 - x4c) < 1e-8 ...
+                       && abs(i4.obj - i4c.obj) < 1e-10);
+thrown = false; try, mdl.update([1; 2; 3]); catch, thrown = true; end
+nfail = nfail + check('QP model: update refuses a vector of the wrong length', thrown);
 h = mdl.handle; delete(mdl);
 thrown = false; try, brisk_mex('qp_solve', h); catch, thrown = true; end
 nfail = nfail + check('QP model: freed by delete', thrown);
+% (9 December 2026) the MPC model given by its stages against brisk_qp on the same problem in all its variables
+% (x_1..x_N, u_0..u_{N-1}, the slacks of the soft position bounds): two masses, 10 stages, 5 steps, both methods
+dt = 0.2; Am = [1 0 dt 0; 0 1 0 dt; -2*dt dt 1 0; dt -2*dt 0 1]; Bm = [0 0; 0 0; dt 0; -dt dt];
+Nm = 10; Qm = diag([1 1 0.1 0.1]); Rm = 0.1*eye(2); wm = 100;
+for asm = [true false]
+    mm = BriskMpcModel(Nm, 4, 2, [], struct('tol', 1e-10, 'active_set', asm));
+    mm.set('A', Am); mm.set('B', Bm); mm.set('Q', Qm); mm.set('R', Rm);
+    mm.set('ul', -0.5*ones(2,1)); mm.set('uu', 0.5*ones(2,1));
+    mm.set('xl', [-0.8; -0.8; -Inf; -Inf]); mm.set('xu', [0.8; 0.8; Inf; Inf]);
+    mm.set('zl', [wm wm wm wm 0 0]); mm.set('zu', [wm wm wm wm 0 0]);
+    xm = [0.7; -0.6; 0.3; 0]; okm = true;
+    for st = 1:5
+        [um, im] = mm.solve(xm);
+        % the problem in all its variables: z = [x_1..x_N; u_0..u_{N-1}; s]
+        nX = 4*Nm; nU = 2*Nm; ns = 4*Nm; n = nX + nU + ns;
+        Hz = blkdiag(kron(eye(Nm), Qm), kron(eye(Nm), Rm), zeros(ns)); fz = [zeros(nX + nU, 1); wm*ones(ns, 1)];
+        Ae = zeros(nX, n); be = zeros(nX, 1);
+        for k = 1:Nm
+            Ae(4*k-3:4*k, 4*k-3:4*k) = eye(4); Ae(4*k-3:4*k, nX+2*k-1:nX+2*k) = -Bm;
+            if k > 1, Ae(4*k-3:4*k, 4*k-7:4*k-4) = -Am; else, be(1:4) = Am*xm; end
+        end
+        Ai = zeros(2*Nm, n); li = zeros(2*Nm, 1); ui = li; s0 = nX + nU;
+        for k = 1:Nm, for i = 1:2
+            r = 2*(k-1) + i; Ai(r, 4*(k-1) + i) = 1; Ai(r, s0 + 2*r - 1) = 1; Ai(r, s0 + 2*r) = -1; li(r) = -0.8; ui(r) = 0.8;
+        end, end
+        lbz = [-Inf(nX, 1); -0.5*ones(nU, 1); zeros(ns, 1)]; ubz = [Inf(nX, 1); 0.5*ones(nU, 1); Inf(ns, 1)];
+        [xz, iz] = brisk_qp(Hz, fz, [Ae; Ai], [be; li], [be; ui], lbz, ubz, struct('tol', 1e-10));
+        okm = okm && strcmp(im.status, 'OPTIMAL') && norm(um - xz(nX+1:nX+2)) < 1e-5 && abs(im.obj - (iz.obj + 0.5*xm'*Qm*xm)) < 1e-6*(1 + abs(iz.obj)) ...
+              && norm(mm.get('x', 1) - xz(1:4)) < 1e-5;
+        xm = Am*xm + Bm*um + 0.05*[0; 0; 1; -1]*(-1)^st;
+    end
+    nfail = nfail + check(sprintf('MPC model (active_set = %d): 5 steps as brisk_qp on the problem in all its variables', asm), okm);
+    % (10 December 2026) the step with one output (no info struct built) gives the same input as with two
+    u1 = mm.solve(xm); [u2, i2] = mm.solve(xm);
+    nfail = nfail + check(sprintf('MPC model (active_set = %d): the step without info gives the same input', asm), isequal(u1, u2) && strcmp(i2.status, 'OPTIMAL'));
+    thrown = false; try, mm.set('A', eye(3)); catch, thrown = true; end
+    nfail = nfail + check('MPC model: a matrix of the wrong size is refused', thrown);
+    delete(mm);
+end
+% (10 December 2026) a value of the right number of entries in another layout is refused (a transposed matrix, a matrix
+% with one row per stage, a cell entry of another shape: taken silently in the wrong order before); the accepted forms
+% give the same model
+mm = BriskMpcModel(5, 4, 2, 1); Bm = reshape(1:8, 4, 2); bad = { @() mm.set('B', Bm'), @() mm.set('q', ones(2, 2)), ...
+    @() mm.set_stages('q', zeros(6, 4)), @() mm.set_stages('r', zeros(5, 2)), @() mm.set_stages('B', repmat({Bm'}, 1, 5)), ...
+    @() mm.set_stages('q', repmat({ones(2, 2)}, 1, 6)), @() mm.set_stages('q', repmat({ones(4, 1)}, 1, 5)) };
+nthrown = 0; for i = 1:numel(bad), try, bad{i}(); catch, nthrown = nthrown + 1; end; end
+mm.set('A', eye(4)); mm.set('B', Bm); mm.set('Q', eye(4)); mm.set('R', eye(2)); mm.set('C', ones(1, 4)); mm.set('ul', -ones(2, 1)); mm.set('uu', ones(2, 1));
+qm = reshape(0:23, 4, 6) / 10; x0m = [0.3; -0.2; 0.1; 0]; us = {};
+mm.set_stages('q', qm); us{end + 1} = mm.solve(x0m);
+mm.set_stages('q', qm(:)); us{end + 1} = mm.solve(x0m);
+mm.set_stages('q', num2cell(qm, 1)); us{end + 1} = mm.solve(x0m);
+for k = 0:5, mm.set('q', qm(:, k + 1), k); end; us{end + 1} = mm.solve(x0m);
+mm.set_stages('A', repmat(eye(4), 1, 5)); us{end + 1} = mm.solve(x0m);
+nfail = nfail + check('MPC model: values in another layout refused, the accepted layouts give the same steps', ...
+    nthrown == numel(bad) && all(cellfun(@(u) isequal(u, us{1}), us)));
+delete(mm);
 % (the model chooses its method by default; the method asked for gives the same solution)
 mdla = BriskQpModel(Hq, fq, Aq, 10, Inf, lbq, ubq, struct('qpas', true)); [xa1, ia1] = mdla.solve();
 mdli = BriskQpModel(Hq, fq, Aq, 10, Inf, lbq, ubq, struct('qpipm', true)); [xi1, ii1] = mdli.solve();
@@ -247,6 +318,8 @@ nfail = nfail + check('QP: a random QP, the two methods agree', strcmp(ia.status
                        && abs(ia.obj - ib.obj) < 1e-6 * (1 + abs(ia.obj)) && norm(xa - xb) < 1e-4);
 [~, ii] = brisk_qp(Hq, fq, Aq, 10, Inf, [2; -50], [1; 50]);
 nfail = nfail + check('QP: an infeasible QP reported', ii.statuscode == 1);
+nfail = nfail + check('QP: its certificate apart from the multipliers (8 December 2026)', isempty(ii.y) && ...
+    (ii.dual_kind ~= 2 || norm(ii.farkas_z + Aq' * ii.farkas_y) <= 1e-12 * (1 + norm(ii.farkas_y))));
 thrown = false; try, brisk_qp(-Hq, fq, Aq, 10, Inf, lbq, ubq); catch, thrown = true; end
 nfail = nfail + check('QP: a QP that is not convex is refused', thrown);
 thrown = false; try, brisk_qp([1 2; 3 1], fq, Aq, 10, Inf, lbq, ubq); catch, thrown = true; end

@@ -275,7 +275,6 @@ static int al_block(const Block *B, int kblk, int verbose, ACmp **out, int *nmul
     const size_t nn = (size_t)n * n;
     double *V = ax(sizeof(double) * nn), *T2 = ax(sizeof(double) * nn), *T3 = ax(sizeof(double) * nn), *W = ax(sizeof(double) * nn), *w = ax(sizeof(double) * n);
     int *cs = ax(sizeof(int) * (n + 1)), nc = 0, amb = 0;
-    const double te0 = wtime();
     for (int tr = 0; tr < 3; tr++) {
         al_combo(B, nrm, V);
         int lw = -1, liw = -1, info = 0; double wq; int iq;
@@ -294,7 +293,6 @@ static int al_block(const Block *B, int kblk, int verbose, ACmp **out, int *nmul
             else if (g > 1e-9 * sc) amb++;            /* close but not equal: merged (exact, coarser) */
         }
         cs[nc] = n;
-        if (getenv("BRISK_ALGDBG")) printf("   [algebra: block %d n %d try %d: %d clusters, %d ambiguous gaps, %.2fs]\n", kblk + 1, n, tr, nc, amb, wtime() - te0);
         if (!amb) break;                              /* else another S1 */
     }
     int ncomp = 0;
@@ -314,7 +312,6 @@ static int al_block(const Block *B, int kblk, int verbose, ACmp **out, int *nmul
                 cw[i + (size_t)j * nc] = cw[j + (size_t)i * nc] = c2 / sc2;
                 if (c2 > 1e-10 * sc2) { const int a = al_find(uf, i), b = al_find(uf, j); if (a != b) uf[a] = b; }
             } }
-        if (getenv("BRISK_ALGDBG")) printf("   [algebra: S2 couplings done %.2fs]\n", wtime() - te0);
         int one = 1; for (int i = 1; i < nc && one; i++) if (al_find(uf, i) != al_find(uf, 0)) one = 0;
         if (one && maxdim == 1) {
             /* simple spectrum and S2 couples everything: A = M_n (S3 cannot split it further) */
@@ -443,7 +440,7 @@ PSAlg *alg_reduce(Problem *P, int mode, int maxn, double symmin, int verbose, in
         if (nc == 0) continue;
         double c0 = (double)B->n * B->n * B->n, c1 = 0;
         for (int c = 0; c < nc; c++) c1 += (double)cmp[k][c].d * cmp[k][c].d * cmp[k][c].d;
-        if (!getenv("BRISK_ALGGAIN0")) {
+        {
             /* 5.8 (a user's benchmark): the gain counts the Schur assembly too. The transformed
              * data U' A_t U are dense on every component, and a block with sparse constraints
              * (ex813_d3_red: 17,138 nonzeros, 547 constraints, blocks 130 and 105) becomes one
@@ -473,7 +470,6 @@ PSAlg *alg_reduce(Problem *P, int mode, int maxn, double symmin, int verbose, in
         if (verbose > 0 && ntried) printf("   algebra symmetry: none (%d block(s) checked, %d by the fast test, %.2fs)\n", ntried, nfast, wtime() - t0);
         free(cmp); free(ncmp); return NULL;
     }
-    if (getenv("BRISK_ALGDBG")) printf("   [algebra: analysis %.3fs]\n", wtime() - t0);
     /* the reduced data: m_c U' A U for the first copy U of each component (rows of A only) */
     int ng = 0; for (int k = 0; k < nb; k++) ng += ncmp[k];
     int *gk = ax(sizeof(int) * (ng + 1)), *g0 = ax(sizeof(int) * (nb + 1));
@@ -559,10 +555,8 @@ PSAlg *alg_reduce(Problem *P, int mode, int maxn, double symmin, int verbose, in
         if (S->crb[g] == lpb && nlp) { ti[w2] = tj[w2] = S->cpos[g]; } else { ti[w2] = ti[q]; tj[w2] = tj[q]; }
         tv[w2] = tv[q]; w2++;
     }
-    if (getenv("BRISK_ALGDBG")) printf("   [algebra: reduced data %.3fs, %zu entries]\n", wtime() - t0, w2);
     Problem Qp; memset(&Qp, 0, sizeof(Qp));
     problem_from_trips(&Qp, m, rb, bsz, P->b, w2, tc, tb, ti, tj, tv);
-    if (getenv("BRISK_ALGDBG")) printf("   [algebra: problem built %.3fs]\n", wtime() - t0);
     Qp.tbR = P->tbR; Qp.obj_off = P->obj_off; Qp.morig = m;
     for (int i = 0; i < m; i++) Qp.orig[i] = i;
     if (verbose >= 0) {

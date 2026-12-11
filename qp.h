@@ -35,7 +35,7 @@ typedef struct {
 
 enum { QP_OPTIMAL = 0, QP_PRIMAL_INFEASIBLE = 1, QP_DUAL_INFEASIBLE = 2, QP_MAXIT = 3, QP_NUMERICAL = 4,
        QP_TIME = 5, QP_REDUCED = 6, QP_INPUT = 7 };
-enum { QP_METHOD_AUTO = 0, QP_METHOD_IPM = 1, QP_METHOD_ACTIVESET = 2 };
+enum { QP_METHOD_AUTO = 0, QP_METHOD_IPM = 1, QP_METHOD_ACTIVESET = 2, QP_METHOD_PRESOLVE = 3, QP_METHOD_DUALNEWTON = 4 };   /* (3: a result's method, the presolve solved it; 4: the dual Newton method, qpdn.c) */
 
 typedef struct {
     double tol;          /* relative primal, dual and gap tolerance (1e-8) */
@@ -44,6 +44,7 @@ typedef struct {
     double timelimit;    /* seconds, 0: none */
     int method;          /* QP_METHOD_* */
     int threads;         /* for the factorization's large blocks (0: as set) */
+    int modelpresolve;   /* a model's re-solves: 0 no presolve, 1 the presolve's scans only when they may find something new (default), 2 always */
 } QpOpts;
 
 typedef struct {
@@ -73,7 +74,14 @@ const char *qp_status_name(int st);
 /* the objective and the errors of (x, y, z) on P: max relative bound and row violation, the relative dual residual
  * Hx + c - A'y - z, the relative gap between the primal and the dual objective */
 double qp_objective(const QpProb *P, const double *x);
+/* (8 December 2026, ISSUES 978) the dual objective of (x, y, z) on P in the internal minimization (the value whose distance
+ * to the objective qp_errors' gap measures): c0 - 1/2 x'Hx + 1/2 sum_k y_k x'Q_k x + sum_i y_i (rl_i if y_i > 0, ru_i if
+ * y_i < 0) + sum_j z_j (xl_j if z_j > 0, xu_j if z_j < 0), the bound of the multiplier's sign when finite, else the other
+ * finite one, else no term */
+double qp_dual_value(const QpProb *P, const double *x, const double *y, const double *z);
 void qp_errors(const QpProb *P, const double *x, const double *y, const double *z, double *epri, double *edual, double *egap);
+void qp_errors_hx(const QpProb *P, const double *x, const double *y, const double *z, const double *hx, const int *Rp, const int *Ri,
+                  const double *Rx, double *w, int *iw, double *epri, double *edual, double *egap, double *obj);
 /* the same from the products (ax = A x, at = the rows' sums |a_ij x_j| (only violated rows read), nt = the rows' numbers of
  * terms, r = H x (overwritten), aty = A'y; at and nt as qp_errors_pabs asks: at NULL when it is 1, nt NULL unless it is 0) */
 void qp_errors_core(const QpProb *P, const double *x, const double *y, const double *z, const double *ax, const double *at,
@@ -107,7 +115,7 @@ long qp_csc_drop_subnormal(int n, int *p, int *ix, double *v);   /* (1 November 
 int qp_solve(const QpProb *P, const QpOpts *o, QpRes *R);
 int qp_solve_ipm(const QpProb *P, const QpOpts *o, QpRes *R);
 int qp_solve_ipm_dbl(const QpProb *P, const QpOpts *o, QpRes *R);   /* (1 November 2026) the interior-point method after the doubleton presolve, as qp_solve's */
-int qp_as_small(const QpProb *P);   /* the default's size bound for the active-set method (qp.c) */
+int qp_as_small(const QpProb *P);   /* 1 when the default choice tries the active-set method first (qp.c) */
 /* (14 November 2026) a persistent model's own choice: 1 for the active-set method, its setup weighed against a stream of
  * solves; *wstep the work a solve may use before the interior-point method takes it over (0: no limit) */
 int qp_as_stream(const QpProb *P, double *wstep);
@@ -119,11 +127,16 @@ int qp_solve_activeset_pd(const QpProb *P, const QpOpts *o, QpRes *R);   /* only
 int qp_solve_activeset_budget(const QpProb *P, const QpOpts *o, QpRes *R, double wipm);
 /* the active-set method's setup with the equality rows eliminated (qpas.c), -1 when the elimination does not apply */
 double qp_elim_setup_work(const QpProb *P);
+int qp_dense_fits_bytes(double bytes);     /* (10 December 2026) 1 when dense arrays of this many bytes are within an eighth of the memory the process may use */
+int qp_as_elim_wanted(const QpProb *P);       /* (10 December 2026) 1 when the active-set method takes the equality rows' elimination */
+double qp_elim_setup_lb(const QpProb *P);      /* (its lower bound without the peeling test; -1 as qp_elim_setup_work) */
+int qp_elim_cost_on(void);                    /* (BRISK_QPASELIMCOST, 29 November 2026: the elimination priced as it runs) */
 
 /* the solver object for warm starts */
 typedef struct QpSolver QpSolver;
 QpSolver *qp_create(const QpProb *P, const QpOpts *o);       /* P is copied */
 int  qp_resolve(QpSolver *S, QpRes *R);                       /* from the last solution (the first call: cold) */
+void qp_set_maxit(QpSolver *S, int maxit);                   /* the iteration limit of the next re-solves */
 int  qp_set_var_bounds(QpSolver *S, int j, double lo, double hi);
 int  qp_set_row_bounds(QpSolver *S, int i, double lo, double hi);
 int  qp_set_cost(QpSolver *S, const double *c);

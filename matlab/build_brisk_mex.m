@@ -48,8 +48,8 @@ tok = regexp(mk, '(?m)^SRC\s*=\s*([^\n]*)', 'tokens', 'once');
 if isempty(tok), error('brisk:build', 'no SRC line in %s', fullfile(src, 'Makefile')); end
 names = regexp(tok{1}, '\S+', 'match');
 names = names(cellfun(@(f) numel(f) > 2 && strcmp(f(end-1:end), '.c'), names));
-% capi.c: the C library's functions (the QP solve and the QP model of brisk_qp and BriskQpModel)
-files = [cellfun(@(f) fullfile(src, f), names, 'UniformOutput', false), {fullfile(src, 'capi.c'), fullfile(here, 'brisk_mex.c')}];
+% capi.c, mpc.c, mpcipm.c, qpmpc.c: the C library's functions (the QP solve and the QP model of brisk_qp and BriskQpModel; the MPC model of BriskMpcModel)
+files = [cellfun(@(f) fullfile(src, f), names, 'UniformOutput', false), {fullfile(src, 'capi.c'), fullfile(src, 'mpc.c'), fullfile(src, 'mpcipm.c'), fullfile(src, 'qpmpc.c'), fullfile(here, 'brisk_mex.c')}];
 for k = 1:numel(files)
     if ~exist(files{k}, 'file'), error('brisk:build', 'missing source file %s', files{k}); end
 end

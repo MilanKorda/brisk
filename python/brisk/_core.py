@@ -27,6 +27,8 @@ STATUS = {0: "OPTIMAL", 1: "PRIMAL INFEASIBLE", 2: "DUAL INFEASIBLE", 3: "ITERAT
 
 _lib = None
 _lib_path = None
+_F = None             # (10 December 2026) the compiled calls (_fast.c), set with the library; None: the ctypes calls
+_FPUT = False         # (10 December 2026) the compiled module has put (the QP model's vectors in one call)
 _lock = threading.Lock()          # libbrisk is not reentrant: one solve at a time per process
 _PRINT = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
 _NOPRINT = _PRINT(0)      # (28 October 2026: one null callback for every quiet solve; a new one cost about 1 us a call)
@@ -95,6 +97,13 @@ def load_library(path=None):
         L.brisk_result_bound_X.argtypes, L.brisk_result_bound_X.restype = [P, I], pd
         L.brisk_result_bound_y.argtypes, L.brisk_result_bound_y.restype = [P], pd
         L.brisk_result_bound_sx.argtypes, L.brisk_result_bound_sx.restype = [P], pd
+    if hasattr(L, "brisk_result_primal_kind"):     # (8 December 2026) what a result holds, and its certificates
+        for f in ("brisk_result_primal_kind", "brisk_result_dual_kind", "brisk_result_have_dual"):
+            getattr(L, f).argtypes, getattr(L, f).restype = [P], I
+        for f in ("brisk_result_ray_sx", "brisk_result_farkas_y", "brisk_result_farkas_sz"):
+            getattr(L, f).argtypes, getattr(L, f).restype = [P], pd
+        for f in ("brisk_result_ray_X", "brisk_result_farkas_Z"):
+            getattr(L, f).argtypes, getattr(L, f).restype = [P, I], pd
     L.brisk_result_resolves.argtypes, L.brisk_result_resolves.restype = [P, pd], I
     L.brisk_result_cause.argtypes, L.brisk_result_cause.restype = [P], ctypes.c_char_p
     if hasattr(L, "brisk_hp_text"):          # high precision: all the digits as text
@@ -141,7 +150,16 @@ def load_library(path=None):
         if hasattr(L, "brisk_qp_set_bounds"):        # (28 October 2026) every bound at once, the re-solve into arrays
             L.brisk_qp_set_bounds.argtypes = [ctypes.c_void_p, P, P, P, P]; L.brisk_qp_set_bounds.restype = I
             L.brisk_qp_resolve_lean.argtypes = [ctypes.c_void_p, P, P, P, P]; L.brisk_qp_resolve_lean.restype = I
+        if hasattr(L, "brisk_qp_update_resolve"):    # (9 December 2026) a step's vectors and the re-solve in one call
+            L.brisk_qp_update_resolve.argtypes = [ctypes.c_void_p, P, P, P, P, P, P, P, P, P]; L.brisk_qp_update_resolve.restype = I
         L.brisk_qp_destroy.argtypes = [ctypes.c_void_p]; L.brisk_qp_destroy.restype = None
+    if hasattr(L, "brisk_mpc_create"):       # (9 December 2026) the MPC model given by its stages
+        L.brisk_mpc_create.argtypes = [I, pi, pi, pi, I, ppc]; L.brisk_mpc_create.restype = ctypes.c_void_p
+        L.brisk_mpc_set.argtypes = [ctypes.c_void_p, ctypes.c_char_p, I, P]; L.brisk_mpc_set.restype = I
+        L.brisk_mpc_solve.argtypes = [ctypes.c_void_p, P, P, P]; L.brisk_mpc_solve.restype = I
+        L.brisk_mpc_get.argtypes = [ctypes.c_void_p, ctypes.c_char_p, I, P]; L.brisk_mpc_get.restype = I
+        L.brisk_mpc_size.argtypes = [ctypes.c_void_p, ctypes.c_char_p, I, ctypes.POINTER(I), ctypes.POINTER(I)]; L.brisk_mpc_size.restype = I
+        L.brisk_mpc_destroy.argtypes = [ctypes.c_void_p]; L.brisk_mpc_destroy.restype = None
     if hasattr(L, "brisk_socp_create"):      # the SOCP model (warm starts for branch and bound)
         L.brisk_socp_create.argtypes = [I, I, pi, pi, pd, pd, pd, I, I, I, pi, I, pi, I, ppc]
         L.brisk_socp_create.restype = ctypes.c_void_p
@@ -163,7 +181,30 @@ def load_library(path=None):
         L.brisk_set_interrupt_owner.argtypes, L.brisk_set_interrupt_owner.restype = [I], None
         L.brisk_set_interrupt_owner(1)
     _lib, _lib_path = L, path
+    _fast_init(L)
     return L
+
+
+def _fast_init(L):
+    """(10 December 2026, the QP developer) the package's compiled calls (_fast.c, Python's stable interface: one file for
+    every Python from 3.9 on, built by `make libbrisk`) for the five calls a small problem makes many times: the library's
+    functions given to it by address. Without the module (not built, or a Python that does not load it, such as a
+    free-threaded build), or with BRISK_PYFAST=0, the ctypes calls"""
+    global _F, _FPUT
+    _F = None; _FPUT = False
+    if os.environ.get("BRISK_PYFAST", "1") == "0":
+        return
+    import sysconfig
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):     # (a free-threaded Python: another object layout; Python 3.14t
+        return                                          # loads the module but would crash in it)
+    try:
+        from . import _fast
+    except ImportError:
+        return
+    adr = lambda name: ctypes.cast(getattr(L, name), ctypes.c_void_p).value if hasattr(L, name) else 0
+    names = ("brisk_solve_qp_lean", "brisk_qp_update_resolve", "brisk_qp_resolve_lean", "brisk_mpc_set", "brisk_mpc_solve")
+    _fast.init(*[adr(nm) or 0 for nm in names])
+    _F = _fast; _FPUT = hasattr(_fast, "put")
 
 
 def library_path():
@@ -179,7 +220,12 @@ def version():
 @dataclass
 class Result:
     """The solution of the problem as given. y: BRISK's y (the SDPA x is -y); X, Z: one array
-    per block, n x n (SDP) or n (LP); dimacs: DIMACS errors 1..6 on the data as given."""
+    per block, n x n (SDP) or n (LP); dimacs: DIMACS errors 1..6 on the data as given.
+    primal_kind and dual_kind (8 December 2026): what the result holds, each certificate checked on the data as given.
+    primal_kind 1: X is a point; 2: X is None and ray holds the blocks of a ray of (P) (<C,X> < 0, <A_i,X> = 0, X psd:
+    the problem is dual infeasible). dual_kind 1: y and Z are a dual point and dobj its objective; 2: y and Z are None, dobj
+    is NaN, and farkas_y, farkas_Z = -sum_i y_i A_i are a Farkas certificate (b'y > 0, farkas_Z psd: (P) is infeasible).
+    0: nothing of that side."""
     status: int
     status_str: str
     exit_code: int
@@ -199,6 +245,11 @@ class Result:
     n_resolves: int = 0              # re-solves run (method retry, fallbacks) and their time
     t_resolves: float = 0.0
     cause: str = ""                  # likely cause when the tolerance is missed
+    primal_kind: int = 0             # 0 nothing, 1 a point (X), 2 a ray (ray)
+    dual_kind: int = 0               # 0 nothing, 1 a dual point (y, Z), 2 a Farkas certificate (farkas_y, farkas_Z)
+    ray: Optional[List[np.ndarray]] = None
+    farkas_y: Optional[np.ndarray] = None
+    farkas_Z: Optional[List[np.ndarray]] = None
 
     @property
     def x(self):
@@ -459,6 +510,41 @@ def _bounds(L, r, blocks=None, n=0, m=0):
     return out or None
 
 
+def _vec_of(ptr, k):
+    """a copy of the library's array of k numbers (an empty array for k = 0), None for none"""
+    if not ptr:
+        return None
+    return np.ctypeslib.as_array(ptr, shape=(k,)).copy() if k > 0 else np.zeros(0)
+
+
+def _certs(L, r, res, n, m):
+    """(8 December 2026, ISSUES 978) what the result holds, and its certificates, each checked on the data as given by the
+    library: primal_kind (0 nothing, 1 a point x, 2 a ray: a direction that improves the objective without bound and keeps
+    every constraint, the problem dual infeasible) and dual_kind (0 nothing, 1 a dual point y, z, 2 a Farkas certificate
+    farkas_y, farkas_z = -A'y: the problem primal infeasible). x, y and z hold points only (until then a certificate came in
+    x or y and could not be told from a point)."""
+    if not hasattr(L, "brisk_result_primal_kind"):
+        return
+    res.primal_kind, res.dual_kind = L.brisk_result_primal_kind(r), L.brisk_result_dual_kind(r)
+    res.ray = _vec_of(L.brisk_result_ray_sx(r), n)
+    res.farkas_y = _vec_of(L.brisk_result_farkas_y(r), m)
+    res.farkas_z = _vec_of(L.brisk_result_farkas_sz(r), n)
+
+
+def _lean_certs(dct, status):
+    """the lean routes' arrays by what they hold (the library's qp_lean_certs): on status 1 y and z are the checked Farkas
+    certificate or zeros (a certificate is never zero), on status 2 x is the checked ray or zeros; x, y and z then None"""
+    x, y, z = dct["x"], dct["y"], dct["z"]
+    if status == 1 and (y.any() or z.any()):
+        dct.update(dual_kind=2, farkas_y=y, farkas_z=z)
+    elif status == 2 and x.any():
+        dct.update(primal_kind=2, ray=x)
+    if status in (1, 2) or status < 0:
+        dct.update(x=None, y=None, z=None)
+        dct["primal_kind"] = dct["primal_kind"] if dct["primal_kind"] == 2 else 0
+        dct["dual_kind"] = dct["dual_kind"] if dct["dual_kind"] == 2 else 0
+
+
 def _collect(L, r, rc):
     err = (ctypes.c_double * 6)()
     L.brisk_result_dimacs(r, err)
@@ -498,6 +584,13 @@ def _collect(L, r, rc):
     if L.brisk_result_have_x(r):
         res.X = blocks(L.brisk_result_X)
     res.Z = blocks(L.brisk_result_Z)
+    if hasattr(L, "brisk_result_primal_kind"):
+        res.primal_kind, res.dual_kind = L.brisk_result_primal_kind(r), L.brisk_result_dual_kind(r)
+        if res.primal_kind == 2:
+            res.ray = blocks(L.brisk_result_ray_X)
+        if res.dual_kind == 2:
+            res.farkas_y = _vec_of(L.brisk_result_farkas_y(r), m)
+            res.farkas_Z = blocks(L.brisk_result_farkas_Z)
     res.bounds = _bounds(L, r, blocks=blocks, m=m)
     if rc < 0 or rc in (1, 2) or (status == -1 and rc not in (0, 20)):
         raise RuntimeError(f"BRISK did not solve the problem (exit code {rc}: "
@@ -508,8 +601,12 @@ def _collect(L, r, rc):
 @dataclass
 class ConeResult:
     """The solution of a problem in SeDuMi format: x (primal), y, z = c - A'y (dual slack), in
-    the order of K. pobj = c'x, dobj = b'y. For an infeasible problem y (status 1, b'y = 1) or
-    x (status 2, c'x = -1) is the certificate."""
+    the order of K. pobj = c'x, dobj = b'y (NaN without a dual point). x, y and z hold points only
+    (8 December 2026; until then the certificates came in them): for an infeasible problem
+    dual_kind 2 with farkas_y, farkas_z = -A'y (status 1: b'y > 0, farkas_z in K*), or primal_kind 2
+    with ray (status 2: c'x < 0, A x = 0, x in K), each checked on the data as given; kind 0 when
+    none was found. For solve_socp the vectors are those of the general form (its n and m), the
+    certificate's z the bounds' and cones' part (z = -A'y)."""
     status: int
     status_str: str
     exit_code: int
@@ -523,6 +620,11 @@ class ConeResult:
     z: Optional[np.ndarray] = None
     interrupted: bool = False
     bounds: Optional[dict] = None    # per side asked for (-bound p|d|pd), as Result.bounds; certificate x (p) or y (d)
+    primal_kind: int = 0             # 0 nothing, 1 a point (x), 2 a ray (ray)
+    dual_kind: int = 0               # 0 nothing, 1 a dual point (y, z), 2 a Farkas certificate (farkas_y, farkas_z)
+    ray: Optional[np.ndarray] = None
+    farkas_y: Optional[np.ndarray] = None
+    farkas_z: Optional[np.ndarray] = None
 
     def __repr__(self):
         return _result_text("ConeResult", self)
@@ -542,6 +644,7 @@ def _collect_sedumi(L, r, rc):
     for name, ptr, k in (("x", L.brisk_result_sx(r), n), ("y", L.brisk_result_y(r), m), ("z", L.brisk_result_sz(r), n)):
         if ptr and k > 0:
             setattr(res, name, np.ctypeslib.as_array(ptr, shape=(k,)).copy())
+    _certs(L, r, res, n, m)
     res.bounds = _bounds(L, r, n=n, m=m)
     return res
 
@@ -552,13 +655,52 @@ class QpResult:
     input refused, e.g. a QP that is not convex: status_str NOT SOLVED, the reason on stderr), status_str,
     obj (the objective value), x, y (the rows' multipliers), z (the bounds' multipliers), with H x + q - A'y - z = 0,
     y_i > 0 where the row is at l_i and < 0 at u_i, z_j > 0 at lb_j and < 0 at ub_j; errors: the relative primal, dual
-    and gap errors on the problem as given; iterations, time."""
+    and gap errors on the problem as given; iterations, time. primal_kind and dual_kind (8 December 2026): x is a point
+    when primal_kind is 1 (else None); y and z a dual point when dual_kind is 1 (else None); primal_kind 2: ray, a direction
+    d with q'd < 0, H d = 0 and the rows and bounds kept (their finite sides taken as 0): the QP is unbounded; dual_kind 2:
+    farkas_y and farkas_z = -A'y, a Farkas certificate (y_i > 0 only at a finite l_i, < 0 only at a finite u_i, z likewise
+    with lb and ub, sum of l_i y_i, u_i y_i, lb_j z_j, ub_j z_j over those signs positive): the QP is infeasible; each
+    checked on the data as given; 0: nothing of that side."""
+    ray = farkas_y = farkas_z = None      # (the class's: a result that has none does not carry them, 9 December 2026)
+
     def __init__(self, **kw):
         self.x = self.y = self.z = None
+        self.primal_kind = self.dual_kind = 0
+        self.ray = self.farkas_y = self.farkas_z = None
         self.__dict__.update(kw)
 
     def __repr__(self):
         return f"brisk.QpResult(status {self.status_str}, objective {self.obj:.10g}, {self.iterations} iterations)"
+
+
+class _QpLeanResult(QpResult):
+    """(9 December 2026) a small model's re-solve result kept as the one array the library wrote (x, y, z and the result's
+    numbers); each field is made when it is first read and kept (making them all at once cost about 2 us of the 10 us an
+    update and a re-solve of a QP of 14 variables take). The fields are those of QpResult."""
+
+    def __init__(self, buf, n, m, m1, rc):
+        self.__dict__.update(_b=buf, _n=n, _m=m, _m1=m1, exit_code=rc)
+
+    def __getattr__(self, k):
+        d = self.__dict__
+        if "_b" not in d:
+            raise AttributeError(k)
+        b, n, m, m1 = d["_b"], d["_n"], d["_m"], d["_m1"]
+        o = 2 * n + m1
+        if k == "x": v = b[:n]
+        elif k == "y": v = b[n:n + m] if m > 0 else b[:0]
+        elif k == "z": v = b[n + m1:o]
+        elif k == "obj": v = float(b[o + 2])
+        elif k == "status": v = int(b[o])
+        elif k == "status_str": v = "INTERRUPTED" if b[o + 8] else _QP_STATUS.get(int(b[o]), "UNKNOWN")
+        elif k == "iterations": v = int(b[o + 1])
+        elif k == "errors": v = b[o + 3:o + 6]
+        elif k == "time": v = float(b[o + 6])
+        elif k == "interrupted": v = bool(b[o + 8])
+        elif k == "primal_kind" or k == "dual_kind": v = 1
+        else: raise AttributeError(k)
+        d[k] = v
+        return v
 
 
 _ERR6 = (ctypes.c_double * 6)()       # (read under _lock: one solve at a time)
@@ -579,12 +721,14 @@ def _collect_qp(L, r, rc):
             v = np.empty(k)                       # (a copy by memmove: as_array builds a ctypes array type, 4 us each)
             ctypes.memmove(_addr(v), ptr, 8 * k)
             setattr(res, name, v)
-    if res.y is None:
+    _certs(L, r, res, n, m)
+    if res.y is None and res.dual_kind == 1:
         res.y = np.zeros(0)
     return res
 
 
 _SMALL_NZ = 20000      # (a QP with fewer entries and rows: solved in the calling thread, see _run)
+_QUICK_S = float(os.environ.get("BRISK_PYQUICK", "0.1"))   # (a model's re-solve after one that took less: in the calling thread, QpModel.solve; BRISK_PYQUICK=0, never: a test)
 
 
 def _csc_canonical(M, shape):
@@ -689,8 +833,10 @@ def solve_qp(P=None, q=None, A=None, l=None, u=None, lb=None, ub=None, c0=0.0, o
 
         min 1/2 x'Px + q'x + c0  s.t.  l <= A x <= u,  lb <= x <= ub
 
-    by BRISK's QP solver: its dual active-set method for a small QP with P positive definite (the dense work at most
-    4e6 flops), its interior-point method otherwise (options=["-qpas"], ["-qpipm"]: that method; other options as on the
+    by BRISK's QP solver: its dual active-set method first when the QP is small (the dense work at most 4e6
+    flops) or its set-up costs less than the interior-point method's estimated work (its budget; P positive definite or
+    semidefinite), the interior-point method when the budget runs out or it does not end optimal (options=["-qpas"],
+    ["-qpipm"]: that method; other options as on the
     command line for a QP file: -tol, -maxit, -timelimit, -threads, -v). P: n x n, symmetric (both triangles), or
     one triangle of it (upper or lower); None: an LP. A: m x n (scipy sparse or dense); l, u, lb, ub: arrays, None
     or +-inf for an absent bound (an equality row has l = u). Returns a QpResult."""
@@ -780,13 +926,19 @@ def _qp_lean(L, P, q, A, l, u, lb, ub, c0, options, caller):
             _ARGV[okey] = arr
     m1 = max(m, 1)
     buf = np.empty(2 * n + m1 + 9)          # (one allocation: x, y, z and the result's numbers)
-    a = _addr(buf)
-    with _lock:
-        rc = L.brisk_solve_qp_lean(n, m, 0 if pp[0] is None else _addr(pp[0]), 0 if pp[1] is None else _addr(pp[1]),
-                                   0 if pp[2] is None else _addr(pp[2]), _addr(q), float(c0), _addr(pa[0]), _addr(pa[1]),
-                                   _addr(pa[2]), 0 if vs[0] is None else _addr(vs[0]), 0 if vs[1] is None else _addr(vs[1]),
-                                   0 if vs[2] is None else _addr(vs[2]), 0 if vs[3] is None else _addr(vs[3]), arr._n, arr,
-                                   a, a + 8 * n, a + 8 * (n + m1), a + 8 * (2 * n + m1))
+    if _F is not None:                      # (the compiled call: the arrays as they are, their memory read in C)
+        if not hasattr(arr, "_a"):
+            arr._a = ctypes.addressof(arr)
+        with _lock:
+            rc = _F.lean(n, m, pp[0], pp[1], pp[2], q, float(c0), pa[0], pa[1], pa[2], vs[0], vs[1], vs[2], vs[3], arr._n, arr._a, buf)
+    else:
+        a = _addr(buf)
+        with _lock:
+            rc = L.brisk_solve_qp_lean(n, m, 0 if pp[0] is None else _addr(pp[0]), 0 if pp[1] is None else _addr(pp[1]),
+                                       0 if pp[2] is None else _addr(pp[2]), _addr(q), float(c0), _addr(pa[0]), _addr(pa[1]),
+                                       _addr(pa[2]), 0 if vs[0] is None else _addr(vs[0]), 0 if vs[1] is None else _addr(vs[1]),
+                                       0 if vs[2] is None else _addr(vs[2]), 0 if vs[3] is None else _addr(vs[3]), arr._n, arr,
+                                       a, a + 8 * n, a + 8 * (n + m1), a + 8 * (2 * n + m1))
     if rc in (-2, -3):
         return None
     info = buf[2 * n + m1:]
@@ -797,7 +949,10 @@ def _qp_lean(L, P, q, A, l, u, lb, ub, c0, options, caller):
     res = QpResult.__new__(QpResult)          # (without the keyword constructor: see QpModel.solve)
     res.__dict__ = {"status": status, "status_str": "INTERRUPTED" if intr else _QP_STATUS.get(status, "UNKNOWN"), "exit_code": rc,
                     "iterations": int(it), "obj": obj, "time": tm, "errors": info[3:6].copy(), "x": buf[:n],
-                    "y": buf[n:n + m] if m > 0 else buf[:0], "z": buf[n + m1:2 * n + m1], "interrupted": bool(intr)}
+                    "y": buf[n:n + m] if m > 0 else buf[:0], "z": buf[n + m1:2 * n + m1], "interrupted": bool(intr),
+                    "primal_kind": 1, "dual_kind": 1, "ray": None, "farkas_y": None, "farkas_z": None}
+    if status in (1, 2) or status < 0:
+        _lean_certs(res.__dict__, status)
     return res
 
 
@@ -832,9 +987,19 @@ def _qp_small(L, d, av):
         _lock.release()
 
 
+_EMPTY = (ctypes.c_double * 1)()
+_EMPTY_ADDR = ctypes.addressof(_EMPTY)
+
+
 def _addr(a):
-    """a contiguous array's address (28 October 2026: ctypes.c_char.from_buffer, 0.4 us, against 1.4 us for .ctypes.data;
-    a read-only or empty array by .ctypes.data)"""
+    """a contiguous array's address (28 October 2026: ctypes.c_char.from_buffer, 0.4 us, against 1.4 us for .ctypes.data).
+    (10 December 2026) An empty array: the address of a buffer of one double (nothing is read or written through it); a
+    read-only one by .ctypes.data, 0.8 us: both had gone through a raised and caught exception, 1.2-1.6 us each, four a
+    call for a QP without rows (the owner's image-deblurring QPs of 49 variables: a fifth of the call outside the solve)"""
+    if not a.size:
+        return _EMPTY_ADDR
+    if not a.flags.writeable:
+        return a.ctypes.data
     try:
         return ctypes.addressof(ctypes.c_char.from_buffer(a))
     except (TypeError, ValueError, BufferError):
@@ -860,7 +1025,12 @@ class QpModel:
     warm-started from the previous active set, when the QP is small or when eliminating its equality rows leaves a
     problem that a stream of solves pays for (a model predictive control QP written with its states); the
     interior-point method otherwise, which keeps its setup between solves and starts from the last solution.
-    active_set=True: the active-set method; active_set=False: the interior-point method.
+    active_set=True: the active-set method; active_set=False: the interior-point method (the same as options
+    {"qpas": True} or {"qpipm": True}; active_set, when given, wins over them).
+    A QP in the form of a linear MPC problem (the initial state fixed by rows of one entry, the dynamics as equality
+    rows, the cost and the inequality rows stage by stage) is solved through brisk.MpcModel's methods under the model's
+    own choice or active_set=False (options={"qpmpc": 0}: never). options={"qpmodelpresolve": 0}: no presolve at a
+    re-solve (1, the default: its scans only when the data they depend on changed; 2: always).
     The data as solve_qp's. For branch and bound on a mixed-integer QP:
 
         mdl = brisk.QpModel(P, q, A, l, u, lb, ub)
@@ -879,7 +1049,14 @@ class QpModel:
         L = load_library()
         if not hasattr(L, "brisk_qp_create"):
             raise RuntimeError("this libbrisk has no QP solver object (brisk_qp_create): rebuild it")
-        av = options_to_argv(options) + ["-qpauto" if active_set is None else "-qpas" if active_set else "-qpipm"] + ([] if verbose else ["-q"])
+        av = options_to_argv(options)
+        # the method: active_set when given; otherwise the options' own (-qpas, -qpipm, -qpauto), and the model's automatic
+        # choice when they name none (as Julia's and MATLAB's models do)
+        if active_set is not None:
+            av = av + ["-qpas" if active_set else "-qpipm"]
+        elif not any(a in ("-qpas", "-qpipm", "-qpauto") for a in av):
+            av = av + ["-qpauto"]
+        av = av + ([] if verbose else ["-q"])
         arr = (ctypes.c_char_p * len(av))(*[a.encode() for a in av])
         self._h = L.brisk_qp_create(self._d["n"], self._d["m"], *_qp_ptrs(self._d), len(av), arr)
         if not self._h:
@@ -890,6 +1067,26 @@ class QpModel:
         self._n, self._m, self._lb, self._ub, self._l, self._u = d["n"], d["m"], d["lb"], d["ub"], d["l"], d["u"]
         self._small = int(d["Hp"][-1]) + int(d["Ap"][-1]) + d["n"] + d["m"] < _SMALL_NZ
         self._lean = hasattr(L, "brisk_qp_resolve_lean")
+        # (9 December 2026, plan item 2) the vectors' addresses made once (the arrays are the model's for its life: the setters
+        # and update() write into them), for the one call of a step, brisk_qp_update_resolve
+        self._upd = hasattr(L, "brisk_qp_update_resolve")
+        self._aq, self._al, self._au, self._alb, self._aub = (_addr(d[k]) for k in ("q", "l", "u", "lb", "ub"))
+        # (9 December 2026) a small model's step in as few Python operations as can be: the call's leading arguments for each
+        # set of changed vectors (bit 4 the cost, 2 the row bounds, 1 the variable bounds), the library's function, the
+        # output array's size and offsets (1.7 us of a 10 us update and re-solve of a QP of 14 variables went to the
+        # preamble)
+        # (10 December 2026) the re-solves of a model whose last solve took under _QUICK_S run in the calling thread as well
+        # (_quick): the hand-off to the worker thread, made so that a Ctrl-C stops a long solve, cost about 0.2 ms of a 0.9 ms
+        # step (an MPC QP of 1,944 variables), and a solve that short ends before a Ctrl-C would be noticed
+        self._fast = self._lean and self._upd
+        self._quick = False
+        if self._fast:
+            m1 = max(self._m, 1)
+            self._fur, self._frl = L.brisk_qp_update_resolve, L.brisk_qp_resolve_lean
+            self._nb, self._o1, self._o2, self._o3 = 2 * self._n + m1 + 9, 8 * self._n, 8 * (self._n + m1), 8 * (2 * self._n + m1)
+            self._m1 = m1
+            self._fargs = [(self._h, self._aq if f & 4 else None, self._alb if f & 1 else None, self._aub if f & 1 else None,
+                            self._al if f & 2 else None, self._au if f & 2 else None) for f in range(8)]
 
     @property
     def n(self):
@@ -928,21 +1125,37 @@ class QpModel:
         """new vectors for the next solve (None: kept): the cost q, the row bounds l, u, the variable bounds lb, ub (-inf/inf:
         none). One call for a receding-horizon controller's step, in place of a setter call per changed row; the setters
         and update may be mixed. The structure (H, A) is the model's."""
-        d = self._d
-        for key, v, size, flag in (("q", q, self._n, 4), ("l", l, self._m, 2), ("u", u, self._m, 2), ("lb", lb, self._n, 1), ("ub", ub, self._n, 1)):
-            if v is None:
-                continue
-            a = np.asarray(v, dtype=np.float64).ravel()
-            if a.size != size:
-                raise ValueError(f"{key} has {a.size} entries, expected {size}")
-            np.copyto(d[key], a)
-            self._bdirty |= flag
+        # (9 December 2026) each vector copied into the model's array, no loop over a table (4 us for five vectors).
+        # (10 December 2026) with the compiled calls, one call copies the vectors that are arrays of doubles of the right
+        # length (2.5 -> about 0.8 us on a QP of 7 variables and 13 rows); the others as before (conversion, checks, messages)
+        F = _F
+        if F is not None and _FPUT:
+            bad = F.put(self._d["q"], q, self._l, l, self._u, u, self._lb, lb, self._ub, ub)
+            if bad:
+                for i, (dst, v, key) in enumerate(((self._d["q"], q, "q"), (self._l, l, "l"), (self._u, u, "u"),
+                                                   (self._lb, lb, "lb"), (self._ub, ub, "ub"))):
+                    if bad >> i & 1: self._put(dst, v, key)
+            f = self._bdirty
+            if q is not None: f |= 4
+            if l is not None or u is not None: f |= 2
+            if lb is not None or ub is not None: f |= 1
+            self._bdirty = f
+            return
+        if q is not None: self._put(self._d["q"], q, "q"); self._bdirty |= 4
+        if l is not None: self._put(self._l, l, "l"); self._bdirty |= 2
+        if u is not None: self._put(self._u, u, "u"); self._bdirty |= 2
+        if lb is not None: self._put(self._lb, lb, "lb"); self._bdirty |= 1
+        if ub is not None: self._put(self._ub, ub, "ub"); self._bdirty |= 1
+
+    @staticmethod
+    def _put(dst, v, key):
+        a = v if type(v) is np.ndarray and v.ndim == 1 else np.asarray(v, dtype=np.float64).ravel()
+        if a.size != dst.size:
+            raise ValueError(f"{key} has {a.size} entries, expected {dst.size}")
+        np.copyto(dst, a, casting="unsafe")
 
     def set_cost(self, q):
-        q = np.array(q, dtype=np.float64).ravel()           # (a copy: the caller may change its array before the solve)
-        if q.size != self.n:
-            raise ValueError(f"q has {q.size} entries, expected {self.n}")
-        self._d["q"] = q
+        self._put(self._d["q"], q, "q")          # (a copy into the model's array: the caller may change its array before the solve)
         self._bdirty |= 4
 
     def _flush(self, L):
@@ -964,22 +1177,68 @@ class QpModel:
 
     def solve(self):
         """the re-solve from the previous active set (the first: cold); returns a QpResult"""
+        if self._fast and not self.verbose and (self._small or self._quick or not _interruptible):
+            buf = np.empty(self._nb)
+            f = self._bdirty
+            F = _F
+            if F is not None:            # (the compiled calls, _fast.c)
+                with _lock:
+                    rc = F.qupd(*self._fargs[f], buf, self._n, self._m1) if f else F.qrl(self._h, buf, self._n, self._m1)
+                    self._bdirty = 0
+            else:
+                a = _addr(buf)
+                with _lock:
+                    rc = (self._fur(*self._fargs[f], a, a + self._o1, a + self._o2, a + self._o3) if f else
+                          self._frl(self._h, a, a + self._o1, a + self._o2, a + self._o3))
+                    self._bdirty = 0
+            st = buf[self._nb - 9]
+            self._quick = buf[self._nb - 3] < _QUICK_S
+            if rc >= 0 and (0 <= st < 1 or st >= 3):      # (not infeasible, not refused: the fields made when read)
+                return _QpLeanResult(buf, self._n, self._m, self._nb - 9 - 2 * self._n, rc)
+            if rc == -2:
+                raise IndexError("the cost or the bounds (a cost that is not finite, or a lower bound above an upper one)")
+            if rc < 0:
+                raise RuntimeError(f"BRISK did not solve the problem (exit code {rc})")
+            n, m = self._n, self._m
+            m1 = max(m, 1)
+            info = buf[2 * n + m1:]
+            st, it, obj, _, _, _, tm, _, intr = info.tolist()
+            status = int(st)
+            res = QpResult.__new__(QpResult)
+            res.__dict__ = {"status": status, "status_str": "INTERRUPTED" if intr else _QP_STATUS.get(status, "UNKNOWN"),
+                            "exit_code": rc, "iterations": int(it), "obj": obj, "time": tm, "errors": info[3:6].copy(),
+                            "x": buf[:n], "y": buf[n:n + m] if m > 0 else buf[:0], "z": buf[n + m1:2 * n + m1],
+                            "interrupted": bool(intr), "primal_kind": 1, "dual_kind": 1}
+            _lean_certs(res.__dict__, status)
+            return res
         h = self._h
         d = self._d
         L = load_library()
         small = self._small
-        if not self.verbose and (small or not _interruptible) and self._lean:
+        if not self.verbose and (small or self._quick or not _interruptible) and self._lean:
             n, m = self._n, self._m
             m1 = max(m, 1)
             buf = np.empty(2 * n + m1 + 9)          # (x, y, z and the result's numbers; one library call writes them)
             a = _addr(buf)
+            f = self._bdirty
             with _lock:
-                if self._bdirty:
-                    self._flush(L)
-                rc = L.brisk_qp_resolve_lean(h, a, a + 8 * n, a + 8 * (n + m1), a + 8 * (2 * n + m1))
+                if f and self._upd:              # (9 December 2026) the changed vectors and the re-solve in one call
+                    rc = L.brisk_qp_update_resolve(h, self._aq if f & 4 else None, self._alb if f & 1 else None, self._aub if f & 1 else None,
+                                                   self._al if f & 2 else None, self._au if f & 2 else None,
+                                                   a, a + 8 * n, a + 8 * (n + m1), a + 8 * (2 * n + m1))
+                    self._bdirty = 0
+                    if rc == -2:
+                        raise IndexError("the cost or the bounds (a cost that is not finite, or a lower bound above an upper one)")
+                else:
+                    if f:
+                        self._flush(L)
+                    rc = L.brisk_qp_resolve_lean(h, a, a + 8 * n, a + 8 * (n + m1), a + 8 * (2 * n + m1))
             if rc < 0:
                 raise RuntimeError(f"BRISK did not solve the problem (exit code {rc})")
             info = buf[2 * n + m1:]
+            self._quick = info[6] < _QUICK_S
+            if 0 <= info[0] < 1 or info[0] >= 3:  # (not infeasible, not refused: the fields made when read, _QpLeanResult)
+                return _QpLeanResult(buf, n, self._m, m1, rc)
             st, it, obj, _, _, _, tm, _, intr = info.tolist()
             status = int(st)
             # (the result made without QpResult.__init__'s keyword dictionary: 2 us of a 10 us re-solve of a QP of 20
@@ -988,14 +1247,304 @@ class QpModel:
             res.__dict__ = {"status": status, "status_str": "INTERRUPTED" if intr else _QP_STATUS.get(status, "UNKNOWN"),
                             "exit_code": rc, "iterations": int(it), "obj": obj, "time": tm, "errors": info[3:6].copy(),
                             "x": buf[:n], "y": buf[n:n + m] if m > 0 else buf[:0], "z": buf[n + m1:2 * n + m1],
-                            "interrupted": bool(intr)}
+                            "interrupted": bool(intr), "primal_kind": 1, "dual_kind": 1}
+            if status in (1, 2) or status < 0:
+                _lean_certs(res.__dict__, status)
             return res
         self._flush(L)
-        return _run(lambda L, k, a, r: L.brisk_qp_resolve(h, r), None, self.verbose, _collect_qp, small=small)
+        res = _run(lambda L, k, a, r: L.brisk_qp_resolve(h, r), None, self.verbose, _collect_qp, small=small)
+        self._quick = getattr(res, "time", None) is not None and res.time < _QUICK_S
+        return res
 
     def close(self):
         if getattr(self, "_h", None):
             load_library().brisk_qp_destroy(self._h)
+            self._h = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class MpcModel:
+    """A linear model predictive control problem given by its stages, solved step after step from a new initial state.
+
+        minimize    sum_{k<N} 1/2 [x_k; u_k]'[Q_k S_k'; S_k R_k][x_k; u_k] + q_k'x_k + r_k'u_k  +  1/2 x_N'Q_N x_N + q_N'x_N
+                    + the soft constraints' costs
+        subject to  x_{k+1} = A_k x_k + B_k u_k + b_k,  x_0 given,
+                    xl_k <= x_k <= xu_k (k >= 1),  ul_k <= u_k <= uu_k,  gl_k <= C_k x_k + D_k u_k <= gu_k
+
+    N stages; nx (N + 1 entries, or one number), nu (N entries, or one number) and ng (the rows: N + 1 entries, a number,
+    or None) may differ from stage to stage. A soft constraint has slacks on its two sides with the costs zl s_l +
+    1/2 Zl s_l^2 and zu s_u + 1/2 Zu s_u^2 (the stage's weights zl, zu, Zl, Zu over its constraints in the order: the
+    bounds of x_k, the bounds of u_k, the rows); a side is soft when one of its weights is positive.
+
+        mdl = brisk.MpcModel(N, nx, nu)
+        mdl.set("A", A); mdl.set("B", B); mdl.set("Q", Q); mdl.set("R", R)       # every stage
+        mdl.set("ul", -np.ones(nu)); mdl.set("uu", np.ones(nu))
+        mdl.set("q", -Q @ xref, k=N)                                             # one stage
+        u0 = mdl.solve(x0)                    # each step: the inputs to apply; mdl.info: status, iterations, ...
+        x3 = mdl.get("x", 3)
+
+    Every matrix and vector starts at zero, every bound infinite, every constraint hard. The method (active_set=None, the
+    default): BRISK's choice between the active-set method on the condensed problem (the states eliminated once; each
+    step re-solved from the previous active set) and the stage-wise interior-point method (the Newton systems by the
+    Riccati recursion; work linear in N); active_set=True or False forces one. options: -tol, -maxit (as on the command
+    line, a list or a dict)."""
+
+    _FIELDS = ("A", "B", "b", "Q", "S", "R", "q", "r", "xl", "xu", "ul", "uu", "C", "D", "gl", "gu", "zl", "zu", "Zl", "Zu")
+
+    def __init__(self, N, nx, nu, ng=None, active_set=None, options=None, verbose=False):
+        N = int(N)
+        if N < 1:
+            raise ValueError("N must be at least 1")
+        self.N = N
+        self.nx = [int(nx)] * (N + 1) if np.isscalar(nx) else [int(v) for v in nx]
+        self.nu = ([int(nu)] * N if np.isscalar(nu) else [int(v) for v in nu]) + [0]
+        self.ng = [0] * (N + 1) if ng is None else ([int(ng)] * (N + 1) if np.isscalar(ng) else [int(v) for v in ng])
+        if len(self.nx) != N + 1 or len(self.nu) != N + 1 or len(self.ng) != N + 1:
+            raise ValueError("nx and ng need N + 1 entries, nu N entries")
+        L = load_library()
+        if not hasattr(L, "brisk_mpc_create"):
+            raise RuntimeError("this libbrisk has no MPC model (brisk_mpc_create): rebuild it")
+        av = options_to_argv(options) + ([] if active_set is None else ["-mpcas" if active_set else "-mpcipm"]) + (["-v"] if verbose else [])
+        arr = (ctypes.c_char_p * len(av))(*[a.encode() for a in av])
+        I = ctypes.c_int
+        self._h = L.brisk_mpc_create(N, (I * (N + 1))(*self.nx), (I * (N + 1))(*self.nu), (I * (N + 1))(*self.ng), len(av), arr)
+        if not self._h:
+            raise ValueError("brisk_mpc_create failed (bad dimensions or an unknown option): " + " ".join(av))
+        self._infv = None
+        self._u0 = np.zeros(max(self.nu[0], 1))
+        self._inf = np.zeros(9)
+        # (10 December 2026) a step's calls without per-call work in Python: the library, the fields' names, the stages'
+        # sizes (set_stages, once known) and the result arrays' addresses kept (a step of 10 stages, 6 states, 2 inputs:
+        # set_stages 4.5 -> about 1.5 us, solve's wrapper 4.5 -> about 1.5 us)
+        self._L = L
+        self._fenc = {f: f.encode() for f in self._FIELDS}
+        self._ssz = {}
+        self._shp = {}
+        # (10 December 2026) the number of stages that have each vector field (a 2-D array of set_stages: one row each)
+        self._lsh = {}
+        self._nsv = {f: N if f in ("b", "r", "ul", "uu") else N + 1
+                     for f in ("b", "q", "r", "xl", "xu", "ul", "uu", "gl", "gu", "zl", "zu", "Zl", "Zu")}
+        self._au0, self._ainf = _addr(self._u0), _addr(self._inf)
+        # (the stacked sizes known from the start: the first step of a controller took the general path of set_stages, twice
+        # the time of the later steps on the owner's tiny MPC QPs, 20 against 8.5 us, and was the slowest step of every run)
+        r, c = ctypes.c_int(0), ctypes.c_int(0)
+        for f in self._FIELDS:
+            if not L.brisk_mpc_size(self._h, self._fenc[f], -2, ctypes.byref(r), ctypes.byref(c)):
+                self._ssz[f] = r.value
+
+    def _stage(self, k):
+        """the shapes of stage k's fields (None: the field is not at that stage), made once a stage"""
+        S = self._shp.get(k)
+        if S is None:
+            nx, nu, ng = self.nx[k], self.nu[k], self.ng[k]
+            nx1 = self.nx[k + 1] if k < self.N else 0
+            last = k == self.N
+            w = (nx + nu + ng,)
+            S = {"A": None if last else (nx1, nx), "B": None if last else (nx1, nu), "b": None if last else (nx1,),
+                 "Q": (nx, nx), "S": None if last else (nu, nx), "R": None if last else (nu, nu), "q": (nx,), "r": None if last else (nu,),
+                 "xl": (nx,), "xu": (nx,), "ul": None if last else (nu,), "uu": None if last else (nu,),
+                 "C": (ng, nx), "D": None if last else (ng, nu), "gl": (ng,), "gu": (ng,), "zl": w, "zu": w, "Zl": w, "Zu": w}
+            self._shp[k] = S
+        return S
+
+    def _shape(self, f, k):
+        return self._stage(k)[f]
+
+    def set(self, field, value, k=None):
+        """field at stage k (None: every stage that has it, one value for all of them)"""
+        # (10 December 2026) one stage's float64 array through the compiled call, the stage's shapes kept: a model set stage
+        # by stage (nine calls a stage) took 4.5-5.6 us a call, 3.0 ms for a horizon of 60 stages against its first solve's 1.2
+        F = _F
+        if F is not None and type(k) is int and type(value) is np.ndarray and value.dtype == np.float64 and 0 <= k <= self.N:
+            shp = self._stage(k).get(field)
+            if shp is not None and value.size > 0:
+                v = None
+                if len(shp) == 1:
+                    if value.ndim == 1 and value.size == shp[0] and value.flags.c_contiguous:
+                        v = value
+                elif value.shape == shp:
+                    v = value.ravel(order="F")           # (the matrix column by column: a view when it is stored so)
+                if v is not None:
+                    rc = F.mset(self._h, self._fenc[field], k, v)
+                    if rc:
+                        self._set_failed(field, rc)
+                    return
+        if field not in self._FIELDS:
+            raise KeyError(f"unknown field {field!r}: one of {', '.join(self._FIELDS)}")
+        ks = range(self.N + 1) if k is None else [int(k)]
+        shp = None
+        for kk in ks:
+            if not 0 <= kk <= self.N:
+                raise IndexError(f"stage {kk} out of 0..{self.N}")
+            s = self._shape(field, kk)
+            if s is None:
+                if k is not None:
+                    raise IndexError(f"stage {kk} has no {field}")
+                continue
+            if shp is not None and s != shp:
+                # (a soft weight for every stage: the end stage, which has no inputs, takes the entries of the states and rows)
+                if field in ("zl", "zu", "Zl", "Zu") and kk == self.N and self.nx[kk] == self.nx[0] and self.ng[kk] == self.ng[0]:
+                    continue
+                raise ValueError(f"{field} differs in size between the stages: set it stage by stage")
+            shp = s
+        v = np.asarray(value, dtype=np.float64)
+        if len(shp) == 2:
+            if v.ndim < 2 and v.size == shp[0] * shp[1] and (shp[0] == 1 or shp[1] == 1):
+                v = np.reshape(v, shp)       # (a row or a column given as a vector, a 1 x 1 matrix as a number)
+            if v.shape != shp:
+                raise ValueError(f"{field} must be {shp[0]} x {shp[1]}, not {v.shape}")
+            v = np.asfortranarray(v).ravel(order="F")
+        else:
+            if v.ndim > 1 and max(v.shape) != v.size:      # (10 December 2026: a vector field given as a matrix)
+                raise ValueError(f"{field} must be a vector of {shp[0]} entries, not of shape {v.shape}")
+            v = np.ravel(v)
+            if v.size != shp[0]:
+                raise ValueError(f"{field} must have {shp[0]} entries, not {v.size}")
+            v = np.ascontiguousarray(v)
+        rc = load_library().brisk_mpc_set(self._h, field.encode(), -1 if k is None else int(k), v.ctypes.data if v.size else None)
+        if rc:
+            self._set_failed(field, rc)
+
+    def set_stages(self, field, values):
+        """field at every stage that has it, one value each, in one call (a trajectory of references or bounds, or a
+        time-varying model): values is a list with one entry per such stage, a 2-D array with one row per stage (a vector
+        field of the same size at every stage), or one flat vector of the stages' values in stage order (a matrix column
+        by column)"""
+        sz = self._ssz.get(field)
+        if (sz and type(values) is np.ndarray and values.dtype == np.float64 and values.size == sz and values.flags.c_contiguous
+                and (values.ndim == 1 or (values.ndim == 2 and values.shape[0] == self._nsv.get(field)))):
+            # (the fast path: a flat vector of the stages' values, or a vector field's 2-D array with one row per stage)
+            F = _F
+            rc = (F.mset(self._h, self._fenc[field], -2, values) if F is not None else
+                  self._L.brisk_mpc_set(self._h, self._fenc[field], -2, _addr(values)))
+            if rc:
+                self._set_failed(field, rc)
+            return
+        if type(values) in (list, tuple) and field in self._fenc:
+            # (10 December 2026) a list of arrays each of its stage's shape: the shapes compared at once with the ones kept for
+            # the field, the arrays joined in one call (the entries' shape checks cost less than the old per-entry copies)
+            exp = self._lsh.get(field)
+            if exp is None:
+                exp = self._lsh[field] = [self._shape(field, k) for k in range(self.N + 1) if self._shape(field, k) is not None]
+            try:
+                same = [a.shape for a in values] == exp
+            except AttributeError:
+                same = False
+            if same and exp:
+                v = np.concatenate(values) if len(exp[0]) == 1 else np.concatenate([a.ravel(order="F") for a in values])
+                if v.dtype != np.float64:
+                    v = v.astype(np.float64)
+                F = _F
+                rc = F.mset(self._h, self._fenc[field], -2, v) if F is not None else self._L.brisk_mpc_set(self._h, self._fenc[field], -2, _addr(v))
+                if rc:
+                    self._set_failed(field, rc)
+                return
+        if field not in self._FIELDS:
+            raise KeyError(f"unknown field {field!r}: one of {', '.join(self._FIELDS)}")
+        L = load_library()
+        r, c = ctypes.c_int(0), ctypes.c_int(0)
+        if L.brisk_mpc_size(self._h, field.encode(), -2, ctypes.byref(r), ctypes.byref(c)):
+            raise ValueError(f"no stage has {field}")
+        self._ssz[field] = r.value
+        if isinstance(values, (list, tuple)):
+            ks = [k for k in range(self.N + 1) if self._shape(field, k) is not None]
+            if len(values) != len(ks):
+                raise ValueError(f"{field}: {len(ks)} stages have it, {len(values)} values given")
+            vs = []
+            for kk, a in zip(ks, values):
+                # (10 December 2026) each entry of the stage's shape: a matrix of the right number of entries in another
+                # shape (a transpose) was taken silently in the wrong order
+                a = np.asarray(a, dtype=np.float64); shp = self._shape(field, kk)
+                if len(shp) == 2:
+                    if a.ndim < 2 and a.size == shp[0] * shp[1] and (shp[0] == 1 or shp[1] == 1):
+                        a = np.reshape(a, shp)
+                    if a.shape != shp:
+                        raise ValueError(f"{field} at stage {kk} must be {shp[0]} x {shp[1]}, not {a.shape}")
+                elif a.size != shp[0] or (a.ndim > 1 and max(a.shape) != a.size):
+                    raise ValueError(f"{field} at stage {kk} must be a vector of {shp[0]} entries, not of shape {a.shape}")
+                vs.append(np.asfortranarray(a).ravel(order="F"))
+            v = np.concatenate(vs) if ks else np.zeros(0)
+        else:
+            v = np.asarray(values, dtype=np.float64)
+            if v.ndim > 1 and field in ("A", "B", "Q", "S", "R", "C", "D"):
+                raise ValueError(f"{field} is a matrix: give a list of the stages' matrices, or a flat vector")
+            if v.ndim == 2 and min(v.shape) > 1:
+                # (10 December 2026) one row per stage, checked: an array with one column per stage (the MATLAB and Julia
+                # layout) has as many entries and was taken silently in the wrong order (a reference trajectory of
+                # (nx, N + 1) tracked as a different one)
+                ns = self._nsv[field]
+                if v.shape[0] != ns:
+                    raise ValueError(f"{field}: a 2-D array takes one row per stage that has it ({ns} rows), not {v.shape[0]}"
+                                     + (": pass its transpose" if v.shape[1] == ns else ""))
+            elif v.ndim > 2:
+                raise ValueError(f"{field}: a list, a 2-D array with one row per stage, or a flat vector")
+            v = np.ravel(v)
+        v = np.ascontiguousarray(v)
+        if v.size != r.value:
+            raise ValueError(f"{field}: the stages that have it take {r.value} values in all, not {v.size}")
+        rc = L.brisk_mpc_set(self._h, field.encode(), -2, v.ctypes.data if v.size else np.zeros(1).ctypes.data)
+        if rc:
+            self._set_failed(field, rc)
+
+    @staticmethod
+    def _set_failed(field, rc):
+        if rc == 2:
+            raise ValueError(f"{field}: an entry is not a number (or a matrix entry or a weight is infinite, or a weight negative)")
+        raise ValueError(f"{field} could not be set (exit code {rc})")
+
+    _METHODS = {1: "active-set (condensed)", 5: "stage-wise interior-point", 2: "interior-point (all variables)"}
+
+    def solve(self, x0):
+        """the step from x0: returns u_0 (a copy); self.info holds the status and the measures"""
+        if not (type(x0) is np.ndarray and x0.dtype == np.float64 and x0.ndim == 1 and x0.flags.c_contiguous):
+            x0 = np.ascontiguousarray(np.ravel(np.asarray(x0, dtype=np.float64)))
+        if x0.size != self.nx[0]:
+            raise ValueError(f"x0 must have {self.nx[0]} entries")
+        F = _F
+        with _lock:
+            rc = (F.msolve(self._h, x0 if x0.size else self._au0, self._au0, self._ainf) if F is not None else
+                  self._L.brisk_mpc_solve(self._h, _addr(x0) if x0.size else self._au0, self._au0, self._ainf))
+        if rc < 0:
+            raise RuntimeError(f"BRISK did not solve the step (exit code {rc})")
+        self._infv = self._inf.tolist()       # (the step's numbers kept; info made from them when read: 0.7 us of a step)
+        return self._u0[:self.nu[0]].copy()
+
+    @property
+    def info(self):
+        """the last solve's status and measures (None before the first solve)"""
+        t = self._infv
+        if t is None:
+            return None
+        st = int(t[0]); mt = int(t[7])
+        return {"status": st, "status_str": _QP_STATUS.get(st, "UNKNOWN"), "iterations": int(t[1]), "obj": t[2],
+                "errors": np.array(t[3:6]), "time": t[6], "method": self._METHODS.get(mt, str(mt))}
+
+    def get(self, field, k=None):
+        """after a solve: "u" (stage k's inputs, k = 0..N-1), "x" (its states, k = 0..N), "sl", "su" (its slacks, over its
+        constraints), "lam" (the multipliers of its constraints, over the same entries: positive at a lower side, negative
+        at an upper one), "pi" (the multipliers of the dynamics x_{k+1} = A_k x_k + B_k u_k + b_k, k = 0..N-1); k None:
+        every stage that has the field, stacked in stage order"""
+        if field not in ("u", "x", "sl", "su", "lam", "pi"):
+            raise KeyError(f"unknown field {field!r}: u, x, sl, su, lam or pi")
+        k = -2 if k is None else int(k)
+        L = load_library()
+        r, c = ctypes.c_int(0), ctypes.c_int(0)
+        if k < 0 and k != -2 or L.brisk_mpc_size(self._h, field.encode(), k, ctypes.byref(r), ctypes.byref(c)):
+            raise IndexError(f"stage {k} has no {field}")
+        n = r.value
+        v = np.zeros(max(n, 1))
+        if L.brisk_mpc_get(self._h, field.encode(), k, v.ctypes.data):
+            raise RuntimeError("no solution yet (solve first)")
+        return v[:n]
+
+    def close(self):
+        if getattr(self, "_h", None):
+            load_library().brisk_mpc_destroy(self._h)
             self._h = None
 
     def __del__(self):
@@ -1145,10 +1694,16 @@ class LpResult:
     difficulties, 5 reduced accuracy, 6 the time limit), status_str, obj (the objective value c'x + c0), x (n; None when no point
     is returned, e.g. for an infeasible LP), y (the rows' multipliers, m: >= 0 at l, <= 0 at u) and z = c - A'y (n: >= 0 at lb,
     <= 0 at ub), iterations, time; as the command line's result for an MPS file of the same LP. y and z are None where the
-    route gives no exact duals: the interior-point method's point when the standard presolve removed rows (options
-    ["-lpmethod", "4"], the interior-point method with the crossover, or a simplex method always give them)."""
+    route gives no exact duals: the interior-point method's point without a crossover (options ["-crossover", "0"] or
+    ["-lpmethod", "1"]) when the standard presolve removed rows (the default, an optimal basic solution, always gives them).
+    primal_kind and dual_kind (8 December 2026): 1 when x, resp. y and z, are given; 2 for a certificate, checked on the data
+    as given: ray (status 2: c'd < 0 and the rows and bounds kept with their finite sides taken as 0) or farkas_y, farkas_z =
+    -A'y (status 1: y_i > 0 only at a finite l_i, < 0 only at a finite u_i, z likewise with lb and ub, and the sum of l_i y_i,
+    u_i y_i, lb_j z_j, ub_j z_j over those signs positive); 0 nothing of that side (a route that gives no certificate)."""
     def __init__(self, **kw):
         self.x = self.y = self.z = None
+        self.primal_kind = self.dual_kind = 0
+        self.ray = self.farkas_y = self.farkas_z = None
         self.__dict__.update(kw)
 
     def __repr__(self):
@@ -1170,6 +1725,7 @@ def _collect_lp(L, r, rc):
         if py and pz:
             res.y = np.ctypeslib.as_array(py, shape=(m,)).copy() if m > 0 else np.zeros(0)
             res.z = np.ctypeslib.as_array(pz, shape=(n,)).copy()
+    _certs(L, r, res, n, m)
     return res
 
 
@@ -1178,8 +1734,8 @@ def solve_lp(c, A=None, l=None, u=None, lb=None, ub=None, c0=0.0, options=None, 
 
         min c'x + c0  s.t.  l <= A x <= u,  lb <= x <= ub
 
-    by BRISK's LP solver, as an MPS file of the same LP (the default race of the interior-point method and the dual simplex
-    method; options as on the command line, e.g. ["-lpmethod", "2"], ["-threads", "1"]). A: m x n (scipy sparse or dense; None:
+    by BRISK's LP solver, as an MPS file of the same LP (by default an optimal basic solution: the dual simplex method and the interior-point method followed by a crossover,
+    the first to finish giving it; ["-crossover", "0"]: the interior-point solution without a crossover; options as on the command line, e.g. ["-lpmethod", "2"], ["-threads", "1"]). A: m x n (scipy sparse or dense; None:
     no rows); l, u, lb, ub: arrays, None or +-inf for an absent bound (an equality row has l = u). Note: a variable without lb
     is free (an MPS file's default lower bound 0 is not assumed). Returns an LpResult."""
     import scipy.sparse as sp

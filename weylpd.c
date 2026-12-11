@@ -15,7 +15,6 @@
  * signed; Y_a is a complex product of order d, formed as three real products (Wr Br, Wi Bi, (Wr + Wi)(Br + Bi)): 6 d^3
  * flops a constraint against the real form's 2 n^3 = 16 d^3, and the transforms are of length d instead of n.
  * This file holds the detection and the split of the real form; the assembly is in solver.c (schur_weyl_pd).
- * BRISK_WEYLPD=0 keeps the real form's products.
  */
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +37,7 @@ static int weylpd_detect(const Block *B, int *kbit, int *ap, unsigned char *ti) 
         const SpSym *C = &B->C;
         if (C->nnz > 0) {
             if (n > 4096) continue;
-            double *Cd = calloc((size_t)n * n, sizeof(double));
+            double *Cd = brisk_try_calloc((size_t)n * n, sizeof(double));
             if (!Cd) return 0;
             for (int e = 0; e < C->nnz; e++) { Cd[C->row[e] + (size_t)C->col[e] * n] = C->val[e]; Cd[C->col[e] + (size_t)C->row[e] * n] = C->val[e]; }
             for (int e = 0; e < C->nnz && ok; e++) {
@@ -67,15 +66,13 @@ void weylpd_free(Block *B) {
     B->wpd_ap = NULL; B->wpd_t = NULL; B->wpd = 0;
 }
 
-/* After the Weyl route was found (problem.c): the complex form, unless BRISK_WEYLPD=0 */
+/* After the Weyl route was found (problem.c): the complex form */
 int weylpd_setup(Block *B) {
     weylpd_free(B);
-    const char *e = getenv("BRISK_WEYLPD");
-    if ((e && atoi(e) == 0) || !B->allweyl) return 0;
+    if (!B->allweyl) return 0;
     const int ns = B->ns;
-    int *ap = malloc(sizeof(int) * ns); unsigned char *ti = malloc(ns); int k = -1;
+    int *ap = brisk_try_malloc(sizeof(int) * ns); unsigned char *ti = brisk_try_malloc(ns); int k = -1;
     if (!ap || !ti || !weylpd_detect(B, &k, ap, ti)) { free(ap); free(ti); return 0; }
-    if (getenv("BRISK_WEYLDBG")) printf("   [Weyl route: the real form of a Hermitian block of order %d (bit %d), %d constraints: complex products]\n", B->n / 2, k, ns);
     B->wpd = 1; B->wpd_k = k; B->wpd_ap = ap; B->wpd_t = ti;
     return 1;
 }

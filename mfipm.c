@@ -44,6 +44,25 @@ static const int IONE = 1;
 static const double DONE = 1.0, DZERO = 0.0, DMONE = -1.0;
 static void *mx(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (matrix-free IPM, %.2f GB)\n", n / 1e9); exit(1); } return p; }
 static void *mz(size_t n) { void *p = calloc(1, n ? n : 1); if (!p) { fprintf(stderr, "brisk: out of memory (matrix-free IPM, %.2f GB)\n", n / 1e9); exit(1); } return p; }
+/* (8 December 2026, the C library's audit, ISSUES 978) the work arrays of a parallel region's threads (prec_setup), allocated
+ * before the region by the thread that starts it: a failed allocation ends the solve there as before (exit: on the caller's
+ * thread, the jump back to the caller), never on a thread of the team. One set per thread of the team (num_threads(w.nt)) */
+typedef struct { int nt; double **acc; int **mark, **lst; } MfWork;
+static MfWork mf_work_new(int n) {
+    MfWork w;
+#ifdef _OPENMP
+    w.nt = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+    w.nt = 1;
+#endif
+    w.acc = mx(sizeof(double *) * w.nt); w.mark = mx(sizeof(int *) * w.nt); w.lst = mx(sizeof(int *) * w.nt);
+    for (int t = 0; t < w.nt; t++) { w.acc[t] = mz(sizeof(double) * n); w.mark[t] = mx(sizeof(int) * n); w.lst[t] = mx(sizeof(int) * n); }
+    return w;
+}
+static void mf_work_free(MfWork *w) {
+    for (int t = 0; t < w->nt; t++) { free(w->acc[t]); free(w->mark[t]); free(w->lst[t]); }
+    free(w->acc); free(w->mark); free(w->lst);
+}
 
 /* ---- per-block data ------------------------------------------------------------------ */
 typedef struct {
@@ -282,10 +301,14 @@ static void prec_free_outl(MF *S) {
     free(S->o); S->o = NULL; S->no = 0;
 }
 
+/* The position of the preconditioner's constant tau^2 in its bulk [wlo, whi]: tau = wlo^(1-theta) whi^theta, theta for
+ * the unscaled variant and for the Jacobi-scaled one */
+#define MF_THETA 0.1
+#define MF_THETAJ 0.35
+
 static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
     const double t0 = wtime();
     const double rho = par->mf_rho, drop = par->mf_drop;
-    static int wide_on = -1; if (wide_on < 0) wide_on = getenv("BRISK_MFNOWIDE") == NULL;
     const int rmax = par->mf_rmax, kmax = par->mf_kmax;
     const int m = S->m;
     prec_free_outl(S);
@@ -299,34 +322,31 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
          * problems the unscaled W has a bulk 10 to 100 times tighter (a third of the CG steps); on
          * SOS problems the scaled one. The variant of the last iteration is computed with vectors,
          * the other with eigenvalues only, and it takes over when its bulk is tighter by a factor 2. */
-        static int jmode = -2; if (jmode == -2) { jmode = getenv("BRISK_MFNOJACOBI") ? 0 : getenv("BRISK_MFJACOBI") ? 1 : -1; }
-        int jac = jmode >= 0 ? jmode : b->jac;
+        int jac = b->jac;
         double width[2] = { 1e300, 1e300 };
         for (int pass = 0; pass < 3; pass++) {
             /* pass 0: the other variant, eigenvalues only; pass 1: the current one; pass 2: after a switch */
             const int jv = pass == 0 ? !jac : jac, vec = pass > 0 && rmax > 0;
-            if (pass == 0 && jmode >= 0) continue;
             for (int i = 0; i < n; i++) { double d = jv ? b->W[i + (size_t)i * n] : 1.0; b->dg[i] = d > 1e-300 ? d : 1e-300; }
             for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) b->Q[i + (size_t)j * n] = b->W[i + (size_t)j * n] / sqrt(b->dg[i] * b->dg[j]);
             int info = 0, lw = b->lwork, liw = b->liwork;
             BL(dsyevd_)(vec ? "V" : "N", "L", &n, b->Q, &n, b->wt, b->work, &lw, b->iwork, &liw, &info);
             for (int i = 0; i < n; i++) if (!(b->wt[i] > 1e-300)) b->wt[i] = 1e-300;
             split_spectrum(b->wt, n, rho, rmax, &b->rlo, &b->rhi);
-            if (getenv("BRISK_MFSPEC")) { printf("   [spec blk %d n %d jac %d:", k, n, jv); for (int i = 0; i < n; i += (n > 24 ? n / 12 : 1)) printf(" %.1e", b->wt[i]); printf(" | top:"); for (int i = n - 6 > 0 ? n - 6 : 0; i < n; i++) printf(" %.2e", b->wt[i]); printf(" | rlo %d rhi %d]\n", b->rlo, b->rhi); }
             /* 5.5: a bulk that no rmax outliers make tight (spread above rho^4: truss problems, one
              * eigenvalue of 1e2 over a continuum from 2 down to 1e-8). Outliers at the small end then
              * model nothing (their pairs' eigenvalues are ~0, as the base's tau^2), and those at the top
              * that are not separated from the rest buy little for their cost (each outlier adds n pairs to
              * the capacitance matrix, applied at every CG step): only the top eigenvalues above a gap of
              * sqrt(rho) are kept, at least one. */
-            if (wide_on && rmax > 0 && b->wt[n - 1 - b->rhi] > rho * rho * rho * rho * b->wt[b->rlo]) {
+            if (rmax > 0 && b->wt[n - 1 - b->rhi] > rho * rho * rho * rho * b->wt[b->rlo]) {
                 int r = 0; const double g = sqrt(rho);
                 for (int q = 1; q <= rmax && q < n; q++) if (b->wt[n - q] > g * b->wt[n - q - 1]) r = q;
                 b->rlo = 0; b->rhi = r > 0 ? r : 1;
             }
             width[jv] = log(b->wt[n - 1 - b->rhi] / b->wt[b->rlo]);
             if (pass == 0) continue;
-            if (pass == 1 && jmode < 0 && width[!jac] < width[jac] - log(2.0)) { jac = !jac; continue; }
+            if (pass == 1 && width[!jac] < width[jac] - log(2.0)) { jac = !jac; continue; }
             break;
         }
         b->jac = jac;
@@ -338,11 +358,9 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
          * leaves a few large eigenvalues of P^-1 M instead of many small ones). Not below
          * min(sqrt(wlo whi), 1e-4 whi): with a spread of 1e9 at the end of the solve a smaller tau^2
          * is rounding noise against the outlier terms and CG breaks down. The scaled variant uses
-         * tau = wlo^0.65 whi^0.35 (BRISK_MFTHETAJ; sos_random_n20_d2: 9892 CG steps at the
+         * tau = wlo^0.65 whi^0.35 (sos_random_n20_d2: 9892 CG steps at the
          * geometric mean, 15448 with the lower constant 0.1). */
-        { static double th = -1; if (th < 0) { const char *e = getenv("BRISK_MFTHETA"); th = e ? atof(e) : 0.1; }
-          static double thj = -1; if (thj < 0) { const char *e = getenv("BRISK_MFTHETAJ"); thj = e ? atof(e) : 0.35; }
-          const double th_ = b->jac ? thj : th;
+        { const double th_ = b->jac ? MF_THETAJ : MF_THETA;
           if (th_ < 0.5) { double t = pow(wlo, 1 - th_) * pow(whi, th_); const double fl = fmin(sqrt(wlo * whi), 1e-4 * whi); if (t < fl) t = fl; b->tau2 = t * t; } }
         if (rmax > 0) for (int j = 0; j < n; j++) { for (int i = 0; i < n; i++) b->Q[i + (size_t)j * n] *= sqrt(b->dg[i]); }
         nout += b->rlo + b->rhi;
@@ -377,9 +395,15 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
                 continue;
             }
             const double *W = b->W; const int nout_b = rmax > 0 ? b->rlo + b->rhi : 0;
-            #pragma omp parallel
+            MfWork wk_ = mf_work_new(n);
+            #pragma omp parallel num_threads(wk_.nt)
             {
-                double *acc = mz(sizeof(double) * n); int *mark = mx(sizeof(int) * n), *lst = mx(sizeof(int) * n);
+#ifdef _OPENMP
+                const int tid_ = omp_get_thread_num();
+#else
+                const int tid_ = 0;
+#endif
+                double *acc = wk_.acc[tid_]; int *mark = wk_.mark[tid_], *lst = wk_.lst[tid_];
                 for (int i = 0; i < n; i++) mark[i] = -1;
                 #pragma omp for schedule(dynamic, 64)
                 for (int t = 0; t < B->ncon; t++) {
@@ -411,20 +435,9 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
                     }
                     S->Dg[B->con[t]] += s > 0 ? s : 0;
                 }
-                free(acc); free(mark); free(lst);
             }
+            mf_work_free(&wk_);
         }
-    }
-    if (getenv("BRISK_MFDIAGCHK") && S->k == 0) {
-        /* check of the base against the true diagonal of M (unit-vector products), sample rows */
-        double *e = mz(sizeof(double) * m), *q = mx(sizeof(double) * m);
-        double emax = 0, rmax_ = 0, rmin_ = 1e300;
-        for (int c = 0; c < m; c += (m > 200 ? m / 100 : 1)) {
-            e[c] = 1; matvec(S, e, q); e[c] = 0;
-            const double ratio = S->Dg[c] / q[c]; emax = fmax(emax, fabs(ratio - 1)); rmax_ = fmax(rmax_, ratio); rmin_ = fmin(rmin_, ratio);
-        }
-        printf("   [diag check (no outliers): base / true diagonal in [%.3e, %.3e]]\n", rmin_, rmax_);
-        free(e); free(q);
     }
     double dmax = 0; for (int c = 0; c < m; c++) dmax = fmax(dmax, S->Dg[c]);
     for (int c = 0; c < m; c++) S->Dgi[c] = S->Dg[c] > 1e-300 * dmax && S->Dg[c] > 0 ? 1.0 / S->Dg[c] : (dmax > 0 ? 1.0 / dmax : 1.0);
@@ -476,9 +489,15 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
         int *sj = mx(sizeof(int) * (tot + 1)); double *sv = mx(sizeof(double) * (tot + 1));
         int *sp = mz(sizeof(int) * (b->ncon + 1));
         { size_t o0 = 0; for (int t = 0; t < b->ncon; t++) { sp[t] = (int)o0; o0 += B->A[t].ef; } sp[b->ncon] = (int)o0; }
-        #pragma omp parallel
+        MfWork wk_ = mf_work_new(n);
+        #pragma omp parallel num_threads(wk_.nt)
         {
-            double *acc = mz(sizeof(double) * n); int *mark = mx(sizeof(int) * n), *lst = mx(sizeof(int) * n);
+#ifdef _OPENMP
+            const int tid_ = omp_get_thread_num();
+#else
+            const int tid_ = 0;
+#endif
+            double *acc = wk_.acc[tid_]; int *mark = wk_.mark[tid_], *lst = wk_.lst[tid_];
             for (int i = 0; i < n; i++) mark[i] = -1;
             #pragma omp for schedule(dynamic, 64)
             for (int t = 0; t < b->ncon; t++) {
@@ -488,8 +507,8 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
                 for (int l = 0; l < nl; l++) { sj[w] = lst[l]; sv[w] = acc[lst[l]]; w++; }
                 cnt[t] = nl;
             }
-            free(acc); free(mark); free(lst);
         }
+        mf_work_free(&wk_);
         /* compact */
         o->sp = mx(sizeof(int) * (b->ncon + 1)); size_t w = 0;
         for (int t = 0; t < b->ncon; t++) { o->sp[t] = (int)w; for (int e = 0; e < cnt[t]; e++) { sj[w] = sj[sp[t] + e]; sv[w] = sv[sp[t] + e]; w++; } }
@@ -541,27 +560,6 @@ static void prec_setup(MF *S, const Params *par, double *lamp_out_kmax) {
     free(Sm); free(Ym);
     for (int i = 0; i < kk; i++) S->cap[i + (size_t)i * kk] += 1.0 / lamp[i];
     free(S->lamp); S->lamp = lamp;
-    if (getenv("BRISK_MFDIAGCHK")) {
-        /* diag(P) = Dg + sum_pairs lam' b_pair(c)^2 against the true diagonal of M */
-        double *e = mz(sizeof(double) * m), *q = mx(sizeof(double) * m);
-        double rmax_ = 0, rmin_ = 1e300, bmax = 0, bmin = 1e300;
-        for (int c = 0; c < m; c += (m > 200 ? m / 100 : 1)) {
-            e[c] = 1; matvec(S, e, q); e[c] = 0;
-            double dp = S->Dg[c];
-            for (int a = 0; a < nout; a++) {
-                const Outl *o = &S->o[a]; const MB *b = &S->b[o->b]; const int n = b->n; const int t = S->pos[o->b][c];
-                if (t < 0 || o->k == 0) continue;
-                for (int j = 0; j < o->k; j++) {
-                    double v = 0; for (int f = o->sp[t]; f < o->sp[t + 1]; f++) v += o->sv[f] * o->QJ[o->sj[f] + (size_t)j * n];
-                    dp += lamp[o->off + j] * v * v;
-                }
-            }
-            const double ratio = dp / q[c], rb = S->Dg[c] / q[c];
-            rmax_ = fmax(rmax_, ratio); rmin_ = fmin(rmin_, ratio); bmax = fmax(bmax, rb); bmin = fmin(bmin, rb);
-        }
-        printf("   [diag check (%d pairs): diag(P) / diag(M) in [%.3e, %.3e], base / diag(M) in [%.3e, %.3e]]\n", kk, rmin_, rmax_, bmin, bmax);
-        free(e); free(q);
-    }
     free(S->ipiv); S->ipiv = mx(sizeof(int) * (kk + 1));
     { int lw = -1, info = 0; double wq; BL(dsytrf_)("L", &kk, S->cap, &kk, S->ipiv, &wq, &lw, &info);
       lw = (int)wq + 1; free(S->capwork); S->capwork = mx(sizeof(double) * lw); S->lcw = lw;
@@ -687,6 +685,9 @@ int mfipm_solve_hand(Problem *P, const Params *par, Result *R, double **Xint, do
 /* 1 when the last mfipm_solve stopped on a stall of its conjugate gradient solves (read by the Summary of that solve) */
 static int g_mf_stalled = 0;
 int mfipm_stalled(void) { return g_mf_stalled; }
+/* The hand-over snapshots to the factored method start at this multiple of the hand-over merit */
+#define MF_HANDFIRST 30.0
+
 int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double **Xout) {
     const double t0 = wtime();
     g_mf_stalled = 0;
@@ -697,11 +698,11 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
     mb_init(&S, P);
     S.Dg = mx(sizeof(double) * m); S.Dgi = mx(sizeof(double) * m);
     double tg = 0;
-    const int proj = getenv("BRISK_MFNOPROJ") ? 0 : par->mf_proj;
+    const int proj = par->mf_proj;
     S.G = proj ? fom_gram_build(P, verbose > 1, &tg) : NULL;       /* A A* is needed by the projection only */
     if (proj && !S.G) { fprintf(stderr, "brisk: -mfproj 1: the factor of A A' does not fit in memory (the default, -mfproj 0, needs none)\n"); exit(1); }
     double *y = mz(sizeof(double) * m), *dy = mz(sizeof(double) * m), *dya = mz(sizeof(double) * m);
-    double *Rp = mx(sizeof(double) * m), *h = mx(sizeof(double) * m), *tmp = mx(sizeof(double) * m), *tmp2 = mx(sizeof(double) * m);
+    double *Rp = mx(sizeof(double) * m), *h = mx(sizeof(double) * m), *tmp = mx(sizeof(double) * m);
     double **Xs = blk_arrays(&S, 0), **dXs = blk_arrays(&S, 1), **Ts = blk_arrays(&S, 2), **dXas = blk_arrays(&S, 3);
     /* starting point (SDPT3's rule on the scaled data) */
     double nC = 0, nbv = 0;
@@ -728,7 +729,6 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
         brisk_log_method("matrix-free interior-point method (the Newton systems solved by preconditioned conjugate gradients)");
         brisk_log_head(1);
     }
-    if (par->mf_trial && getenv("BRISK_MFDBG2")) printf("   [mf attempt: cap %d CG steps a solve, %ld products in all]\n", par->mf_trial, (long)par->mf_trial_total);
     double mu0 = -1, pobj = 0, dobj = 0, pinf = 1, dinf = 1, gap = 1;
     int it, status = ST_MAXIT, tot_cg = 0;
     const double tol = 0.5 * par->tol;   /* the file-data measure is typically 1.5x the scaled one */
@@ -742,7 +742,7 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
     int nstall = 0, cg_capped = 0, best_it = 0, last_cg[2] = { 0, 0 };
     int trial_stop = 0;
     double t_setup_last = 0;              /* the last iteration's scaling and preconditioner, seconds (ISSUES 289) */
-    const int sdir = !proj && getenv("BRISK_MFNOSDIR") == NULL;
+    const int sdir = !proj;
     for (it = 0; it < par->maxit; it++) {
         /* residuals */
         op_A(&S, Xs, Rp);
@@ -777,9 +777,8 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
                  * a_optimal_design, SDP + nonnegative: 1.8e-3 after 108 s, then 17 iterations of the self-dual embedding, 785
                  * s; at n = 180 on this host 147 -> 88 s, 15 -> 6 iterations, the same value). The snapshots are refreshed at
                  * each better iterate down to the same floor as before, so an attempt that goes below the hand-over merit
-                 * hands over the same iterate as before. BRISK_MFHANDFIRST: the factor (1: as before) */
-                static double hfirst = -1; if (hfirst < 0) { const char *e = getenv("BRISK_MFHANDFIRST"); hfirst = e ? atof(e) : 30.0; }
-                if (merit <= hfirst * hand_merit && (!hand_done || (hand_snap_m > 1e-2 * hand_merit && merit < hand_snap_m))) {
+                 * hands over the same iterate as before. */
+                if (merit <= MF_HANDFIRST * hand_merit && (!hand_done || (hand_snap_m > 1e-2 * hand_merit && merit < hand_snap_m))) {
                     for (int k = 0; k < nb; k++) { memcpy(hand_X[k], S.b[k].X, sizeof(double) * blen(&S.b[k])); memcpy(hand_Z[k], S.b[k].Z, sizeof(double) * blen(&S.b[k])); }
                     memcpy(hand_y, y, sizeof(double) * m); hand_done = 1; hand_snap_m = merit;
                 }
@@ -927,20 +926,6 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
                 for (size_t i = 0; i < len; i++) dX[i] += b->T1[i];
             }
             }
-            if (getenv("BRISK_MFDBG")) {
-                /* checks: W Z W = X, A(dX) = Rp, dX + W dZ W = Rc */
-                double e1 = 0, e2 = 0, e3 = 0, nx = 0;
-                for (int k = 0; k < nb; k++) {
-                    MB *b = &S.b[k]; const size_t len = blen(b);
-                    double *dX = stage == 0 ? b->dXa : b->dX, *dZ = stage == 0 ? b->dZa : b->dZ;
-                    double *o1 = mx(sizeof(double) * len), *o2 = mx(sizeof(double) * len);
-                    wvw(b, b->Z, o1, o2); for (size_t i = 0; i < len; i++) { e1 = fmax(e1, fabs(o1[i] - b->X[i])); nx = fmax(nx, fabs(b->X[i])); }
-                    wvw(b, dZ, o1, o2); for (size_t i = 0; i < len; i++) e3 = fmax(e3, fabs(dX[i] + o1[i] - b->Rc[i]));
-                    free(o1); free(o2);
-                }
-                op_A(&S, stage == 0 ? dXas : dXs, tmp2); for (int c = 0; c < m; c++) e2 = fmax(e2, fabs(tmp2[c] - Rp[c]));
-                printf("   [dbg stage %d: |WZW-X| %.2e (|X| %.2e), |A dX - Rp| %.2e, |dX + W dZ W - Rc| %.2e, cg res %.2e]\n", stage, e1, nx, e2, e3, cgres[stage]);
-            }
             /* step lengths */
             ap = 1e300; ad = 1e300;
             for (int k = 0; k < nb; k++) {
@@ -993,13 +978,13 @@ int mfipm_solve(Problem *P, const Params *par, Result *R, double *yout, double *
          * a failed attempt is the last). On the instances where the attempt runs (poema, the
          * matrix-free SOS set, a user's moment relaxations, Mittelmann's theta and moment files) the
          * failures stopped 1-5 iterations earlier (theta12 33 -> 10 s of the attempt), the successes
-         * (tru*, vib*, sos_planted*, sos_random*) never trigger. BRISK_MFGROW=0: off. */
-        {   static int grow_on = -1; if (grow_on < 0) { const char *e = getenv("BRISK_MFGROW"); grow_on = e ? atoi(e) : 1; }
+         * (tru*, vib*, sos_planted*, sos_random*) never trigger. */
+        {
             const int now = cgk[0] > cgk[1] ? cgk[0] : cgk[1], prev = last_cg[0] > last_cg[1] ? last_cg[0] : last_cg[1];
             const double cap = par->mf_trial, g = prev > 0 ? (double)now / prev : 1.0;
             const int r1 = it >= 2 && it <= 10 && now >= 3 * prev && now >= 0.1 * cap;
             const int r2 = it >= 2 && now >= 0.25 * cap && now * g > cap;
-            if (grow_on && par->mf_trial && (r1 || r2) && fmax(gap, fmax(pinf, dinf)) > 1e-6) {
+            if (par->mf_trial && (r1 || r2) && fmax(gap, fmax(pinf, dinf)) > 1e-6) {
                 if (verbose > 0) printf("matrix-free IPM: %d CG steps a solve at iteration %d after %d (cap %d): growing, the interior-point method with the factored Schur complement is cheaper\n", now, it, prev, par->mf_trial);
                 status = ST_MAXIT; break;
             }
@@ -1037,7 +1022,11 @@ done:
     prec_free_outl(&S);
     free(S.b); free(S.pos); free(S.Dg); free(S.Dgi); free(S.cap); free(S.lamp); free(S.ipiv); free(S.capwork); free(S.tk); free(S.tk2);
     if (S.G) fom_gram_free(S.G);
-    free(y); free(dy); free(dya); free(Rp); free(h); free(tmp); free(tmp2); free(Xs); free(dXs); free(Ts); free(dXas);
+    free(y); free(dy); free(dya); free(Rp); free(h); free(tmp); free(Xs); free(dXs); free(Ts); free(dXas);
     (void)tot_cg; (void)DMONE;
     return 0;
 }
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the hand-over to the
+ * factored method cleared, as the calls that set it leave it */
+void mfipm_abort_reset(void) { hand_X = hand_Z = NULL; hand_y = NULL; hand_snap = 0; hand_done = 0; }

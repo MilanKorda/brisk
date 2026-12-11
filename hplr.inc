@@ -166,7 +166,7 @@ static int HPN(lr)(HPJob *J) {
             zmax = fmax(fabs(zd[n - 1]), fabs(zd[0]));
             for (size_t i = 0; i < (size_t)n * n; i++) Xd[i] = mpx_getd(J->X[k] + i * Wm);
             BL(dsyev_)("V", "U", &n, Xd, &n, wd, work, &lwork, &info);
-            const double thr = getenv("BRISK_HPLRTHR") ? atof(getenv("BRISK_HPLRTHR")) : 1e-5;
+            const double thr = 1e-5;           /* the rank: eigenvalues of X above this fraction of the largest */
             r = 0;
             for (int i = 0; i < n; i++) {
                 const double xi = wd[n - 1 - i] / wd[n - 1], zi = zmax > 0 ? fmax(zd[i], 0.0) / zmax : 0.0;
@@ -392,8 +392,8 @@ static int HPN(lr)(HPJob *J) {
             continue;
         }
         /* penalty: raised while the residual falls by less than a factor 10 per outer iteration */
-        const double fac = J->sigfac > 0 ? J->sigfac : 10.0;
-        if (pinf > (getenv("BRISK_HPLRRATE") ? atof(getenv("BRISK_HPLRRATE")) : 0.1) * prev_pinf && sigma < 1e12 * (J->sigma > 0 ? J->sigma : 10.0)) sigma *= fac;
+        const double fac = J->sigfac > 0 ? J->sigfac : 10.0, rate = 0.1;   /* (rate: the residual's fall per outer iteration below which the penalty grows) */
+        if (pinf > rate * prev_pinf && sigma < 1e12 * (J->sigma > 0 ? J->sigma : 10.0)) sigma *= fac;
         prev_pinf = pinf; prev_err = fmin(prev_err, err);
         (void)grel0;
     }

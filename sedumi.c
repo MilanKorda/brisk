@@ -12,6 +12,7 @@
 #include "brisk.h"
 #include "socp.h"
 #include "sedumi.h"
+#include "simplex.h"
 #include <string.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -449,7 +450,7 @@ static int socp_options(int argc, char **argv, SocpOpts *o, char *msg, size_t nm
     if (g_cone_brief) o->verbose = 0;
     {   /* 31 October 2026 (the SOCP audit's A3): every word checked by the one option parser; an unknown option is an
          * error here as on the other routes (-socpretry, the QCQP route's internal option, is this parser's own) */
-        char **av = malloc(sizeof(char *) * ((size_t)argc + 1)); int ac = 0;
+        char **av = brisk_try_malloc(sizeof(char *) * ((size_t)argc + 1)); int ac = 0;
         for (int i = 0; av && i < argc; i++) {
             if (argv[i] && (!strcmp(argv[i], "-socpretry") || !strcmp(argv[i], "-lpmethod"))) { i++; continue; }   /* (-lpmethod 0: the SOCP solver directly for a problem without cones, below) */
             av[ac++] = argv[i];
@@ -463,8 +464,8 @@ static int socp_options(int argc, char **argv, SocpOpts *o, char *msg, size_t nm
         if (!a) continue;
         if (!strcmp(a, "-q")) o->verbose = 0;
         else if (!strcmp(a, "-v") || !strcmp(a, "-vv")) o->verbose = 2;     /* (18 October 2026: -vv too; it printed no iteration log) */
-        else if (!strcmp(a, "-tol") && i + 1 < argc) o->tol = atof(argv[++i]);
-        else if (!strcmp(a, "-acc") && i + 1 < argc) { const char *l = argv[++i]; o->tol = !strcmp(l, "low") ? 1e-6 : !strcmp(l, "high") ? 1e-10 : 1e-8; }
+        else if (!strcmp(a, "-tol") && i + 1 < argc) { o->tol = atof(argv[++i]); o->ddrelax = 1.0; }     /* (a tolerance given is reached as given: no relaxation in double-double) */
+        else if (!strcmp(a, "-acc") && i + 1 < argc) { const char *l = argv[++i]; o->tol = !strcmp(l, "low") ? 1e-6 : !strcmp(l, "high") ? 1e-10 : 1e-8; o->ddrelax = 1.0; }
         else if (!strcmp(a, "-maxit") && i + 1 < argc) o->maxit = atoi(argv[++i]);
         else if (!strcmp(a, "-timelimit") && i + 1 < argc) o->timelimit = atof(argv[++i]);
         else if (!strcmp(a, "-socpretry") && i + 1 < argc) o->noretry = atoi(argv[++i]) == 0;     /* (internal: the QCQP route's call, qcqp.c; the command line does not take it) */
@@ -543,18 +544,49 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
          * follows when the method does not end optimal on the problem as given (an infeasible problem: its certificate).
          * -lpmethod 0: the SOCP solver directly, as on the LP route. Not on the LP route's own call (g_sedumi_nolpm), which
          * comes after that method's failure. */
-        double lpm_t = 0; int lpm_tried = 0; char lpm_why[160] = "";
+        double lpm_t = 0; int lpm_tried = 0, lpm_sx = 0; char lpm_why[160] = "";
         int lpm_off = g_sedumi_nolpm || Q.nq != 0 || Q.nr != 0 || m <= 0 || n <= 0;
         for (int i = 0; i + 1 < argc; i++) if (argv[i] && !strcmp(argv[i], "-lpmethod") && atoi(argv[i + 1]) == 0) lpm_off = 1;
         if (!lpm_off) {
             LpIpmOpts lo; LpIpmInfo li; memset(&lo, 0, sizeof lo); memset(&li, 0, sizeof li);
             lo.tol = o.tol; lo.maxit = o.maxit; lo.verbose = o.verbose >= 2 ? 2 : o.verbose > 0 ? 1 : 0; lo.kcorr = -1;
             lo.timelimit = o.timelimit > 0 ? o.timelimit : 0; lo.stop = socp_stop;
-            double *x = (double *)calloc((size_t)n + 1, sizeof(double)), *y = (double *)calloc((size_t)m + 1, sizeof(double)), *z = (double *)calloc((size_t)n + 1, sizeof(double));
+            double *x = (double *)calloc((size_t)n + 1, sizeof(double)), *y = (double *)brisk_try_calloc((size_t)m + 1, sizeof(double)), *z = (double *)brisk_try_calloc((size_t)n + 1, sizeof(double));
             const double ta = wtime();
-            const int itab0 = g_itab; if (g_cone_brief) g_itab = 1;   /* (3 November 2026: the default log's iteration table) */
-            const int lst = x && y && z ? lpipm_solve(m, n, Q.nf, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, NULL, &lo, x, y, z, &li) : -1;
-            g_itab = itab0;
+            /* (1 December 2026, the LP developer) the route of the same LP given as a file (main.c): -lpmethod 5, the default
+             * (the dual simplex method and the interior-point method with its crossover, with the presolve; the first to end
+             * optimal gives the result), 4 the interior-point method and its crossover, 2 and 3 the dual and the primal simplex
+             * method; -crossover 0, or -lpmethod 1 without -crossover 1: the interior-point method's point on the problem as
+             * given, as before. Until then the default here was that method on the problem as given, without the presolve, and
+             * a crossover from its point: an LP reached through CVXPY, JuMP or solve_sedumi had neither the presolve nor the
+             * dual simplex method. An optimal basic solution in every case but the last. */
+            int lpmv = 5, xo_on = 1;
+            for (int i = 0; i + 1 < argc; i++) if (argv[i] && !strcmp(argv[i], "-lpmethod")) { lpmv = atoi(argv[i + 1]); if (lpmv == 1) xo_on = 0; }
+            for (int i = 0; i + 1 < argc; i++) if (argv[i] && !strcmp(argv[i], "-crossover")) xo_on = atoi(argv[i + 1]) != 0;
+            const int sxm = lpmv == 2 ? 1 : lpmv == 3 ? 2 : !xo_on ? -1 : (lpmv == 4 || lpmv == 1) ? 3 : 0;
+            int lst = -1, lp_iters = 0; char lpm_how[200] = "";
+            if (sxm >= 0 && x && y && z) {
+                SimplexOpts so; memset(&so, 0, sizeof so); SimplexInfo si; memset(&si, 0, sizeof si); double p2 = 0, d2 = 0;
+                so.method = sxm; so.verbose = o.verbose >= 2 ? 1 : 0;
+                for (int i = 0; i + 1 < argc; i++) if (argv[i] && !strcmp(argv[i], "-tol")) so.tol_primal = so.tol_dual = atof(argv[i + 1]);
+                if (o.timelimit > 0) so.timelimit = o.timelimit;
+                const int sx = simplex_solve_sedumi(P, &so, x, y, z, &p2, &d2, &si);
+                lst = sx == 0 ? 0 : 1;
+                if (si.ipm_iters > 0) {
+                    snprintf(lpm_how, sizeof lpm_how, "interior-point method, %d iterations (%.2f s), then crossover to a basis: %ld pushes and %ld simplex iterations (%.2f s)",
+                             si.ipm_iters, si.t_ipm, si.pushes, si.iters - si.iters_first, si.t_xo);
+                    lp_iters = si.ipm_iters;
+                } else {
+                    snprintf(lpm_how, sizeof lpm_how, "%s simplex method, %ld iterations", sxm == 2 ? "primal" : "dual", si.iters);
+                    lp_iters = (int)si.iters;
+                }
+                if (sx == 0 && o.verbose > 0) socp_printf("LP: %s\n", lpm_how);
+                if (sx != 0) snprintf(li.why, sizeof li.why, "%.150s", si.why[0] ? si.why : sx == 1 ? "primal infeasible" : sx == 2 ? "dual infeasible" : sx == 3 ? "the iteration limit" : sx == 6 ? "the time limit" : "no optimal basis");
+            } else if (x && y && z) {
+                const int itab0 = g_itab; if (g_cone_brief) g_itab = 1;   /* (3 November 2026: the default log's iteration table) */
+                lst = lpipm_solve(m, n, Q.nf, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, NULL, &lo, x, y, z, &li);
+                g_itab = itab0; lp_iters = li.iters;
+            }
             lpm_t = wtime() - ta; lpm_tried = 1;
             if (lst == 0) {
                 /* the DIMACS errors of the point on the problem as given, as the SOCP solver measures them (the norms of b
@@ -584,7 +616,8 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
                 if (e <= 10.0 * o.tol) {
                     R->status = 0; snprintf(R->status_str, sizeof R->status_str, "OPTIMAL");
                     R->cone = 1; R->lpm = 1; R->lpm_time = lpm_t;
-                    R->x = x; R->y = y; R->z = z; R->pobj = pobj; R->dobj = dobj; R->iters = li.iters; R->time = lpm_t; R->have_x = 1;
+                    R->x = x; R->y = y; R->z = z; R->pobj = pobj; R->dobj = dobj; R->iters = lp_iters; R->time = lpm_t; R->have_x = 1;
+                    snprintf(R->lpm_how, sizeof R->lpm_how, "%s", lpm_how);
                     R->exit_code = 0;
                     return 0;
                 }
@@ -592,22 +625,15 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
                 memset(R->err, 0, sizeof R->err);
             } else snprintf(lpm_why, sizeof lpm_why, "%.150s", li.why[0] ? li.why : lst == 3 ? "the iteration limit" : lst == 6 ? "stopped" : "no progress");
             free(x); free(y); free(z);
-            if (o.verbose > 0) socp_printf("the LP interior-point method did not end optimal (%s, %.2f s): the SOCP solver follows\n", lpm_why, lpm_t);
+            lpm_sx = sxm >= 0;
+            if (o.verbose > 0) socp_printf("%s did not end optimal (%s, %.2f s): the SOCP solver follows\n", lpm_sx ? "the LP solver" : "the LP interior-point method", lpm_why, lpm_t);
             if (brisk_deadline() > 0) o.timelimit = fmax(1e-3, brisk_time_left());
         }
-        if (getenv("BRISK_FOLDMEASURE") && m > 0 && n > 0) {      /* (test: the partition's size with every column as a linear one: an upper bound of a cone fold) */
-            int *rcl = (int *)malloc(sizeof(int) * ((size_t)m + 1)), *ccl = (int *)malloc(sizeof(int) * ((size_t)n + 1)); int nr = m, nc = n;
-            lp_fold_partition(m, n, Q.nf, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, NULL, rcl, ccl, &nr, &nc);
-            printf("foldmeasure: rows %d -> %d, columns %d -> %d (free %d, linear %d, cones %d, rotated %d)\n", m, nr, n, nc, Q.nf, Q.nl, Q.nq, Q.nr);
-            { int nr3 = m, nc3 = n, nk3 = 0; lp_fold_partition_cones(m, n, Q.nf, Q.nl, Q.nq, Q.q, Q.nr, Q.r, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, rcl, ccl, &nr3, &nc3, &nk3);
-              printf("foldmeasure cones: rows %d -> %d, columns %d -> %d, cones %d -> %d classes\n", m, nr3, n, nc3, Q.nq + Q.nr, nk3); }
-            free(rcl); free(ccl); R->exit_code = 1; return 1;
-        }
         if (Q.nq == 0 && Q.nr == 0 && m > 0 && n > 0 && !getenv("BRISK_LPNOFOLD")) {
-            int *rcl = (int *)malloc(sizeof(int) * ((size_t)m + 1)), *ccl = (int *)malloc(sizeof(int) * ((size_t)n + 1)); int nr = m, nc = n;
+            int *rcl = (int *)brisk_try_malloc(sizeof(int) * ((size_t)m + 1)), *ccl = (int *)brisk_try_malloc(sizeof(int) * ((size_t)n + 1)); int nr = m, nc = n;
             if (rcl && ccl && lp_fold_partition(m, n, Q.nf, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, NULL, rcl, ccl, &nr, &nc)) {
                 int nfh = 0, *Aph = NULL, *Aih = NULL; double *Axh = NULL, *bh = NULL, *ch = NULL, *uh = NULL;
-                int *rcnt = (int *)malloc(sizeof(int) * ((size_t)nr + 1)), *ccnt = (int *)malloc(sizeof(int) * ((size_t)nc + 1));
+                int *rcnt = (int *)brisk_try_malloc(sizeof(int) * ((size_t)nr + 1)), *ccnt = (int *)brisk_try_malloc(sizeof(int) * ((size_t)nc + 1));
                 if (rcnt && ccnt && lp_fold_quotient(m, n, Q.nf, Q.Ap, Q.Ai, Q.Ax, Q.b, Q.c, NULL, rcl, ccl, nr, nc, &nfh, &Aph, &Aih, &Axh, &bh, &ch, &uh, rcnt, ccnt)) {
                     if (o.verbose > 0) socp_printf("folding: %d rows -> %d, %d columns -> %d (the coarsest equitable partition of the constraint graph)\n", m, nr, n, nc);
                     SocpProb Qh = { nr, nc, Aph, Aih, Axh, bh, ch, nfh, nc - nfh, 0, NULL, 0, NULL };
@@ -629,8 +655,22 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
         R->status = st; snprintf(R->status_str, sizeof R->status_str, "%s", socp_status_str(st));
         R->cone = 1;
         R->x = S.x; R->y = S.y; R->z = S.z; R->pobj = S.pobj; R->dobj = S.dobj; R->iters = S.iters; R->time = S.time + lpm_t;   /* (the total: the LP method's attempt included) */
-        if (lpm_tried) { R->lpm = 2; R->lpm_time = lpm_t; snprintf(R->lpm_why, sizeof R->lpm_why, "%s", lpm_why); }
+        if (lpm_tried) { R->lpm = 2; R->lpm_time = lpm_t; snprintf(R->lpm_why, sizeof R->lpm_why, "%s", lpm_why); if (lpm_sx) snprintf(R->lpm_how, sizeof R->lpm_how, "LP solver"); }
         R->err[0] = S.err[0]; R->err[2] = S.err[1]; R->err[4] = S.err[2]; R->err[5] = S.err[3];
+        if ((o.fr > 0 || socp_recheck_original()) && (Q.nq || Q.nr) && st != SOCP_PINF && st != SOCP_DINF &&
+            (R->x || R->y || R->z || st == SOCP_OPTIMAL || st == SOCP_REDUCED)) {
+            const int finite = socp_original_errors(&Q, R->x, R->y, R->z, R->err, &R->pobj, &R->dobj);
+            if (st == SOCP_OPTIMAL || st == SOCP_REDUCED) {
+                /* (a result on a face read from the iterate, the problem having no strictly feasible point: the primal is judged on the
+                 * problem as given and the dual on the face, whose multipliers exist; the problem as given has in general none, so its
+                 * dual errors cannot reach the tolerance; the same measure as the SOCP solver's own status) */
+                const double worst = socp_judged_error(R->err);
+                if (!finite || worst > fmax(o.tol * socp_tolf(&S), 1e-6)) st = SOCP_NUMERR;
+                else if (worst > SOCP_OPTIMAL_FACTOR * o.tol * socp_tolf(&S)) st = SOCP_REDUCED;     /* (socp_tolf: the tolerance the solve stopped at, 24 November 2026) */
+                R->status = st;
+                snprintf(R->status_str, sizeof R->status_str, "%s", socp_status_str(st));
+            }
+        }
         R->exit_code = g_exit_of_status[st];
         return R->exit_code;
     }
@@ -740,7 +780,7 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
                 double *Xtmp = NULL; \
                 if (hv == 0) { for (int t = 0; t < d; t++) (xo)[col + t] = X[t]; }   /* the cone vector itself (hub 0, as written above) */ \
                 else { \
-                if (hv > 0) { Xtmp = (double *)malloc(sizeof(double) * ((size_t)d * d + 1)); if (Xtmp) xc_complete(d, hv, X, Xtmp); X = Xtmp; } \
+                if (hv > 0) { Xtmp = (double *)brisk_try_malloc(sizeof(double) * ((size_t)d * d + 1)); if (Xtmp) xc_complete(d, hv, X, Xtmp); X = Xtmp; } \
                 double tr = 0, trc = 0; /* (compensated: the completion's diagonal holds x_0 / 2 at the hub and n - 1 small terms) */ \
                 if (X) for (int i = 0; i < d; i++) { const double v_ = X[(size_t)i * d + i], t_ = tr + v_; trc += fabs(tr) >= fabs(v_) ? (tr - t_) + v_ : (v_ - t_) + tr; tr = t_; } \
                 (xo)[col] = tr + trc; \
@@ -768,8 +808,10 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
         if (B.bnd[0].X) { const int *xcv = NULL; R->bnd[0].x = (double *)calloc((size_t)n + 1, sizeof(double)); SD_MAP_X(B.bnd[0].X, R->bnd[0].x); }
         if (B.bnd[1].y) { R->bnd[1].y = (double *)malloc(sizeof(double) * ((size_t)m + 1)); memcpy(R->bnd[1].y, B.bnd[1].y, sizeof(double) * (size_t)m); }
 #undef SD_MAP_X
-        /* z = c - A'y */
-        for (int j = 0; j < n; j++) { double s = 0; for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) s += P->Ax[p] * R->y[P->Ai[p]]; R->z[j] = P->c[j] - s; }
+        /* z = c - A'y; (8 December 2026, ISSUES 978) under a Farkas certificate y (primal infeasible) z = -A'y, without c:
+         * c - A'y had been formed there too */
+        const double cz = B.status == 1 ? 0.0 : 1.0;
+        for (int j = 0; j < n; j++) { double s = 0; for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) s += P->Ax[p] * R->y[P->Ai[p]]; R->z[j] = cz * P->c[j] - s; }
         R->pobj = 0; for (int j = 0; j < n; j++) R->pobj += P->c[j] * R->x[j];
         R->dobj = 0; for (int i = 0; i < m; i++) R->dobj += P->b[i] * R->y[i];
         if (!B.have_x) R->pobj = B.pobj;
@@ -780,3 +822,85 @@ static int sedumi_solve_body(const SedumiProb *P, int argc, char **argv, SedumiR
     return rc;
 }
 void sedumi_result_free(SedumiRes *R) { free(R->x); free(R->y); free(R->z); for (int s = 0; s < 2; s++) { free(R->bnd[s].x); free(R->bnd[s].y); } memset(R, 0, sizeof(*R)); R->status = -1; }
+
+/* ---- (8 December 2026, ISSUES 978: certificates went out unchecked through the solution's fields, some of them wrong)
+ * the certificates of a problem in SeDuMi's form checked on its data (sedumi.h). The violation of v in the cone K
+ * (dual = 1: in K*, which differs from K only on the free variables, whose dual cone is {0}), v scaled by s: the
+ * nonnegative entries' negative parts, the second-order and rotated cones' max(0, |rest| - head) (a rotated cone as the
+ * second-order cone of ((x0 + x1) / sqrt 2, (x0 - x1) / sqrt 2, rest)), a semidefinite block's -lambda_min of its
+ * symmetric part; a free entry under dual = 1 relative to 1 + the size of its terms (ta, may be NULL) */
+static double sd_cone_viol(const SedumiProb *P, const double *v, const double *ta, double s, int dual) {
+    double e = 0; int col = 0;
+    for (int j = 0; j < P->nf; j++, col++) if (dual) e = fmax(e, fabs(s * v[col]) / (1.0 + (ta ? s * ta[col] : 0.0)));
+    for (int j = 0; j < P->nl; j++, col++) e = fmax(e, fmax(0.0, -s * v[col]) / (1.0 + (ta ? s * ta[col] : 0.0)));
+    for (int k = 0; k < P->nq + P->nr; k++) {
+        const int rot = k >= P->nq, d = rot ? P->r[k - P->nq] : P->q[k];
+        double rho = 0, h;
+        for (int t = rot ? 2 : 1; t < d; t++) rho += s * v[col + t] * s * v[col + t];
+        if (rot) { const double a = s * v[col], b = s * v[col + 1], dd = (a - b) / sqrt(2.0); h = (a + b) / sqrt(2.0); rho += dd * dd; }
+        else h = s * v[col];
+        e = fmax(e, fmax(0.0, sqrt(rho) - h));
+        col += d;
+    }
+    for (int k = 0; k < P->ns; k++) {
+        const int d = P->s[k];
+        double *M = (double *)brisk_try_malloc(sizeof(double) * ((size_t)d * d + 1)), *W = (double *)brisk_try_malloc(sizeof(double) * ((size_t)d * d + 1));
+        if (!M || !W) { free(M); free(W); return INFINITY; }
+        for (int j = 0; j < d; j++) for (int i = 0; i < d; i++) M[i + (size_t)j * d] = 0.5 * s * (v[col + i + (size_t)j * d] + v[col + j + (size_t)i * d]);
+        e = fmax(e, fmax(0.0, -ps_lammin_tol(d, M, W, 1e-9)));
+        free(M); free(W);
+        col += d * d;
+    }
+    return e;
+}
+int sedumi_ray_check(const SedumiProb *P, const double *x, double *viol) {
+    const int m = P->m, n = P->n;
+    if (viol) *viol = INFINITY;
+    if (!x) return 0;
+    double cx = 0;
+    for (int j = 0; j < n; j++) { if (!isfinite(x[j])) return 0; cx += P->c[j] * x[j]; }
+    if (!(cx < 0)) return 0;
+    const double s = -1.0 / cx;          /* (normalized to c'x = -1) */
+    double *r = (double *)brisk_try_calloc((size_t)m + 1, sizeof(double)), *ra = (double *)brisk_try_calloc((size_t)m + 1, sizeof(double));
+    if (!r || !ra) { free(r); free(ra); return 0; }
+    for (int j = 0; j < n; j++) for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) { r[P->Ai[p]] += P->Ax[p] * s * x[j]; ra[P->Ai[p]] += fabs(P->Ax[p] * s * x[j]); }
+    double e = 0;
+    for (int i = 0; i < m; i++) e = fmax(e, fabs(r[i]) / (1.0 + ra[i]));
+    free(r); free(ra);
+    e = fmax(e, sd_cone_viol(P, x, NULL, s, 0));
+    if (viol) *viol = e;
+    return e <= 1e-6;
+}
+int sedumi_farkas_check(const SedumiProb *P, const double *y, double *zout, double *viol) {
+    const int m = P->m, n = P->n;
+    if (viol) *viol = INFINITY;
+    if (!y) return 0;
+    double by = 0;
+    for (int i = 0; i < m; i++) { if (!isfinite(y[i])) return 0; by += P->b[i] * y[i]; }
+    if (!(by > 0)) return 0;
+    double *z = zout ? zout : (double *)malloc(sizeof(double) * ((size_t)n + 1)), *ta = (double *)brisk_try_calloc((size_t)n + 1, sizeof(double));
+    if (!z || !ta) { if (!zout) free(z); free(ta); return 0; }
+    for (int j = 0; j < n; j++) {
+        double a = 0, aa = 0;
+        for (int p = P->Ap[j]; p < P->Ap[j + 1]; p++) { a -= P->Ax[p] * y[P->Ai[p]]; aa += fabs(P->Ax[p] * y[P->Ai[p]]); }
+        z[j] = a; ta[j] = aa;
+    }
+    const double e = sd_cone_viol(P, z, ta, 1.0 / by, 1);       /* (normalized to b'y = 1) */
+    free(ta);
+    if (!zout) free(z);
+    if (viol) *viol = e;
+    return e <= 1e-6;
+}
+/* the same on arrays (for a caller without sedumi.h: the SOCP model, socpmodel.c): kind 2 a ray v (n), 1 a Farkas
+ * certificate v (m) with z = -A'y written to z (n, may be NULL); no semidefinite blocks */
+int sedumi_cert_check_arrays(int m, int n, const int *Ap, const int *Ai, const double *Ax, const double *b, const double *c,
+                             int nf, int nl, int nq, const int *q, int nr, const int *r, int kind, const double *v, double *z) {
+    SedumiProb P = { m, n, (int *)Ap, (int *)Ai, (double *)Ax, (double *)b, (double *)c, nf, nl, nq, (int *)q, nr, (int *)r, 0, NULL };
+    return kind == 2 ? sedumi_ray_check(&P, v, NULL) : sedumi_farkas_check(&P, v, z, NULL);
+}
+void sedumi_kinds(const SedumiProb *P, int status, int have_x, const double *x, const double *y, double *z, int *pkind, int *dkind) {
+    if (status < 0) { *pkind = *dkind = 0; return; }
+    if (status == 1) { *pkind = 0; *dkind = sedumi_farkas_check(P, y, z, NULL) ? 2 : 0; return; }
+    if (status == 2) { *dkind = 0; *pkind = sedumi_ray_check(P, x, NULL) ? 2 : 0; return; }
+    *pkind = have_x && x ? 1 : 0; *dkind = y ? 1 : 0;
+}

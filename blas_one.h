@@ -36,6 +36,14 @@ static inline void blas_one_begin(void) {
     }
 }
 static inline void blas_one_end(void) {
-    if (__atomic_sub_fetch(&blas_one_users, 1, __ATOMIC_ACQ_REL) == 0 && blas_one_saved > 1) BO_BL(openblas_set_num_threads)(blas_one_saved);
+    /* (8 December 2026, ISSUES 978: never below zero, after a solve ended by an abort, blas_one_abort) */
+    int u = __atomic_load_n(&blas_one_users, __ATOMIC_ACQUIRE);
+    do { if (u <= 0) return; } while (!__atomic_compare_exchange_n(&blas_one_users, &u, u - 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (u == 1 && blas_one_saved > 1) BO_BL(openblas_set_num_threads)(blas_one_saved);
+}
+/* (8 December 2026, the C library's audit, ISSUES 978) a solve of this file ended by an abort (the library's jump back to
+ * the caller, main.c): the ends it skipped are taken, and OpenBLAS's count given back */
+static inline void blas_one_abort(void) {
+    if (__atomic_exchange_n(&blas_one_users, 0, __ATOMIC_ACQ_REL) > 0 && blas_one_saved > 1) BO_BL(openblas_set_num_threads)(blas_one_saved);
 }
 #endif

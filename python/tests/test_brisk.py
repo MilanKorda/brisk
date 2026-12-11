@@ -43,7 +43,7 @@ LONG = {"threads": 1, "fom": 1, "tol": 1e-14, "fomtol": 1e-14, "fommaxit": 10**8
 
 
 def test_version():
-    assert brisk.version() == "1.7"
+    assert brisk.version() == "1.7.2"
     assert os.path.exists(brisk.library_path())
 
 
@@ -88,7 +88,7 @@ def test_advice_in_the_callers_syntax(capsys):
 
 
 def test_advice_cvxpy(capsys):
-    cp = pytest.importorskip("cvxpy")
+    cp = pytest.importorskip("cvxpy", minversion="1.9")
     X = cp.Variable((3, 3), PSD=True)
     prob = cp.Problem(cp.Minimize(cp.trace(X)), [X[0, 1] == 1])
     prob.solve(solver=brisk.BRISK(), verbose=True, v=True)   # (ISSUES 725: the advice after OPTIMAL in the diagnosis)
@@ -210,6 +210,12 @@ def test_interrupt_from_thread():
     assert r.status == 0 and not r.interrupted
 
 
+def _sigint_default():
+    """The child starts with SIGINT at its default, as under a terminal: a shell runs a background job with SIGINT
+    ignored, and Python then leaves it ignored, so a Ctrl-C sent before the library installs its handler was lost."""
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def test_ctrl_c():
     """SIGINT (Ctrl-C) in a script: the solve stops and returns; a second one abandons it."""
     code = textwrap.dedent(f"""
@@ -234,15 +240,21 @@ def test_ctrl_c():
         sys.stdout = sys.__stdout__
         print("THIRD", brisk.solve_sdpa(**T.EX1, verbose=False).status_str, flush=True)
     """)
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, preexec_fn=_sigint_default)
     assert "FIRST INTERRUPTED" in out.stdout, out.stdout + out.stderr
     assert "SECOND KeyboardInterrupt" in out.stdout, out.stdout + out.stderr
     assert "THIRD OPTIMAL" in out.stdout, out.stdout + out.stderr
 
 
 # ---------------------------------------------------------------------------------- CVXPY
-cp = pytest.importorskip("cvxpy")
-from brisk.cvxpy_solver import cone_program_to_sdpa  # noqa: E402
+# BRISK's CVXPY layer needs cvxpy >= 1.9 (the last cvxpy for Python 3.9 and 3.10 is 1.7.5): without it,
+# only the CVXPY tests are skipped.
+try:
+    import cvxpy as cp
+    from brisk.cvxpy_solver import cone_program_to_sdpa  # noqa: E402
+except ImportError:
+    cp = None
+needs_cvxpy = pytest.mark.skipif(cp is None, reason="the CVXPY layer needs cvxpy 1.9 or later")
 
 
 
@@ -265,7 +277,7 @@ def test_ctrl_c_before_the_library_starts():
         r = brisk.solve_sdpa(**d, options=T.LONG, verbose=False)
         print("RESULT", r.status_str, r.interrupted, flush=True)
     """)
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, preexec_fn=_sigint_default)
     assert "RESULT INTERRUPTED True" in out.stdout, out.stdout + out.stderr
 
 def _rng(seed):
@@ -327,6 +339,7 @@ PROBLEMS = [p_maxcut, p_lp_soc_eq, p_lmi_offset, p_psd_variable, p_socs, p_mixed
 @pytest.mark.parametrize("make", PROBLEMS, ids=lambda f: f.__name__)
 @pytest.mark.parametrize("form,soc", [("auto", "auto"), ("image", "arrow"), ("image", "tree"),
                                       ("kernel", "arrow"), ("kernel", "tree")])
+@needs_cvxpy
 def test_cvxpy_against_clarabel(make, form, soc):
     prob = make()
     prob.solve(solver=cp.CLARABEL)
@@ -343,6 +356,7 @@ def test_cvxpy_against_clarabel(make, form, soc):
         assert np.allclose(np.asarray(c.dual_value, float), d, atol=tol, rtol=tol)
 
 
+@needs_cvxpy
 def test_cvxpy_lambda_max():
     prob = p_lmi_offset()
     prob.solve(solver=brisk.BRISK(), acc="high")
@@ -350,6 +364,7 @@ def test_cvxpy_lambda_max():
     assert np.isclose(np.linalg.eigvalsh(M)[0], 0, atol=1e-7)
 
 
+@needs_cvxpy
 def test_cvxpy_log_keyword(capfd):
     """log=True: BRISK's log without CVXPY's own messages (4 November 2026, the owner on the CVXPY example's output)."""
     prob = p_lmi_offset()
@@ -366,6 +381,7 @@ def test_printed_result():
     assert t.startswith("brisk.Result: OPTIMAL") and "primal objective" in t and "dual objective" in t
 
 
+@needs_cvxpy
 def test_cvxpy_options_and_write(tmp_path):
     prob = p_maxcut()
     f = tmp_path / "maxcut.dat-s"
@@ -395,6 +411,7 @@ def _certificate_ok(prob, form):
     assert np.max(np.abs(A.T @ ze)) < 1e-5
 
 
+@needs_cvxpy
 @pytest.mark.parametrize("form", ["image", "kernel"])
 def test_cvxpy_infeasible_certificates(form):
     x = cp.Variable(2)
@@ -406,6 +423,7 @@ def test_cvxpy_infeasible_certificates(form):
     _certificate_ok(cp.Problem(cp.Minimize(cp.sum(y)), [y >= 0, cp.sum(y) == -1]), form)
 
 
+@needs_cvxpy
 @pytest.mark.parametrize("form", ["image", "kernel", "auto"])
 def test_cvxpy_unbounded(form):
     x = cp.Variable(2)
@@ -417,6 +435,7 @@ def test_cvxpy_unbounded(form):
     assert p.status in (cp.UNBOUNDED, cp.UNBOUNDED_INACCURATE)
 
 
+@needs_cvxpy
 def test_cvxpy_auto_form():
     def form_of(prob):
         data, _, _ = prob.get_problem_data(solver=brisk.BRISK())
@@ -427,6 +446,7 @@ def test_cvxpy_auto_form():
     assert form_of(cp.Problem(cp.Minimize(cp.sum(y)), [M + np.eye(30) >> 0])) == "image"
 
 
+@needs_cvxpy
 @pytest.mark.filterwarnings("ignore::UserWarning")
 def test_cvxpy_time_limit_inaccurate():
     prob = p_maxcut(60)
@@ -527,6 +547,7 @@ def test_certify_against_exact_rationals(tmp_path):
     assert Fraction(rd.bound["rigorous"]) <= sum(bi * yi for bi, yi in zip(c, yq))
 
 
+@needs_cvxpy
 def test_bound_cvxpy():
     prob = p_maxcut(14)
     prob.solve(solver=cp.CLARABEL)
@@ -849,12 +870,14 @@ def test_solve_sedumi_cone_and_sdp_solver_agree():
 
 def test_solve_sedumi_infeasible_and_unbounded():
     import scipy.sparse as sp
-    # x in the cone of dimension 3 with x1 = -1: primal infeasible, y the certificate (b'y = 1)
+    # x in the cone of dimension 3 with x1 = -1: primal infeasible, farkas_y the certificate (b'y = 1; 8 December 2026: apart
+    # from y, which holds dual points only)
     r = brisk.solve_sedumi(sp.csc_matrix([[1.0, 0, 0]]), [-1.0], [1.0, 0, 0], dict(q=[3]), verbose=False)
-    assert r.status == 1 and abs(-r.y[0] - 1) < 1e-8
-    # min x1 + 2 x3 on the cone with x2 = 0: unbounded along (1, 0, -1), x the ray (c'x = -1)
+    assert r.status == 1 and r.dual_kind == 2 and r.y is None and abs(-r.farkas_y[0] - 1) < 1e-8
+    # min x1 + 2 x3 on the cone with x2 = 0: unbounded along (1, 0, -1), ray the certificate (c'x = -1)
     r = brisk.solve_sedumi(sp.csc_matrix([[0.0, 1.0, 0]]), [0.0], [1.0, 0, 2.0], dict(q=[3]), verbose=False)
-    assert r.status == 2 and abs(r.x[0] + 2 * r.x[2] + 1) < 1e-8 and r.x[0] >= np.linalg.norm(r.x[1:]) - 1e-9
+    d = r.ray
+    assert r.status == 2 and r.primal_kind == 2 and r.x is None and abs(d[0] + 2 * d[2] + 1) < 1e-8 and d[0] >= np.linalg.norm(d[1:]) - 1e-9
     with pytest.raises(ValueError):
         brisk.solve_sedumi(sp.csc_matrix([[1.0, 0, 0]]), [1.0], [1.0, 0, 0], dict(q=[4]), verbose=False)
 
@@ -880,7 +903,7 @@ def test_solve_socp_general_form():
                          verbose=False)
     assert r.status == 1
     r = brisk.solve_socp([-1.0, 0], ub=[inf, 1.0], q=[[0, 1]], verbose=False)
-    assert r.status == 2 and r.x[0] > 0
+    assert r.status == 2 and r.primal_kind == 2 and r.ray[0] > 0
     # bad data: a variable in two cones
     with pytest.raises((ValueError, RuntimeError)):
         brisk.solve_socp([1.0, 0, 0], q=[[0, 1], [0, 2]], verbose=False)
@@ -1028,7 +1051,7 @@ def test_sedumi_split_free_variables():
 
 
 def test_cvxpy_cone_solver():
-    cp = pytest.importorskip("cvxpy")
+    cp = pytest.importorskip("cvxpy", minversion="1.9")
     rng = np.random.default_rng(0)
     n = 30
     A, b = rng.standard_normal((50, n)), rng.standard_normal(50)
@@ -1162,7 +1185,7 @@ def test_qp_active_set_and_file(tmp_path):
 
 
 def test_cvxpy_qp_solver():
-    cp = pytest.importorskip("cvxpy")
+    cp = pytest.importorskip("cvxpy", minversion="1.9")
     rng = np.random.default_rng(1)
     n, m = 30, 15
     M = rng.standard_normal((40, n)); b0 = rng.standard_normal(40)
@@ -1181,7 +1204,7 @@ def test_cvxpy_qp_solver():
 
 
 def test_cvxpy_qp_infeasible_unbounded():
-    cp = pytest.importorskip("cvxpy")
+    cp = pytest.importorskip("cvxpy", minversion="1.9")
     y = cp.Variable(2)
     p = cp.Problem(cp.Minimize(cp.sum_squares(y)), [y >= 1, cp.sum(y) <= 1]); p.solve(solver=brisk.BRISK_QP())
     assert p.status == "infeasible"
@@ -1219,6 +1242,11 @@ def test_qp_model_warm_branch_and_bound():
     m2 = brisk.QpModel(P, q, np.ones((1, n)), [10.0], [10.0], lb0, ub0)
     r1 = m2.solve(); m2.set_cost(q + 1.0); r2 = m2.solve()
     assert r1.status == 0 and r2.status == 0 and abs(r2.obj - brisk.solve_qp(P, q + 1.0, np.ones((1, n)), [10.0], [10.0], lb0, ub0, verbose=False).obj) <= 1e-7 * (1 + abs(r2.obj))
+
+    # a method named in the options is kept: no automatic choice appended after it (as Julia's and MATLAB's models)
+    mk = lambda **kw: brisk.QpModel(P, q, np.ones((1, n)), [10.0], [10.0], lb0, ub0, **kw).solve()
+    ri, ra, ro = mk(active_set=False), mk(active_set=True), mk(options={"qpipm": True})
+    assert not np.array_equal(ri.x, ra.x) and np.array_equal(ro.x, ri.x) and ro.iterations == ri.iterations
 
 
 def test_qp_model_receding_horizon_update():
@@ -1321,3 +1349,210 @@ def test_socp_model_audit_checks():
         brisk.solve_sedumi(A, b, c, {"q": [-3]})
     with pytest.raises(RuntimeError, match="invalid problem data"):
         brisk.solve_sedumi(A, b, np.array([np.nan, 0.0, 0.0]), {"q": [3]})   # a NaN cost: an input error
+
+
+# ---- (8 December 2026, ISSUES 978) what a result holds: points in x, y, z; certificates apart, checked on the data ----
+def _farkas_viol(A, l, u, lb, ub, y, z):
+    """the Farkas certificate's violation, normalized to a support value of 1 (inf when it is not positive): z = -A'y,
+    y_i > 0 only at a finite l_i, < 0 only at a finite u_i, z likewise with lb and ub"""
+    A = np.asarray(A, float)
+    fin = lambda v, k: v is not None and np.isfinite(v[k])
+    sup, v = 0.0, float(np.max(np.abs(-A.T @ y - z), initial=0.0))
+    for k in range(len(y)):
+        if y[k] > 0: (sup := sup + y[k] * l[k]) if fin(l, k) else (v := max(v, y[k]))
+        if y[k] < 0: (sup := sup + y[k] * u[k]) if fin(u, k) else (v := max(v, -y[k]))
+    for j in range(len(z)):
+        if z[j] > 0: (sup := sup + z[j] * lb[j]) if fin(lb, j) else (v := max(v, z[j]))
+        if z[j] < 0: (sup := sup + z[j] * ub[j]) if fin(ub, j) else (v := max(v, -z[j]))
+    return v / sup if sup > 0 else np.inf
+
+
+def test_result_kinds_lp():
+    import scipy.sparse as sp
+    inf = np.inf
+    A = sp.csc_matrix([[1.0, 1], [1, 3], [1, -1]])
+    kw = dict(A=A, l=[-inf, -inf, -1], u=[4.0, 6, 3], lb=[0.0, 0], ub=[3.0, inf], c0=10.0, verbose=False)
+    for meth in ("2", "4", "5"):        # an optimal basic solution: the dual point and its dual objective
+        r = brisk.solve_lp([-1.0, -2], options=["-threads", "1", "-lpmethod", meth], **kw)
+        assert r.primal_kind == 1 and r.dual_kind == 1 and r.ray is None and r.farkas_y is None, meth
+    # infeasible (no single row or bound shows it): x1 + 2 x2 >= 4, 2 x1 + x2 >= 4, x1 + x2 <= 2, x >= 0
+    A2 = np.array([[1.0, 2], [2, 1], [1, 1]]); l2, u2, lb2 = [4.0, 4, -inf], [inf, inf, 2.0], [0.0, 0]
+    nf = 0
+    for meth in ("0", "1", "2", "5"):
+        r = brisk.solve_lp([1.0, 1], A=sp.csc_matrix(A2), l=l2, u=u2, lb=lb2, options=["-threads", "1", "-lpmethod", meth], verbose=False)
+        assert r.status == 1 and r.x is None and r.y is None and r.primal_kind == 0, meth
+        if r.dual_kind == 2:
+            nf += 1
+            assert _farkas_viol(A2, l2, u2, lb2, None, r.farkas_y, r.farkas_z) <= 1e-6, meth
+    assert nf >= 1
+    # unbounded, with a shifted bound (the ray has no shift): min -x1 s.t. x1 - x2 <= 1, x1 >= 0, x2 >= 5
+    for meth in ("0", "1", "2", "5"):
+        r = brisk.solve_lp([-1.0, 0], A=sp.csc_matrix([[1.0, -1]]), u=[1.0], lb=[0.0, 5.0], options=["-threads", "1", "-lpmethod", meth],
+                           verbose=False)
+        d = r.ray
+        assert r.status == 2 and r.primal_kind == 2 and r.x is None and r.dual_kind == 0, meth
+        assert -d[0] < 0 and d[0] - d[1] <= 1e-9 * abs(d[0]) and min(d) >= -1e-9 * abs(d[0]), meth
+
+
+def test_result_kinds_qp():
+    import scipy.sparse as sp
+    H = sp.csc_matrix(np.diag([2.0, 0.0]))
+    # infeasible: min x1^2 s.t. x1 + x2 >= 3, 0 <= x <= 1, through the general route (verbose) and the lean one
+    for verbose in (False, True):
+        for opt in (["-qpipm"], ["-qpas"]):
+            r = brisk.solve_qp(sp.csc_matrix(np.diag([2.0, 1e-3])), [0.0, 0], sp.csc_matrix([[1.0, 1]]), [3.0], None, [0.0, 0], [1.0, 1],
+                               options=opt, verbose=verbose)
+            assert r.status == 1 and r.x is None and r.y is None and r.primal_kind == 0, (verbose, opt)
+            if r.dual_kind == 2:
+                assert _farkas_viol([[1.0, 1]], [3.0], None, [0.0, 0], [1.0, 1], r.farkas_y, r.farkas_z) <= 1e-6
+            if opt == ["-qpipm"]:
+                assert r.dual_kind == 2, verbose
+    # unbounded: min x1^2 - x2, x2 >= 0: the ray (0, 1)
+    for verbose in (False, True):
+        r = brisk.solve_qp(H, [0.0, -1], sp.csc_matrix((0, 2)), None, None, [-np.inf, 0], None, options=["-qpipm"], verbose=verbose)
+        assert r.status == 2 and r.x is None and r.primal_kind == 2 and r.ray[1] > 0 and abs(r.ray[0]) <= 1e-6 * r.ray[1], verbose
+    # optimal: the point and the dual point
+    r = brisk.solve_qp(H + sp.eye(2), [1.0, 1], sp.csc_matrix([[1.0, 1]]), [1.0], None, verbose=False)
+    assert r.status == 0 and r.primal_kind == 1 and r.dual_kind == 1 and r.x is not None and r.ray is None
+
+
+def test_result_kinds_socp_and_sdp():
+    import scipy.sparse as sp
+    inf = np.inf
+    # the general SOCP form: infeasible (x0 >= 2 against x0 <= 1), the Farkas certificate on the rows and bounds
+    A = sp.csc_matrix([[1.0, 0, 0]])
+    r = brisk.solve_socp([0.0, 1, 0], A=A, l=[2.0], lb=[0, -inf, -inf], ub=[1.0, inf, inf], q=[[1, 2]], verbose=False)
+    assert r.status == 1 and r.dual_kind == 2 and r.y is None and np.isnan(r.dobj)
+    assert _farkas_viol(A.toarray(), [2.0], None, [0, -inf, -inf], [1.0, inf, inf], r.farkas_y, r.farkas_z) <= 1e-6
+    # optimal: dobj measured from the dual point, equal to pobj
+    r = brisk.solve_socp([1.0, 0, 0], A=sp.csc_matrix([[0.0, 1, 1]]), l=[1.0], u=[inf], q=[[0, 1, 2]], c0=2.0, verbose=False)
+    assert r.status == 0 and r.dual_kind == 1 and abs(r.dobj - r.pobj) <= 1e-7 * (1 + abs(r.pobj))
+    # an SDP: X >= 0 of order 2 with <I, X> = -1: infeasible, farkas_Z = -y I
+    r = brisk.solve_sdpa([2], [-1.0], [1, 1], [1, 1], [1, 2], [1, 2], [1.0, 1.0], verbose=False)
+    assert r.status == 1 and r.dual_kind == 2 and r.Z is None and r.farkas_y[0] < 0
+    assert np.allclose(r.farkas_Z[0], -r.farkas_y[0] * np.eye(2), atol=1e-9 * abs(r.farkas_y[0]))
+
+
+def _mpc_sparse_qp(A, B, Q, R, N, x0, ul, uu, xl, xu, soft_w):
+    """the MPC problem of test_mpc_model in all its variables (x_1..x_N, u_0..u_{N-1}, slacks), for solve_qp"""
+    nx, nu = B.shape
+    nX, nU = N * nx, N * nu
+    ns = 2 * N * nx if soft_w else 0
+    n = nX + nU + ns
+    P = np.zeros((n, n)); q = np.zeros(n)
+    for k in range(N):
+        P[k * nx:(k + 1) * nx, k * nx:(k + 1) * nx] = Q
+        P[nX + k * nu:nX + (k + 1) * nu, nX + k * nu:nX + (k + 1) * nu] = R
+    rows, lo, hi = [], [], []
+    for k in range(N):                    # x_{k+1} - A x_k - B u_k = 0 (A x0 at k = 0)
+        for i in range(nx):
+            a = np.zeros(n); a[k * nx + i] = 1
+            if k > 0:
+                a[(k - 1) * nx:k * nx] -= A[i]
+            a[nX + k * nu:nX + (k + 1) * nu] -= B[i]
+            rhs = A[i] @ x0 if k == 0 else 0.0
+            rows.append(a); lo.append(rhs); hi.append(rhs)
+    lb = np.full(n, -np.inf); ub = np.full(n, np.inf)
+    lb[nX:nX + nU] = np.tile(ul, N); ub[nX:nX + nU] = np.tile(uu, N)
+    s = nX + nU
+    for k in range(N):
+        for i in range(nx):
+            if soft_w:                    # lo <= x + s_l - s_u <= hi
+                a = np.zeros(n); a[k * nx + i] = 1; a[s] = 1; a[s + 1] = -1
+                q[s] = q[s + 1] = soft_w; lb[s] = lb[s + 1] = 0
+                rows.append(a); lo.append(xl[i]); hi.append(xu[i]); s += 2
+            else:
+                lb[k * nx + i] = xl[i]; ub[k * nx + i] = xu[i]
+    obj0 = 0.5 * x0 @ Q @ x0
+    return P, q, np.array(rows), np.array(lo), np.array(hi), lb, ub, obj0
+
+
+@pytest.mark.parametrize("active_set", [True, False])
+def test_mpc_model(active_set):
+    """brisk.MpcModel against solve_qp on the same problem in all its variables: a chain of two masses, 12 stages, hard
+    input bounds and soft position bounds, a receding horizon of 8 steps"""
+    dt = 0.2
+    A = np.array([[1, 0, dt, 0], [0, 1, 0, dt], [-2 * dt, dt, 1, 0], [dt, -2 * dt, 0, 1]])
+    B = np.array([[0, 0], [0, 0], [dt, 0], [-dt, dt]])
+    nx, nu, N = 4, 2, 12
+    Q, R = np.diag([1.0, 1.0, 0.1, 0.1]), 0.1 * np.eye(2)
+    ul, uu = -0.5 * np.ones(nu), 0.5 * np.ones(nu)
+    xl, xu = np.array([-0.8, -0.8, -np.inf, -np.inf]), np.array([0.8, 0.8, np.inf, np.inf])
+    mdl = brisk.MpcModel(N, nx, nu, active_set=active_set, options={"tol": 1e-10})
+    for f, v in (("A", A), ("B", B), ("Q", Q), ("R", R), ("ul", ul), ("uu", uu), ("xl", xl), ("xu", xu)):
+        mdl.set(f, v)
+    w = np.zeros(nx + nu); w[:nx] = 100.0
+    mdl.set("zl", w); mdl.set("zu", w)
+    x = np.array([0.7, -0.6, 0.3, 0.0])
+    for step in range(8):
+        u0 = mdl.solve(x)
+        assert mdl.info["status"] == 0
+        P, q, Aq, lo, hi, lb, ub, obj0 = _mpc_sparse_qp(A, B, Q, R, N, x, ul, uu, xl, xu, 100.0)
+        r = brisk.solve_qp(P, q, Aq, lo, hi, lb, ub, options={"tol": 1e-10}, verbose=False)
+        assert r.status == 0
+        assert abs(mdl.info["obj"] - (r.obj + obj0)) <= 1e-6 * (1 + abs(r.obj))
+        assert np.allclose(u0, r.x[N * nx:N * nx + nu], atol=1e-5)
+        assert np.allclose(mdl.get("x", 1), r.x[:nx], atol=1e-5)
+        assert np.allclose(mdl.get("x", 0), x)
+        # the multipliers (the general QP's convention): stationarity in each stage's inputs, R u_k + B'pi_k - lam_u = 0,
+        # the stacked forms equal to the stages' values in order, a multiplier's sign by the side it is at
+        lam, pi, us = mdl.get("lam"), mdl.get("pi"), mdl.get("u")
+        assert lam.size == (N + 1) * nx + N * nu and pi.size == N * nx and us.size == N * nu
+        for k in range(N):
+            lk, pk, uk = mdl.get("lam", k), mdl.get("pi", k), mdl.get("u", k)
+            assert np.array_equal(lk, lam[k * (nx + nu):(k + 1) * (nx + nu)]) and np.array_equal(pk, pi[k * nx:(k + 1) * nx])
+            assert np.allclose(R @ uk + B.T @ pk - lk[nx:], 0, atol=1e-6)
+            assert np.all(lk[nx:][uk >= uu - 1e-6] <= 1e-8) and np.all(lk[nx:][uk <= ul + 1e-6] >= -1e-8)
+        x = A @ x + B @ u0 + 0.05 * np.array([0.0, 0.0, 1.0, -1.0]) * (-1) ** step
+    # a time limit too short for one iteration: the point reached, status 6 (the time limit), whatever the method
+    mt = brisk.MpcModel(N, nx, nu, active_set=active_set, options={"timelimit": 1e-12})
+    for f, v in (("A", A), ("B", B), ("Q", Q), ("R", R), ("ul", ul), ("uu", uu), ("xl", xl), ("xu", xu)):
+        mt.set(f, v)
+    mt.solve(np.array([0.7, -0.6, 0.3, 0.0]))
+    assert mt.info["status"] in (0, 6) and (active_set or mt.info["status"] == 6)
+    mt.close()
+    with pytest.raises(ValueError):
+        mdl.set("A", np.eye(3))
+    with pytest.raises(KeyError):
+        mdl.set("Y", np.eye(4))
+    with pytest.raises(IndexError):
+        mdl.set("A", A, k=N)
+    mdl.close()
+
+
+def test_mpc_model_layouts_checked():
+    """(10 December 2026) MpcModel.set and set_stages refuse a value of the right number of entries in another layout (a
+    transposed matrix, a 2-D array with one column per stage, a list entry of another shape): such values were taken
+    silently in the wrong order. The accepted forms give the same model."""
+    N, nx, nu = 5, 4, 2
+    m = brisk.MpcModel(N, nx, nu, ng=1)
+    B = np.arange(8.0).reshape(4, 2)
+    for f in (lambda: m.set("B", B.T), lambda: m.set("q", np.ones((2, 2))), lambda: m.set_stages("q", np.zeros((nx, N + 1))),
+              lambda: m.set_stages("r", np.zeros((nu, N))), lambda: m.set_stages("B", [B.T] * N),
+              lambda: m.set_stages("q", [np.ones((2, 2))] * (N + 1)), lambda: m.set_stages("q", [np.ones(nx)] * N)):
+        with pytest.raises(ValueError):
+            f()
+    m.set("A", np.eye(nx)); m.set("B", B); m.set("Q", np.eye(nx)); m.set("R", np.eye(nu)); m.set("C", np.ones(nx))
+    m.set("ul", -np.ones(nu)); m.set("uu", np.ones(nu))
+    q = np.arange((N + 1) * nx, dtype=float).reshape(N + 1, nx) / 10      # one row per stage
+    x0 = np.array([0.3, -0.2, 0.1, 0.0])
+    sols = []
+    for v in (q, q.ravel(), [q[k] for k in range(N + 1)], np.asfortranarray(q)):
+        m.set_stages("q", v); sols.append(m.solve(x0))
+    for k in range(N + 1):
+        m.set("q", q[k], k=k)
+    sols.append(m.solve(x0))
+    assert all(np.array_equal(s, sols[0]) for s in sols)
+    m.close()
+
+
+def test_mpc_example_program():
+    """(10 December 2026) examples/mpc/mpc_example.py (the website's MPC example) runs and tracks its references"""
+    import os, subprocess, sys
+    ex = os.path.join(os.path.dirname(__file__), "..", "..", "examples", "mpc", "mpc_example.py")
+    if not os.path.exists(ex):
+        pytest.skip("examples/mpc not in this tree")
+    env = dict(os.environ, PYTHONPATH=os.path.join(os.path.dirname(__file__), "..") + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    out = subprocess.run([sys.executable, ex], capture_output=True, text=True, env=env, timeout=300).stdout.strip().split("\n")
+    assert out[-1].startswith("moving reference: largest position error") and float(out[-1].split()[-1]) < 1e-3
+    assert "after 120 steps p = (-0.4000, 0.1001)" in out[-3]

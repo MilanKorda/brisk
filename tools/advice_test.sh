@@ -48,9 +48,19 @@ S="The blocks are badly scaled"
 out=$($B $D/control1.dat-s -threads 1 -tol 1e-13 2>&1);    chk "badly scaled blocks, tolerance missed: -blkscale -2" "$S|  -blkscale -2 |$A" ""
 out=$($B $D/control1.dat-s -threads 1 2>&1);               chk "badly scaled blocks, OPTIMAL: no -blkscale advice" "" "$S"
 out=$($B $D/control1.dat-s -threads 1 -tol 1e-13 -blkscale -2 2>&1); chk "-blkscale -2 is not advised again" "" "$S"
-# (11 November 2026, the owner: the SOCP solver's facial reduction off by default; a failed solve that shows the problem has no strictly
-#  feasible point says so and gives -socpfr 1; examples/socp_touch.cbf: two balls touching in one point, bench/socp_gen/gen_socp6.py)
+# (11 November 2026: with the SOCP solver's facial reduction off, a failed solve that shows the problem has no strictly feasible point says
+#  so and gives -socpfr 1; examples/socp_touch.cbf: two balls touching in one point, bench/socp_gen/gen_socp6.py. 23 November 2026, the
+#  owner: -socpfr 2 the default, the face read after a failed solve solved again by default: OPTIMAL on the face, no advice to use it;
+#  the advice is checked with -socpfr 0)
 F="No strictly feasible point."
-out=$($B $D/socp_touch.cbf -threads 1 2>&1);               chk "no strictly feasible point: the face and -socpfr 1" "$F|  -socpfr 1 " "Status:            OPTIMAL"
+out=$($B $D/socp_touch.cbf -threads 1 2>&1);               chk "no strictly feasible point, the default: OPTIMAL on the face, no advice" "Status:            OPTIMAL|on a face of the feasible set" "$F|  -socpfr 1 "
+out=$($B $D/socp_touch.cbf -threads 1 -socpfr 0 2>&1);     chk "no strictly feasible point, -socpfr 0: the face and -socpfr 1" "$F|  -socpfr 1 " "Status:            OPTIMAL"
 out=$($B $D/socp_touch.cbf -threads 1 -socpfr 1 2>&1);     chk "-socpfr 1: OPTIMAL on the face, not advised again" "Status:            OPTIMAL|on a face of the feasible set" "$F|  -socpfr 1 "
+# (26 November 2026, the owner: the depth rule undid a facial reduction and the result missed the tolerance: the advice names
+#  -fr; with -fr given it does not. roa_acrobot_d6_K, SDP, about 5 s; skipped where the benchmark tree is not unpacked)
+RA=$(dirname "$0")/../benchmarks/occupation_measures/inst/roa_acrobot_d6_K.dat-s
+if [ -f "$RA" ]; then
+out=$($B "$RA" 2>&1);     chk "the depth rule undid a facial reduction: -fr advised" "The presolve undid a facial reduction of depth|  -fr   keeps it" ""
+out=$($B "$RA" -fr 2>&1); chk "-fr given: not advised again" "" "The presolve undid a facial reduction"
+fi
 [ $fail = 0 ] && echo "advice_test: all checks passed" || { echo "advice_test: FAILED"; exit 1; }

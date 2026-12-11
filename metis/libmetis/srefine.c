@@ -14,7 +14,6 @@
 
 #include "metislib.h"
 
-
 /*************************************************************************/
 /*! This function is the entry point of the separator refinement. 
     It does not perform any refinement on graph, but it starts by first
@@ -61,7 +60,6 @@ void Refine2WayNode(ctrl_t *ctrl, graph_t *orggraph, graph_t *graph)
   IFSET(ctrl->dbglvl, METIS_DBG_TIME, gk_stopcputimer(ctrl->UncoarsenTmr));
 }
 
-
 /*************************************************************************/
 /*! This function allocates memory for 2-way node-based refinement */
 /**************************************************************************/
@@ -77,7 +75,6 @@ void Allocate2WayNodePartitionMemory(ctrl_t *ctrl, graph_t *graph)
   graph->bndind = imalloc(nvtxs, "Allocate2WayNodePartitionMemory: bndind");
   graph->nrinfo = (nrinfo_t *)gk_malloc(nvtxs*sizeof(nrinfo_t), "Allocate2WayNodePartitionMemory: nrinfo");
 }
-
 
 /*************************************************************************/
 /*! This function computes the edegrees[] to the left & right sides */
@@ -100,7 +97,6 @@ void Compute2WayNodePartitionParams(ctrl_t *ctrl, graph_t *graph)
   pwgts  = iset(3, 0, graph->pwgts);
   bndind = graph->bndind;
   bndptr = iset(nvtxs, -1, graph->bndptr);
-
 
   /*------------------------------------------------------------
   / Compute now the separator external degrees
@@ -131,7 +127,6 @@ void Compute2WayNodePartitionParams(ctrl_t *ctrl, graph_t *graph)
   graph->mincut = pwgts[2];
   graph->nbnd   = nbnd;
 }
-
 
 /*************************************************************************/
 /*! This function projects the node-based bisection */

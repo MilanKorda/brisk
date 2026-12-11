@@ -990,6 +990,15 @@ void omp_set_num_threads(int n) { rt_ensure(); if (n < 1) n = 1; if (n > MAXTHRE
 int omp_in_parallel(void) { return tl.active > 0; }
 int omp_get_num_procs(void) { rt_ensure(); return g_nprocs; }
 int omp_get_level(void) { return tl.level; }
+/* the state of this thread at nesting level lv (0: outside every region), from the stack of the states saved on entry to
+ * each region (each region raises the level by one); NULL for a level outside 0..omp_get_level() */
+static const TState *state_at_level(int lv) {
+    if (lv == tl.level) return &tl;
+    for (int d = tl_depth - 1; d >= 0; d--) if (tl_saved[d].level == lv) return &tl_saved[d];
+    return NULL;
+}
+int omp_get_team_size(int lv) { if (lv == 0) return 1; const TState *s = state_at_level(lv); return !s ? -1 : s->team ? s->team->nth : 1; }
+int omp_get_ancestor_thread_num(int lv) { if (lv == 0) return 0; const TState *s = state_at_level(lv); return !s ? -1 : s->team ? s->tid : 0; }
 void omp_set_dynamic(int d) { g_dynamic = d != 0; }
 int omp_get_dynamic(void) { return g_dynamic; }
 void omp_set_nested(int n) { g_max_levels = n ? 2 : 1; }

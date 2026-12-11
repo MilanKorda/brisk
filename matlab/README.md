@@ -65,6 +65,11 @@ cone programs (`opts.socpsolver = 0` forces the semidefinite solver, which takes
 arrow blocks). Complex data are not supported. `info` has SeDuMi's
 `pinf`, `dinf`, `numerr` (0 solved, 1 reduced accuracy, 2 failure), `iter`, `cpusec`, plus
 `pobj`, `dobj`, `dimacs` (the six DIMACS errors, measured on your data; with `prec`, in the working precision), `status`.
+As in SeDuMi, `y` is the infeasibility certificate when `pinf` is 1 and `x` when `dinf` is 1; each certificate is checked on
+your data, and `info.brisk.dual_kind` resp. `info.brisk.primal_kind` is 2 when one was returned (0 when none was found: `y`
+resp. `x` is then zero). `brisk_qp`, `brisk_lp` and `brisk_sdpa` give points only in their outputs; their `info` carries
+`primal_kind` (0 nothing, 1 a point, 2 a ray), `dual_kind` (0 nothing, 1 a dual point, 2 a Farkas certificate), `ray`,
+`farkas_y` and `farkas_z` (`farkas_Z`, blocks, for `brisk_sdpa`).
 
 A problem exported by NCTSSOS/TSSOS/YALMIP in SeDuMi format can be passed as is (the free
 variables, e.g. the bound of a polynomial optimization problem, go in `K.f`).
@@ -91,8 +96,9 @@ Y psd`. `F` is the SDPA-M cell array `F{k, i+1}` (block `k` of `F_i`; LP blocks 
 [x, info] = brisk_lp(f, A, l, u, lb, ub, struct('lpmethod', 2))
 ```
 
-The LP takes the path of an MPS file of the same LP (the default choice of method, the presolves, the crossover;
-`opts.lpmethod = 1`-`5` as on the command line). An absent bound is `-Inf` or `Inf`, `[]` means none of that kind (no
+The LP takes the path of an MPS file of the same LP (by default an optimal basic solution: the dual simplex method and
+the interior-point method followed by a crossover to an optimal basic solution; `opts.crossover = 0`: the interior-point
+method's solution without a crossover; `opts.lpmethod = 1`-`5` as on the command line). An absent bound is `-Inf` or `Inf`, `[]` means none of that kind (no
 default lower bound 0). `info`: `status`, `statuscode`, `obj`, `y` (the rows' multipliers: >= 0 at a row's lower side,
 <= 0 at its upper side), `z = f - A'y`, `iter`, `time`; `y` and `z` are `[]` when the route gives no exact duals (the
 simplex methods and the crossover always give them; the interior-point method's point when its duals, carried through
@@ -117,12 +123,94 @@ delete(mdl)
 of that kind; an equality row has `l(i) = u(i)`. `info`: `status`, `statuscode` (0 optimal, 1 primal infeasible, 2
 dual infeasible, 3 iteration limit, 4 numerical difficulties, 5 reduced accuracy, 6 time limit), `obj`, `y` (the
 rows' multipliers), `z` (the bounds' multipliers; `H x + f - A'y - z = 0`), `iter`, `time`, `errors`. By default a
-small QP with `H` positive definite is solved by the dual active-set method, any other by the interior-point method
-for QPs; `opts.qpas = true` or `opts.qpipm = true` chooses. A QP that is not convex is refused with an error. A
+strictly convex QP with `H` diagonal and only equality rows (at most 128) is tried first by Newton's method on its dual,
+kept when it meets the tolerance; otherwise a small QP (or one whose set-up costs less than the interior-point method's estimated work) is solved by the dual
+active-set method, with that work as its budget, and the interior-point method for QPs solves it when the budget runs out
+or the active-set method does not end optimal; `opts.qpas = true` or `opts.qpipm = true` chooses. A QP that is not convex is refused with an error. A
 `BriskQpModel` chooses its method for the stream of solves: the active-set method, each solve from the previous active
 set, for a small QP and where eliminating the equality rows leaves a problem that the stream pays for; the
 interior-point method otherwise, which keeps its setup between the solves and starts from the last solution
-(`opts.qpas = true` or `opts.qpipm = true`: that method).
+(`opts.qpas = true` or `opts.qpipm = true`: that method). A `BriskQpModel` whose QP has the form of a linear MPC problem
+(the initial state's variables fixed by equality rows of one entry, the dynamics as equality rows, the cost and the
+inequality rows stage by stage, in any order) recognizes it at its first solve and solves it through the MPC model below,
+with its methods and warm starts, the result returned on the QP as given; this holds under the model's own choice of
+method and with `opts.qpipm = true` (then by the stage-wise interior-point method), and a solve that does not reach the
+tolerance that way is solved by the general method. `opts.qpmpc = 0` turns the recognition off.
+
+### MPC problems given by their stages
+
+```matlab
+% stages k = 0..N-1 (states x_k, inputs u_k) and the end stage N (states only):
+% min  sum_{k<N} 1/2 [x_k; u_k]'[Q_k S_k'; S_k R_k][x_k; u_k] + q_k'x_k + r_k'u_k + 1/2 x_N'Q_N x_N + q_N'x_N
+%      + the soft constraints' costs
+% s.t. x_{k+1} = A_k x_k + B_k u_k + b_k (k < N), x_0 given, xl_k <= x_k <= xu_k (k = 1..N),
+%      ul_k <= u_k <= uu_k (k < N), gl_k <= C_k x_k + D_k u_k <= gu_k (k = 0..N, no D_N)
+mdl = BriskMpcModel(N, nx, nu);                    % or BriskMpcModel(N, nx, nu, ng, opts)
+mdl.set(field, value);                             % every stage that has the field
+mdl.set(field, value, k);                          % stage k (0..N, numbered as above)
+mdl.set_stages(field, values);                     % every stage that has the field, one value each
+[u0, info] = mdl.solve(x0);                        % the step from x0: the input to apply now
+v = mdl.get(field, k);                             % after a solve: 'u', 'x', 'sl', 'su', 'lam', 'pi' at stage k
+delete(mdl)
+```
+
+`nx` has N+1 entries (or is one number for every stage), `nu` N entries (or one number), `ng` (the rows) N+1 entries,
+one number or `[]`: the numbers of states, inputs and rows may change from stage to stage (A_k is nx_{k+1} x nx_k, B_k
+nx_{k+1} x nu_k, S_k nu_k x nx_k, C_k ng_k x nx_k, D_k ng_k x nu_k; full matrices). The fields are `A`, `B`, `b`, `Q`,
+`S`, `R`, `q`, `r`, `xl`, `xu`, `ul`, `uu`, `C`, `D`, `gl`, `gu`, `zl`, `zu`, `Zl`, `Zu`; every matrix and vector starts
+at zero, every bound at `-Inf` or `Inf`, every constraint hard; the bounds of x_0 are not used, x_0 being given.
+`mdl.set` without `k` sets the same value at every stage that has the field (stages 0 to N-1 for `A`, `B`, `b`, `S`,
+`R`, `r`, `ul`, `uu`, `D`; 0 to N for the others), which then have the same size. `mdl.set_stages` sets a different
+value at each of them in one call (a reference trajectory, bounds along the horizon, a time-varying model): a cell array
+with one entry per stage, a matrix with one column per stage (a vector field), or one vector of the stages' values in
+stage order (a matrix by columns; for a matrix field also the stages' matrices side by side or stacked in the third
+dimension). A value whose shape does not fit (a transposed matrix, a matrix with one row per stage, a cell entry of
+another shape) is refused with an error: it has the right number of entries and would otherwise be read in the wrong
+order. A complete example (two carts, soft limits on the states, a set point and a moving reference):
+`examples/mpc/mpc_example.m`. A soft side of a bound or a row has a slack s >= 0 that costs z s + 1/2 Z s^2: a
+stage's weights `zl`, `zu` (linear) and `Zl`, `Zu` (quadratic), for the lower and the upper sides, are vectors over its
+constraints in the order the bounds of x_k, the bounds of u_k, the rows, and a finite side is soft when one of its
+weights is positive (with linear weights above the hard problem's multipliers, the solution is the hard problem's
+whenever it is feasible). Given without `k`, the weights' entries of the states and the rows also serve the end stage,
+which has no inputs.
+
+`info`: `status` (`'OPTIMAL'`, `'PRIMAL INFEASIBLE'`, ...), `iterations`, `obj` (the objective of the problem above, the
+terms in x_0 included), `errors`, `time`, `method` (the method that solved the step). `u0 = mdl.solve(x0)`, with one output, builds no
+`info` (in a tight loop on a tiny problem the struct is a large part of a step: in Octave, 30 against 50 microseconds for
+a step whose solve takes 4). `mdl.get` returns stage k's inputs
+(`'u'`, k < N), states (`'x'`, k = 0..N: the predicted trajectory), slacks (`'sl'`, `'su'`, over its constraints in the
+order of the weights, 0 where hard), multipliers of its constraints (`'lam'`, in that order: positive at a lower side,
+negative at an upper one) or of its dynamics x_{k+1} - A_k x_k - B_k u_k = b_k (`'pi'`, k < N); `k = -2` returns the
+values of every stage that has the field, stacked in stage order. Any field can be changed between two solves: the
+vectors at little cost; a new matrix is condensed again (the stage-wise method takes it as it is); `Zl`, `Zu`, or a side
+that becomes finite, infinite, soft or hard prepares the problem again.
+
+Two methods solve it, each warm-started from the previous step: the active-set method on the condensed problem (the
+states eliminated once, the dense QP in the inputs and slacks solved by the dual active-set method from the previous
+step's active set) and the stage-wise interior-point method (the problem in all its variables, its Newton systems solved
+stage by stage by the Riccati recursion, from the previous solution). By default BRISK chooses between them from an
+estimate of their work, and revises the choice from the work and iterations of the warm solves (not from the clock: the
+same data give the same results); `opts.active_set = true` asks for the active-set method on the condensed problem,
+`false` for the stage-wise interior-point method. `opts.tol` (default 1e-8), `opts.maxit`, `opts.verbose`.
+
+```matlab
+dt = 0.1; N = 20;                          % a double integrator: x = (position, velocity), u = acceleration
+A = [1 dt; 0 1]; B = [0.5*dt^2; dt];
+mdl = BriskMpcModel(N, 2, 1);              % N stages, 2 states and 1 input at every stage
+mdl.set('A', A); mdl.set('B', B);          % every stage
+mdl.set('Q', diag([1 0.1])); mdl.set('R', 0.01);
+mdl.set('Q', diag([10 1]), N);             % the terminal cost (stage N)
+mdl.set('ul', -1); mdl.set('uu', 1);       % |u_k| <= 1, hard
+mdl.set('xl', [-Inf; -0.8]); mdl.set('xu', [Inf; 0.8]);   % |velocity| <= 0.8, soft:
+mdl.set('zl', [0 100 0]); mdl.set('zu', [0 100 0]);       % (x bounds, u bound)
+x = [3; 0];
+for step = 1:60                            % the closed loop
+    [u0, info] = mdl.solve(x);             % the input to apply now
+    x = A*x + B*u0;
+end
+xN = mdl.get('x', N);                      % the last step's predicted end state
+delete(mdl);
+```
 
 ### Options
 

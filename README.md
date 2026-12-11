@@ -32,7 +32,7 @@ make                                  # needs a C compiler and BLAS/LAPACK (Linu
 | Python / CVXPY | `pip install "./python[cvxpy]"` | `prob.solve(solver=brisk.BRISK())` |
 | Julia / JuMP | `make libbrisk`, then in Julia `Pkg.develop(path = "/full/path/to/brisk/julia/Brisk")` | `Model(Brisk.Optimizer)` |
 | MATLAB / Octave | `build_brisk_mex` in `matlab/` | `brisk_sedumi(A, b, c, K)`, `brisk_sdpa(...)` |
-| C | `make libbrisk` | `capi.c`, `tools/capi_test.c` |
+| C | `make libbrisk` | `brisk.h` (see `capi.c`, `tools/capi_test.c`); `brisk_mpc.h` for model predictive control (`examples/mpc/`) |
 
 Full instructions: [INSTALL.md](INSTALL.md). Every option, and how to pass it from each
 interface: [OPTIONS.md](OPTIONS.md).
@@ -60,7 +60,7 @@ Details: [SOLVER.md](SOLVER.md) (methods, automatic choices, exit codes) and
 
 ## Status
 
-Version 1.7. Tested on Linux at every release on about 350 instances (SDPLIB, Mittelmann's
+Version 1.7.2. Tested on Linux at every release on about 350 instances (SDPLIB, Mittelmann's
 benchmark, AC optimal power flow and moment-SOS relaxations) and through the test suites of
 the three interfaces. The macOS build has not yet been validated on a Mac. Please report
 problems through the issue tracker, with the output of `./brisk problem.dat-s -v`.

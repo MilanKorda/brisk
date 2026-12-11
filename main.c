@@ -50,7 +50,7 @@ static double blk_pattern_density(const Block *B) {
     /* the count with repetitions bounds the union from above: at or below 1 % the decisions
      * are those of 5.15 without sorting; above 5e7 entries the sort is not worth it */
     if (d0 <= 0.01 || ne > 50000000) return d0;
-    uint64_t *key = (uint64_t *)malloc(sizeof(uint64_t) * (ne + 1));
+    uint64_t *key = (uint64_t *)brisk_try_malloc(sizeof(uint64_t) * (ne + 1));
     if (!key) return d0;
     size_t q0 = 0;
     for (int t = -1; t < B->ncon; t++) {
@@ -84,37 +84,48 @@ static void usage(void) {
         "                                           file's own variables, one value per line)\n"
         "       brisk problem.qps [options]        (a convex quadratic program: an MPS file with a QUADOBJ,\n"
         "                                           QMATRIX or QSECTION section; QCMATRIX: quadratic constraints)\n"
-        "A convex QP read from a QPS file is solved by the QP solver: by the dual active-set method of Goldfarb\n"
-        "and Idnani when it is small and its quadratic term positive definite, by the QP interior-point method\n"
-        "otherwise (-qpas, -qpipm: that method). A convex QCQP is solved by the SOCP solver, each quadratic\n"
+        "A convex QP read from a QPS file is solved by the QP solver: first by the dual active-set method of\n"
+        "Goldfarb and Idnani when it is small or when its set-up costs less than the interior-point method's\n"
+        "estimated work (which is then its budget; the quadratic term may be semidefinite), then, when the budget\n"
+        "runs out or it does not end optimal, by the QP interior-point method (-qpas, -qpipm: that method). A\n"
+        "strictly convex QP with a diagonal quadratic term and only equality rows (at most 128) is tried first by\n"
+        "Newton's method on its dual, its point kept when it meets the tolerance. A\n"
+        "convex QCQP is solved by the SOCP solver, each quadratic\n"
         "constraint a second-order cone, and its point polished to the QCQP's own optimality conditions. A QP\n"
         "that is not convex is refused. Their options: -qpas, -qpipm, -tol, -maxit, -timelimit, -threads,\n"
         "-x <file> (x, one value per line), -q, -v.\n"
-        "A linear program read from an MPS file is presolved and solved by the LP interior-point method\n"
-        "(bounds kept as bounds, normal equations); when that method stops near the optimum its point goes\n"
-        "to the crossover, and the SOCP solver takes over when it gives up and the crossover cannot finish\n"
-        "(infeasible or unbounded problems: it returns the certificates). Its options: -tol, -maxit,\n"
+        "A linear program read from an MPS file is presolved and solved, by default to an optimal basic\n"
+        "solution, by the dual simplex method and the LP interior-point method (bounds kept as bounds, normal\n"
+        "equations) followed by a crossover; the SOCP solver takes over when the interior-point method gives up\n"
+        "and the crossover cannot finish (infeasible or unbounded problems: it returns the certificates). Its options: -tol, -maxit,\n"
         "-timelimit, -q, -v, -x <file> (x of the problem as read, one value per line), and\n"
         "  -lppresolve <k>  0 none, 1 rows and columns (fixed, singleton, redundant, forcing, dual fixing;\n"
         "                   linearly dependent equality rows),\n"
         "                   2 also substitutions: free column singletons, opposite column pairs, implied free\n"
         "                   columns by their equality rows; 3 (default) with -lpmethod 1, first parallel rows\n"
         "                   and columns, doubleton equations and slack columns, then as 2\n"
-        "  -lpmethod <k>    not given (default): below 1,000 nonzeros, or when the matrix is a network matrix (every\n"
-        "                   column at most two entries, each +-1), the dual simplex method alone; otherwise\n"
-        "                   the LP interior-point method and, with two threads or more, the\n"
+        "  -lpmethod <k>    not given (default): an optimal basic solution is returned. Below 1,000 nonzeros, or\n"
+        "                   when the matrix is a network matrix (every column at most two entries, each +-1), the dual\n"
+        "                   simplex method alone; otherwise as 5 below: the dual simplex method and the interior-point\n"
+        "                   method followed by a crossover to an optimal basic solution. With -crossover 0 the default\n"
+        "                   is the LP interior-point method without a crossover and, with two threads or more, the\n"
         "                   dual simplex method beside it on one thread (on a problem with many more rows than columns\n"
         "                   and four threads or more, a second one at a low priority, on the problem's dual and on the problem\n"
         "                   itself; five threads elsewhere than on Linux);\n"
         "                   the first to end with a result gives it, which\n"
         "                   can then differ from run to run (-threads 1: the interior-point method alone, the same result\n"
         "                   every run); a result at reduced accuracy waits for the dual simplex method at most twice the\n"
-        "                   time taken; 1 the LP interior-point method alone, 0 the SOCP solver directly (also for an\n"
-        "                   LP given in SeDuMi form, from CVXPY or JuMP, which goes to the LP interior-point method first),\n"
+        "                   time taken; 1 the LP interior-point method alone (no crossover unless -crossover 1), 0 the SOCP solver directly (also for an\n"
+        "                   LP given in SeDuMi form, from CVXPY or JuMP, which otherwise takes the route of the same LP given as a file),\n"
         "                   2 the dual simplex method, 3 the primal simplex method, 4 the interior-point method\n"
         "                   followed by a crossover, 5 chosen automatically between 2 and 4 (2-5: an optimal basic solution;\n"
         "                   with 5 and two threads or more, 2 and 4 run at the same time and the first to finish gives\n"
-        "                   the result, which can then differ from run to run; -threads 1 gives the same result every run)\n"
+        "                   the result, which can then differ from run to run; -threads 1 gives the same result every run;\n"
+        "                   when the memory left does not hold both methods at once, 2 runs first and briefly, then 4 alone)\n"
+        "  -crossover <k>   for a linear program: the crossover from the interior-point method's solution to an\n"
+        "                   optimal basic solution, wherever the interior-point method is used: 1 on (the default, and\n"
+        "                   with -lpmethod 4 and 5; with -lpmethod 1 it is off unless -crossover 1 is given), 0 off (the\n"
+        "                   interior-point method's solution is returned: optimal, but not necessarily basic)\n"
         "  -lpcorr <k>      the interior-point method's centrality correctors per iteration (-lpmethod 1, 4\n"
         "                   and 5; default: 0-3 from the cost of a factorization against a solve)\n"
         "A problem in SeDuMi format without semidefinite blocks (a linear or second-order cone program)\n"
@@ -142,7 +153,7 @@ static void usage(void) {
         "                   of double precision (reduced accuracy, the best point); at default and high it goes on,\n"
         "                   on the normal equations when every free variable was substituted away, otherwise in\n"
         "                   double-double arithmetic\n"
-        "  -tol <t>         relative gap / infeasibility tolerance (1e-8); a looser one moves the re-solve and reduced-accuracy\n                   thresholds with it (10 t and 100 t)\n"
+        "  -tol <t>         relative gap / infeasibility tolerance (1e-8; unless -tol or -acc is given, a point within 1e-7\n                   counts as optimal for the SDP solver, and the SOCP solver stops at 1e-7 when its last iterations\n                   need double-double arithmetic); a looser one moves the re-solve and reduced-accuracy\n                   thresholds with it (10 t and 100 t). For the simplex methods of a linear\n                   program: the feasibility and optimality tolerances on the scaled problem (1e-6)\n"
         "  -maxit <k>       iteration limit (100); below 100 it is the run's budget: no re-solve after it\n"
         "  -timelimit <s>   wall-clock limit in seconds (0 = none)\n"
         "  -bound p|d|pd    also return GUARANTEED bounds on the optimal value, on the sides asked for:\n"
@@ -219,12 +230,12 @@ static void usage(void) {
         "  -socpsolver 0    a problem in SeDuMi format without semidefinite blocks, or one whose semidefinite\n"
         "                   blocks are all of order 1 or 2 or have arrow data: by the semidefinite solver\n"
         "                   (second-order cones as arrow blocks) instead of the SOCP solver (default 1)\n"
-        "  -socpfr <k>      facial reduction in the SOCP solver (LPs and SOCPs it solves): 0 none (default: a solve that\n"
+        "  -socpfr <k>      facial reduction in the SOCP solver (LPs and SOCPs it solves): 0 none (a solve that\n"
         "                   fails because the problem has no strictly feasible point says so in the Summary); 1 the\n"
         "                   face of the feasible set that such a solve shows (variables zero and cones on one ray in\n"
         "                   every feasible point) is solved again and its result returned; 2 also the faces single\n"
         "                   constraints prove (a row whose terms are all of one sign with right-hand side 0),\n"
-        "                   removed before the solve\n"
+        "                   removed before the solve (default 2)\n"
         "  -dual            dual-scaling method (DSDP-style: potential reduction, correctors, verified\n"
         "                   certificates); falls back to the primal-dual method unless certified\n"
         "  -hsd | -nohsd    force | forbid the self-dual embedding (default: automatic - the embedding first\n                   on most problems, the infeasible start first on large dense blocks with a cheap\n                   Schur complement; each method is the other's fallback)\n  -hsdfirst <0|1>  automatic method: the embedding first when its extra dense work is small or the\n                   problem tiny (1; 0: the infeasible start first); many split free pairs and the chordal moment\n                   form use the embedding either way\n  -hsdfirstc <c>   ... i.e. when c * sum n^3 <= m^3/3 (12),\n  -hsdfirstasm <f> ... or <= f * (m^3/3 + the estimated work of the Schur assembly) (0.5; 0: off)\n  -stdslow <k>     infeasible-start method: stop for the retry when the best score has not halved in k iterations (10; 0 off)\n"
@@ -247,7 +258,7 @@ static void usage(void) {
         "  -ddit <k>        endgame iteration limit (40)\n"
         "  -nopolish        no polishing: the last iterate is returned as it is (not the best one), without\n"
         "                   the corrections at the end and the polish probes of the embedding (-nopolishx:\n"
-        "                   also the X-metric probe; -nodd: also the double-double endgame)\n  -crossover <k>   SDP crossover after the solve (Newton on the rank-revealed KKT system; kept only if\n                   the errors on the original data fall): 0 off (default), 1 on, -1 when cheap\n"
+        "                   also the X-metric probe; -nodd: also the double-double endgame)\n  -crossover <k>   for an SDP: a crossover after the solve (Newton on the rank-revealed KKT system; kept only if\n                   the errors on the original data fall): 0 off (default), 1 on, -1 when cheap\n"
         "presolve\n"
         "  -nofr            no facial-reduction presolve\n  -frdepth <k>     facial reduction cut at depth k: the reductions resting on k earlier ones are not made\n                   (default: no limit; 0: none, as -nofr); a shallower reduction keeps more of the dual (the\n                   multipliers, e.g. the moments of a moment relaxation) recoverable\n  -fr              facial reduction whatever its depth (default: skipped when of depth >= 2, saving < frgain\n                   and resting on a certificate that holds only to a tolerance)\n  -frgain <g>      per-iteration saving that justifies a facial reduction of depth >= 2 resting on a\n                   certificate that holds only to a tolerance (4)\n  -lpface <k>      search, by linear programs, for faces of the feasible set hidden behind free variables, at\n                   most k levels (each level removes what the one before found and searches again; -1: until a\n                   level finds nothing), and report them in the Summary; the problem is not changed (default 0:\n                   no search). It runs where the free variables' elimination was refused near its break-even\n  -lpfaceall 1     the search of -lpface wherever free variables are left as split pairs\n"
         "  -soc <0|1>       semidefinite blocks whose data are arrow matrices (second-order cones written\n"
@@ -619,13 +630,10 @@ typedef struct {
 } Run;
 /* 9 November 2026: the copy of the problem made before a reduction that then does not apply is kept and taken again by the next
  * reduction when the problem has not changed since (the same hash of what the copy holds): an outside tester's
- * quantum_tomography (SDP, 40.6 million entries) made five such copies of 0.5-0.7 s each in a 11.2 s presolve.
- * BRISK_ORIGSPARE=0: a copy every time */
+ * quantum_tomography (SDP, 40.6 million entries) made five such copies of 0.5-0.7 s each in a 11.2 s presolve. */
 static int g_bm_pipe = 0;   /* 16 November 2026: -bm 1 on several semidefinite blocks, solved inside the presolve pipeline */
 static PSOrig *g_ospare = NULL; static unsigned long long g_ospare_h = 0;
-static int orig_spare_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("BRISK_ORIGSPARE"); v = !(e && atoi(e) == 0); } return v; }
 static PSOrig *orig_take(const Problem *P, unsigned long long *h) {
-    if (!orig_spare_on()) { *h = 0; return ps_orig_build(P); }
     *h = ps_orig_hash(P);
     if (g_ospare && g_ospare_h == *h) { PSOrig *O = g_ospare; g_ospare = NULL; return O; }
     if (g_ospare) { ps_orig_free(g_ospare); g_ospare = NULL; }
@@ -633,7 +641,6 @@ static PSOrig *orig_take(const Problem *P, unsigned long long *h) {
 }
 static void orig_release(PSOrig *O, unsigned long long h) {   /* O: a copy of the problem whose hash was h when it was made */
     if (!O) return;
-    if (!orig_spare_on()) { ps_orig_free(O); return; }
     if (g_ospare) ps_orig_free(g_ospare);
     g_ospare = O; g_ospare_h = h;
 }
@@ -647,7 +654,6 @@ static void orig_spare_drop(void) { if (g_ospare) { ps_orig_free(g_ospare); g_os
 static int tb_binds(const Run *u, double acc, double tol) {
     if (!u->Otb || !(u->tbR > 0)) return 0;
     if (u->tbs < 1e-3 * u->tbR) return 1;
-    if (getenv("BRISK_TBSLACKONLY")) return 0;
     const double shift = fabs(u->tbw) * fmax(0.0, u->tbR - u->tbs) / (1.0 + fabs(u->pr.pobj) + fabs(u->pr.dobj));
     return shift > tol && shift > 0.1 * acc;
 }
@@ -765,11 +771,8 @@ static PSOrig *map_back(Run *u, const Params *par, double ***pXo, double **pyo, 
     }
     if (u->fe) {
         double *yf = calloc(u->Ofile->m + 1, sizeof(double));
-        const double tfe0 = wtime();
         free_elim_post(u->fe, u->Ofile, Xo, yo, yf, xc);
-        if (getenv("BRISK_SETUPT")) printf("   [finish: free elimination undone %.3fs]\n", wtime() - tfe0);
         if (Xo) free_elim_refine(u->fe, u->Ofile, Xo, main_res ? par->verbose : 0, xc);
-        if (getenv("BRISK_SETUPT")) printf("   [finish: free values refined %.3fs]\n", wtime() - tfe0);
         free(yo); yo = yf;
         O = u->Ofile;
     }
@@ -894,10 +897,9 @@ static void undet_apply(Run *u, const Params *par, const PSOrig *Ofin, double *y
  * *-algebra, the dual form, the free-variable elimination, the trace bound, the scaling, a chordal or moment-form
  * conversion), the block kept as read by the presolve (its basis the identity) with arrow data on the problem as read,
  * and no bound mode or crossover (which read X densely). The writers and the library complete the block when they
- * need the matrix (xc_expand). BRISK_XCONE=0: dense as before. */
+ * need the matrix (xc_expand). */
 static int *xcone_decide(const Run *u, const Params *par, const Problem *P) {
-    static int off = -1; if (off < 0) { const char *e = getenv("BRISK_XCONE"); off = e && atoi(e) == 0; }
-    if (off || P->m <= 0 || !P->ps || !u->O) return NULL;
+    if (P->m <= 0 || !P->ps || !u->O) return NULL;
     if (!par->soc || par->dual || par->mfipm || par->fom || par->lralm || par->bound_side || par->btrack || par->warm_X || par->hsd == 0
         || par->crossover || par->hp_kind) return NULL;
     if (u->Otb || u->dual || u->alg || u->sym || u->sign || u->aff || u->maff) return NULL;
@@ -917,14 +919,14 @@ static int *xcone_decide(const Run *u, const Params *par, const Problem *P) {
         const int o = ps->cur2orig[k];
         if (o < 0 || o >= u->O->nblk || !ps->basis[o].identity || u->O->bs[o] != B->n) continue;
         if (!ohub) {
-            ohub = malloc(sizeof(int) * ((size_t)u->O->nblk + 1));
+            ohub = brisk_try_malloc(sizeof(int) * ((size_t)u->O->nblk + 1));
             if (!ohub || ps_arrow_hubs(u->O, NULL, ohub)) { free(ohub); free(xc); return NULL; }
         }
         if (ohub[o] != h) continue;
         if (Of) {
             if (Of->bs[o] != B->n) continue;
             if (!fhub) {
-                fhub = malloc(sizeof(int) * ((size_t)Of->nblk + 1));
+                fhub = brisk_try_malloc(sizeof(int) * ((size_t)Of->nblk + 1));
                 if (!fhub || ps_arrow_hubs(Of, NULL, fhub)) { free(fhub); free(ohub); free(xc); return NULL; }
             }
             if (fhub[o] != h) continue;
@@ -943,23 +945,18 @@ static int *xc_on(Run *u, const PSOrig *O) { return (O == u->O || (u->fe && O ==
 static void run_finish(Run *u, const Params *par) {
     if (!u->Otb && !u->fe && !u->dual && !u->alg && !u->sym && !u->sign && !u->aff && !u->maff) return;
     const int infeas = u->status == ST_PINFEAS || u->status == ST_DINFEAS;
-    const double tf0 = wtime(); const int setupt = getenv("BRISK_SETUPT") != NULL;
     PSOrig *O = map_back(u, par, &u->Xo, &u->yo, &u->nXo, 1, u->xc_o);
-    if (setupt) printf("   [finish: map back %.3fs]\n", wtime() - tf0);
     double **Xo = u->Xo, *yo = u->yo;
     u->Ofin = O;
     if (infeas || !u->measured || !Xo) return;
     PSResult pr;
     ps_measure_xc(O, Xo, yo, &pr, u->xc_o);
-    if (setupt) printf("   [finish: errors on the problem as read %.3fs]\n", wtime() - tf0);
-    if (getenv("BRISK_FEDBG")) printf("   [finish: reduced pobj %.12e dobj %.12e gap %.2e | file pobj %.12e dobj %.12e gap %.2e]\n",
-                                       u->pr.pobj, u->pr.dobj, u->pr.err[5], pr.pobj, pr.dobj, pr.err[5]);
     pr.recovered = u->pr.recovered; pr.unrecovered = u->pr.unrecovered; pr.fr_corrected = u->pr.fr_corrected; pr.t += u->pr.t;
     u->pr = pr;
     const double acc = brisk_acc_err(pr.err);
     int status = u->status;
     if (status == ST_OPTIMAL || status == ST_REDUCED || status == ST_MAXIT || status == ST_NUMERIC || status == ST_TIME) {
-        if (acc <= par->tol) status = ST_OPTIMAL;
+        if (acc <= res_tol(&u->R, par->tol)) status = ST_OPTIMAL;
         else if (acc <= par->red_acc) status = ST_REDUCED;
         else if (status == ST_OPTIMAL || status == ST_REDUCED) status = ST_NUMERIC;
     }
@@ -986,16 +983,14 @@ static void run_finish(Run *u, const Params *par) {
  * the face's 3.332847, which the high-precision solver confirms; kept: OPTIMAL). Where a certificate passed a tolerance only,
  * the face can be smaller than the true one (fr_full: a rank-one test on a matrix whose smallest eigenvalue is -3.6e-15;
  * kept, the value is off by 9e-7, which the high-precision solver shows), so the rule stays there. The rule's other reason,
- * the second solve for the removed duals, has gone with the decision of 7 November (they are returned as NaN).
- * BRISK_FREXACT=0: the rule on every chain, as before */
+ * the second solve for the removed duals, has gone with the decision of 7 November (they are returned as NaN). */
 /* 10 November 2026 (the owner's decision (a), "for now", with the question to study): the rule on every chain again, as in
  * 1.6.5. Exact chains kept left part of y undetermined where the rebuild cannot follow them: rose13, rose15, taha1a
  * (Mittelmann, SDP) returned NaN for 468, 680 and 1001 entries of y, which 1.6.5 returned complete by solving them as read.
  * The cost: roa_vdp_inner_d12_K and d14_K (SDP) return to the value of the problem as read (3.331597 against 3.332847; the
- * defect behind it is to be found), roa_acrobot_d6_I 26 -> 85 s. BRISK_FREXACT=1: exact chains kept (9 November) */
+ * defect behind it is to be found), roa_acrobot_d6_I 26 -> 85 s. */
 static int fr_deep_numeric(const Problem *P) {
-    static int ex = -1; if (ex < 0) { const char *e = getenv("BRISK_FREXACT"); ex = e && atoi(e) != 0; }
-    return P->fr_depth >= 2 && (!ex || P->fr_numeric > 0);
+    return P->fr_depth >= 2;
 }
 /* 9 November 2026: the duals of the constraints the facial reduction removed are rebuilt (the level-by-level recovery) with
  * -frdual 2, and also whenever the problem was solved in its dual form: the facial reduction runs after the dualization, so
@@ -1006,9 +1001,8 @@ static int fr_deep_numeric(const Problem *P) {
 /* 10 November 2026 (the owner: "It seems reasonable to try that reconstruction by default since it costs almost nothing (both for
  * primals and duals). Only if that fails, we report that a reconstruction fails"): the rebuild is tried on both forms; when it
  * fails, the entries it could not rebuild are NaN and the point is judged on the face (-frdual 0), or SOLVED TO REDUCED ACCURACY
- * (-frdual 2, as up to 1.6.5). BRISK_FRREBUILD=0: not tried on the problem as read (the rule of 7 November, for comparisons) */
-static int ps_rebuild_default(void) { static int r = -1; if (r < 0) { const char *e = getenv("BRISK_FRREBUILD"); r = e ? atoi(e) != 0 : 1; } return r; }
-static void ps_rebuild_for(const Run *u, const Params *par) { extern int g_ps_rebuild; g_ps_rebuild = par->fr_dual == 2 || u->dual != NULL || ps_rebuild_default(); }
+ * (-frdual 2, as up to 1.6.5) */
+static void ps_rebuild_for(const Run *u, const Params *par) { extern int g_ps_rebuild; g_ps_rebuild = 1; }
 static void alt_judge(Run *u, const Params *par) {
     Result Ra; double *ya = NULL, **Xa = NULL; const char *what = "";
     if (!brisk_alt_take(&Ra, &ya, &Xa, &what)) return;
@@ -1067,7 +1061,7 @@ static void alt_judge(Run *u, const Params *par) {
             memcpy(R->err, Ra.err, sizeof(R->err));
             int status = u->status;
             if (status == ST_OPTIMAL || status == ST_REDUCED || status == ST_MAXIT || status == ST_NUMERIC || status == ST_TIME) {
-                if (acc2 <= par->tol) status = ST_OPTIMAL;
+                if (acc2 <= res_tol(R, par->tol)) status = ST_OPTIMAL;
                 else if (acc2 <= par->red_acc) status = ST_REDUCED;
                 else if (status == ST_OPTIMAL || status == ST_REDUCED) status = ST_NUMERIC;
             }
@@ -1107,7 +1101,7 @@ static double **bpt_mapped(Run *u, const Params *par, const PSOrig *Op, int *pn)
 
 /* <C,X> on the problem as read, and the relative residual ||A(X) - b|| / (1 + ||b||_1) of the certificates */
 static double orig_cx(const PSOrig *O, double **X, double *resid) {
-    double cx = 0, *ax = calloc(O->m + 1, sizeof(double));
+    double cx = 0, *ax = brisk_try_calloc(O->m + 1, sizeof(double));
     for (size_t q = 0; q < O->nnz; q++) {
         const int k = O->blk[q], i = O->ii[q], j = O->jj[q], n = abs(O->bs[k]);
         const double x = O->bs[k] < 0 ? X[k][i] : X[k][i + (size_t)j * n];
@@ -1191,34 +1185,9 @@ static void run_solve(Problem *P, Params *par, Result *R, Run *u) {
     par->xcone = u->xc_p;
     brisk_solve(P, par, R, u->y, u->X);
     par->xcone = NULL;
-}
-/* 4 November 2026 (ISSUES 759): the facial reduction's cost ratio for the symmetry search's budget (symred.c calls it once,
- * when a search is about to start with a budget of half a second or more): the reduction run on a copy of the problem as
- * it stands before the search, after the free elimination that precedes the reduction in the pipeline (a constraint on a
- * free variable's split pair is no candidate: on the user's 3x3 grid the copy found 5.3x without it, 2,844x with it), and
- * kept by the rule that decides below whether the reduction is kept (a reduction the pipeline would undo divides nothing).
- * The per-iteration cost model is the one of that rule. Returns 1 when nothing is reduced */
-static const Problem *g_symfr_P = NULL; static const Params *g_symfr_par = NULL; static int g_symfr_do = 0;
-static double symfr_ratio(void) {
-    const Problem *P = g_symfr_P; const Params *par = g_symfr_par;
-    extern int fr_has_candidate(const Problem *P);
-    if (!P || !par || !fr_has_candidate(P)) return 1.0;
-    const double tc0 = wtime();
-    double c0 = (double)P->m * P->m * P->m / 3.0;
-    for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) c0 += 10.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
-    Problem Pc; problem_clone(P, &Pc);
-    if (par->free_elim && par->dualize <= 0) { PSFreeElim *F = free_eliminate(&Pc, 0, par->free_elim_fill, par->free_elim < 0); if (F) free_elim_free(F); }
-    Pc.ps = ps_new(&Pc);
-    { extern int g_fr_maxdepth; g_fr_maxdepth = par->fr_maxdepth; }
-    facial_reduction(&Pc, 0);
-    double c1 = (double)Pc.m * Pc.m * Pc.m / 3.0;
-    for (int k = 0; k < Pc.nblk; k++) if (Pc.blk[k].type == BLK_SDP) c1 += 10.0 * (double)Pc.blk[k].n * Pc.blk[k].n * Pc.blk[k].n;
-    const int kept = Pc.ps->nrec > 0 && !(g_symfr_do == 1 && fr_deep_numeric(&Pc) && c0 < par->fr_gain * c1);
-    const double r = kept && c1 > 0 && c0 > c1 ? c0 / c1 : 1.0;
-    ps_free(Pc.ps); Pc.ps = NULL;
-    problem_free(&Pc);
-    if (par->verbose > 0) printf("   symmetry search: the facial reduction on a copy of the problem divides the expected solve by %.1f (%.2f s)\n", r, wtime() - tc0);
-    return r;
+    /* 10 December 2026 (the owner): every solve meets the default tolerance at dd_relax times its value, as the
+     * double-double endgame's points do: a point between 1e-8 and 1e-7 is OPTIMAL and starts no re-solve */
+    if (par->dd_relax > R->tolf) R->tolf = par->dd_relax;
 }
 /* 4 November 2026 (ISSUES 760): the facial reduction's gain on a copy of the problem, with its free variables eliminated
  * (elim = 1, forced) or kept as split pairs: c0 / c1 in the per-iteration cost model of the rule that keeps a reduction
@@ -1289,10 +1258,9 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
     }
     u->tread = wtime() - t0;
     double tpre0 = wtime();
-    u->t_run0 = tpre0;
+    u->t_run0 = tpre0; (void)brisk_endph_time(1);
     {   /* 5.14: diagonal congruence scaling of the semidefinite blocks (blkscale.c; -blkscale) */
-        const char *e = getenv("BRISK_BLKSCALE");
-        const int mode = e ? atoi(e) : par->blkscale;
+        const int mode = par->blkscale;
         if (getenv("BRISK_BLKSCALEMIN")) g_blkscale_min = atof(getenv("BRISK_BLKSCALEMIN"));
         if (getenv("BRISK_BLKSCALECAP")) g_blkscale_cap = atof(getenv("BRISK_BLKSCALECAP"));
         PSOrig *Of = mode ? ps_orig_build(P) : NULL;
@@ -1310,7 +1278,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 par->tol = fmax(1e-12, par->tol * fmin(1.0, 10.0 / momaff_amplification(u->maff)));
             } else orig_release(Om, hm);
         }
-        if (getenv("BRISK_SETUPT")) printf("   [setup: block scaling %.2fs]\n", wtime() - tpre0);
     }
     /* 5.7: the matrix-free interior-point method first, on the problems it is made for: one to
      * four dense blocks of order >= 100 and a Schur complement whose factorization costs far
@@ -1334,7 +1301,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
      * the class where it failed, ISSUES 86). */
     int bnd_want = 0;
     { extern int g_img_bnd; if (par->fom_bound_maxit == 0) g_img_bnd = 0; }   /* (a new solve's first pass) */
-    if (getenv("BRISK_BOUNDSCAN")) { extern int fom_bound_count(const Problem *P, int *entries, int *repeats); int e_ = 0, r_ = 0; const int n_ = fom_bound_count(P, &e_, &r_); extern int fom_image_bounds(const Problem *P, long *mD); long mD_ = 0; const int ni_ = fom_image_bounds(P, &mD_); printf("BOUNDSCAN m %d bounds %d entries %d repeats %d image %d dualrows %ld\n", P->m, n_, e_, r_, ni_, mD_); fflush(stdout); exit(0); }   /* (test: what the rule counts) */
     if (par->fom < 0 && par->fom_bound > 0 && par->fom_bound_maxit == 0 && P->m >= 4000 && par->tol >= 0.99e-8 && !par->mfipm
         && !par->lralm && !par->dual && !par->bound_side && !par->crossover && !par->warm_X && !par->hp_kind && !par->fom_start_x
         && !par->fom_start_y && force_route < 0) {
@@ -1365,12 +1331,11 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
          * of one entry of X and a private slack; when they are at least half of at least 4,000 such rows the first-order
          * method gets the problem in that form (fom_image_bounds; the attempt below with the dual form, the elimination and no
          * trace-bound row, whose large right-hand side spoils the method's scaling: the k-means relaxation with 90 points,
-         * 100,000 iterations with it, 110 without). BRISK_IMGBND=0: off */
+         * 100,000 iterations with it, 110 without) */
         else if (s3 > 0) {
-            static int ib = -1; if (ib < 0) { const char *e = getenv("BRISK_IMGBND"); ib = !(e && atoi(e) == 0); }
             extern int fom_image_bounds(const Problem *P, long *mD);
             long mD = 0;
-            const int ni = ib && par->dualize < 0 ? fom_image_bounds(P, &mD) : 0;
+            const int ni = par->dualize < 0 ? fom_image_bounds(P, &mD) : 0;
             if (mD >= 4000 && 2.0 * ni >= (double)mD) {
                 const double ipm_s = ((double)P->m * P->m * P->m / 3.0 + 20.0 * s3) / 6e9, it_s = 2e-7 * s2 + 2e-9 * s3;
                 bnd_want = 1; { extern int g_img_bnd; g_img_bnd = 1; }
@@ -1407,7 +1372,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
             /* (18 October 2026) and each LP variable in one constraint at most, as the diagonal needs: a random
              * LP part with five constraints a column (the owner's benchmark, an SDP with 20,000 LP variables) has
              * an entry in every row but a sparse, not a diagonal, LP part, and the attempt failed (3.6 s of 7.4) */
-            char *has = calloc((size_t)P->m + 1, 1); int all = has != NULL, nlp = 0;
+            char *has = brisk_try_calloc((size_t)P->m + 1, 1); int all = has != NULL, nlp = 0;
             for (int k = 0; k < P->nblk && has && all; k++) if (P->blk[k].type == BLK_LP) {
                 nlp++;
                 char *own = calloc((size_t)P->blk[k].n + 1, 1);
@@ -1471,7 +1436,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 else { problem_free(P); *P = P0; ps_orig_free(OsQ); rref_free(Rr); }
             }
         }
-        if (getenv("BRISK_SETUPT")) printf("   [setup: sign symmetry %.2fs]\n", wtime() - tpre0);
     }
     if (par->symfile) {
         /* 4.32: exact symmetry reduction from the generators in the file (symred.c) */
@@ -1486,21 +1450,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
            * method the search got 597 s of a 900 s limit) */
           extern double g_sym_time_left; g_sym_time_left = par->timelimit > 0 ? fmax(0.0, par->timelimit - (wtime() - par->t_start)) : 0; }
         const double tsy0 = wtime();
-        {   /* 4 November 2026 (ISSUES 759): the facial reduction that follows, measured on a copy when the search is about to
-             * start with a budget of half a second or more (symred.c, g_sym_fr_div); BRISK_SYMFRDIV=0: off */
-            extern double g_sym_est_div; extern double (*g_sym_fr_div)(void);
-            /* 8 November 2026: off by default (BRISK_SYMFRDIV=1: on). With the refinement's hashes updated by their changed terms
-             * the search is cheap where the facial reduction acts (at most 0.45 s on the 52 of 508 SDP files with a face), and
-             * on all 507 files with a search the slice changed no symmetry found (34.9 -> 34.3 s for the step). Its cut is a
-             * wall-clock one (the search's clock set to the slice's 1.5 s), so a sliced search could end in another place on
-             * a loaded machine; without it the search stops on its work budget alone, the same on any machine */
-            static int sfd = -1; if (sfd < 0) { const char *e = getenv("BRISK_SYMFRDIV"); sfd = e && atoi(e) == 1; }
-            g_sym_est_div = 1.0; g_sym_fr_div = NULL;
-            if (sfd && do_fr && !strcmp(par->symfile, "auto")) { g_symfr_P = P; g_symfr_par = par; g_symfr_do = do_fr; g_sym_est_div = 0; g_sym_fr_div = symfr_ratio; }
-        }
-        u->sym = sym_reduce(P, par->symfile, par->verbose, par->symtime, par->symnodes, par->symbd, par->symmin, par->chordal != 0 ? par->chordal_minn : 1 << 30, par->chordal_density, par->symsigned);
-        { extern double (*g_sym_fr_div)(void); g_sym_fr_div = NULL; g_symfr_P = NULL; }
-        if (getenv("BRISK_SYMSCAN")) { extern double g_sym_est_div; fprintf(stderr, "symscan div %.4g sym %d sign %d time %.3f\n", g_sym_est_div, u->sym != NULL, u->sign != NULL, wtime() - tsy0); exit(0); }   /* (experiments: the step alone) */
+        u->sym = sym_reduce(P, par->symfile, par->verbose, par->symtime, par->symnodes, par->symbd, par->symmin, par->symsigned);
         if (!u->sym) { extern double g_dec_sym_t; g_dec_sym_t += wtime() - tsy0; }   /* (4 November 2026: a search that found nothing, for the advice) */
         if (!u->sym) { orig_release(u->Osym, hsy); u->Osym = NULL; }
         /* 8 November 2026: linearly dependent rows can hide a symmetry: a row that is the sum of two others belongs to no
@@ -1508,12 +1458,11 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
          * appended: no search, 2.3 s, against 0.2 s for the problem without them, reduced 3,002 -> 112 orbits). When the
          * search finds nothing, the dependent rows are removed (the factorization keeps the earlier rows of a dependent
          * set) and the search runs again. Not before the first search: a set of dependent rows can be an orbit of the
-         * problem's own symmetry, which removing one of them would break. BRISK_DEPSYM=0: as before */
-        { static int depsym = -1; if (depsym < 0) { const char *e = getenv("BRISK_DEPSYM"); depsym = !(e && atoi(e) == 0); }
-          int ident = 1;
+         * problem's own symmetry, which removing one of them would break */
+        { int ident = 1;
           if (P->orig) { if (P->morig != P->m) ident = 0; else for (int i = 0; i < P->m && ident; i++) if (P->orig[i] != i) ident = 0; }
           const int npairs = u->nfree_read;   /* (with free variables the trace bound follows, and the later removal is not made then either; counted as read) */
-          if (depsym && !u->sym && par->deprows > 0 && !strcmp(par->symfile, "auto") && ident && npairs == 0) {
+          if (!u->sym && par->deprows > 0 && !strcmp(par->symfile, "auto") && ident && npairs == 0) {
               static double dtol0 = -1; if (dtol0 < 0) dtol0 = getenv("BRISK_DEPTOL") ? atof(getenv("BRISK_DEPTOL")) : 1e-8;
               unsigned long long h0; PSOrig *O0 = orig_take(P, &h0);
               int ninc0 = 0;
@@ -1525,20 +1474,18 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                   P->morig = P->m;
                   if (par->verbose > 0) printf("   symmetry search again without the %d dependent constraints\n", nrem);
                   u->Osym = ps_orig_build(P);
-                  u->sym = sym_reduce(P, par->symfile, par->verbose, par->symtime, par->symnodes, par->symbd, par->symmin, par->chordal != 0 ? par->chordal_minn : 1 << 30, par->chordal_density, par->symsigned);
+                  u->sym = sym_reduce(P, par->symfile, par->verbose, par->symtime, par->symnodes, par->symbd, par->symmin, par->symsigned);
                   if (!u->sym) { ps_orig_free(u->Osym); u->Osym = NULL; }
               } else { orig_release(O0, h0);
                   if (ninc0 == 0) { size_t nz = 0; for (int k = 0; k < P->nblk; k++) for (int t = 0; t < P->blk[k].ncon; t++) nz += (size_t)P->blk[k].A[t].nnz;
                                     u->dep_clean_m = P->m; u->dep_clean_nnz = nz; } }
           } }
-        if (getenv("BRISK_SETUPT")) printf("   [setup: symmetry reduction %.2fs]\n", wtime() - tpre0);
         if (par->symalg) {
             /* 4.41: hidden and non-permutation symmetry: the *-algebra of each block (symalg.c) */
             unsigned long long hal; u->Oalg = orig_take(P, &hal);
             u->alg = alg_reduce(P, par->symalg, par->symalgmax, par->symmin, par->verbose, par->soc ? par->soc_minn : 0);
             if (!u->alg) { orig_release(u->Oalg, hal); u->Oalg = NULL; }
         }
-        if (getenv("BRISK_SYMONLY")) { { printf("SYMONLY m %d -> %d order %d bd %d blocks", u->Osym ? u->Osym->m : P->m, P->m, u->sym ? u->sym->order : 1, u->sym ? u->sym->bd : 0); for (int k = 0; k < P->nblk; k++) printf(" %d", P->blk[k].type == BLK_LP ? -P->blk[k].n : P->blk[k].n); printf(" time %.2f\n", wtime() - tpre0); } exit(0); }
     }
     if (par->fom < 0) {
         /* 4.31: automatic first-order engine: only when the interior-point method cannot run
@@ -1597,7 +1544,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 for (int k = 0; k < P->nblk; k++) {
                     const Block *B = &P->blk[k];
                     const size_t np = B->type == BLK_SDP ? (size_t)B->n * (B->n + 1) / 2 : (size_t)B->n;
-                    int *cnt = (int *)calloc(np ? np : 1, sizeof(int));
+                    int *cnt = (int *)brisk_try_calloc(np ? np : 1, sizeof(int));
                     if (!cnt) { pairs = 1e300; break; }
                     for (int t = 0; t < B->ncon; t++) {
                         const SpSym *S = &B->A[t];
@@ -1610,7 +1557,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                     free(cnt);
                 }
                 /* the share of constraints that fix one entry of X (one stored entry over all the blocks) */
-                int *nz1 = (int *)calloc(P->m ? P->m : 1, sizeof(int)); g_fom_single = 0;
+                int *nz1 = (int *)brisk_try_calloc(P->m ? P->m : 1, sizeof(int)); g_fom_single = 0;
                 if (nz1) {
                     for (int k = 0; k < P->nblk; k++) for (int t = 0; t < P->blk[k].ncon; t++) nz1[P->blk[k].con[t]] += P->blk[k].A[t].nnz;
                     int one = 0; for (int i = 0; i < P->m; i++) one += nz1[i] == 1;
@@ -1646,7 +1593,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 else if (use) race_want = 0;
             }
         }
-        if (use && par->chordal != 0 && !getenv("BRISK_FOMNODEFER")) {
+        if (use && par->chordal != 0) {
             /* 4.40: a large block whose aggregate pattern is very sparse (AC-OPF: density
              * ~1e-3) is a case for the chordal conversion and the sparse Schur complement,
              * which the 8 m^2 rule does not see: the decision waits until after the
@@ -1662,7 +1609,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 }
             }
         }
-        if (use && (par->dualize != 0 || par->free_elim != 0) && nsdp <= 32 && !getenv("BRISK_FOMNODEFER")) {
+        if (use && (par->dualize != 0 || par->free_elim != 0) && nsdp <= 32) {
             /* 4.39 (ISSUES 22): the rows the dual form or the free elimination would leave (their
              * own rules, dualize.c / freeelim.c); when those fit, the decision waits until after
              * them, and the pipeline restarts with the first-order engine if they did not */
@@ -1704,13 +1651,11 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         /* (11 November 2026: not automatically when the problem as given goes to the first-order method with its bounds on
          * single entries of X (the rule below: at least half the rows such bounds, m >= 4000): the dual form makes those
          * rows cone entries and the bounds are lost; JuMP's X .>= 0 on a PSD matrix in the kernel form, k-means n = 90:
-         * 3.3 s by the interior-point method on the dual form against 0.1 s with the bounds. BRISK_DUALBND=0: as before) */
-        static int dbnd = -1; if (dbnd < 0) { const char *e = getenv("BRISK_DUALBND"); dbnd = !(e && atoi(e) == 0); }
-        const int bnd_route = dbnd && par->dualize < 0 && par->fom_bound_maxit > 0;   /* (the rule below has chosen the route: its cap is set) */
+         * 3.3 s by the interior-point method on the dual form against 0.1 s with the bounds) */
+        const int bnd_route = par->dualize < 0 && par->fom_bound_maxit > 0;   /* (the rule below has chosen the route: its cap is set) */
         if (bnd_route && par->verbose > 0) printf("presolve: dual form not considered: the bounds on single entries of X go to the first-order method\n");
         u->dual = bnd_route ? NULL : dualize_apply(P, par->dualize < 0, par->verbose >= 0 ? par->verbose : 0, &Of);
         if (u->dual) u->Odual = Of; else if (Of) ps_orig_free(Of);
-        if (getenv("BRISK_SETUPT")) printf("   [setup: dual form %.2fs]\n", wtime() - tpre0);
     }
     { unsigned long long hO; u->O = orig_take(P, &hO); }
     orig_spare_drop();
@@ -1737,7 +1682,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
               if (est <= 1.0) F = free_eliminate(P, par->verbose >= 0 ? par->verbose : 0, par->free_elim_fill, 0);
               free_elim_force_tol(0);
           } }
-        if (getenv("BRISK_SETUPT")) printf("   [setup: free elimination done at %.2fs]\n", wtime() - tpre0);
         if (F) { u->fe = F; u->Ofile = u->O; u->O = ps_orig_build(P); }
     }
     if (dual0_b) {
@@ -1795,25 +1739,21 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         if (par->verbose >= 0) printf("presolve: trace bound sum tr(X) + s = %.3g added (row %d)\n", u->tbR, P->m);
     }
     P->ps = ps_new(P);
-    if (getenv("BRISK_SETUPT")) printf("   [setup: orig copy + free elimination %.2fs]\n", wtime() - tpre0);
     if (par->deprows > 0 && !(u->tbR > 0) && !u->Odep0) {
         /* 20 October 2026: linearly dependent equality constraints (presolve.c), before the facial reduction (which
          * would otherwise find their consequences, with duals it cannot always recover) */
         static double dtol = -1; if (dtol < 0) dtol = getenv("BRISK_DEPTOL") ? atof(getenv("BRISK_DEPTOL")) : 1e-8;
         int ninc = 0;
-        const int m0 = P->m; const double tdep = wtime();
         /* 9 November 2026: the same constraints, already found independent by the test before the second symmetry search at
          * the same tolerance, are not tested again (the outside tester's dependent_measurements, SDP, 480 dense constraints
          * of rank one that are nearly dependent: each test about 4 s of a 10 s presolve). Same constraints: the same count
-         * and the same number of entries (every reduction in between changes one of them). BRISK_DEPAGAIN=1: tested again */
+         * and the same number of entries (every reduction in between changes one of them) */
         size_t nzd = 0; for (int k = 0; k < P->nblk; k++) for (int t = 0; t < P->blk[k].ncon; t++) nzd += (size_t)P->blk[k].A[t].nnz;
-        if (u->dep_clean_m == P->m && u->dep_clean_nnz == nzd && P->m > 0 && !getenv("BRISK_DEPAGAIN")) {
+        if (u->dep_clean_m == P->m && u->dep_clean_nnz == nzd && P->m > 0) {
             u->dep_removed = 0;
             if (par->verbose >= 2) printf("presolve: no dependent constraints (the same constraints were found independent before the second symmetry search)\n");
         } else
         u->dep_removed = remove_dependent_rows(P, par->verbose, dtol, &ninc);
-        if (getenv("BRISK_DEPSCAN")) { printf("depscan m %d removed %d inconsistent %d time %.3f presolve %.2f\n", m0, u->dep_removed, ninc, wtime() - tdep, wtime() - tpre0); fflush(stdout); exit(0); }   /* (experiments: the check alone) */
-        if (getenv("BRISK_SETUPT")) printf("   [setup: dependent constraints done at %.2fs]\n", wtime() - tpre0);
     }
     unsigned char *pre_fr = NULL;   /* (7 November 2026: the rows of O present before the facial reduction) */
     if (do_fr) {
@@ -1823,7 +1763,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) c0 += 10.0 * (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
         /* 4.30: restored if the reduction is rejected; 5.18: not copied when nothing can be reduced */
         extern int fr_has_candidate(const Problem *P);
-        const int frc = getenv("BRISK_FRCLONE") ? 1 : fr_has_candidate(P);
+        const int frc = fr_has_candidate(P);
         const double tfr0 = wtime();   /* (4 November 2026: a reduction made and then undone is a decision's cost, for the advice) */
         Problem Pc; if (frc) problem_clone(P, &Pc);
         /* 23 October 2026: the faces a lifted relaxation's linear constraints expose (presolve.c), after the clone: a
@@ -1831,10 +1771,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         const int nlf = lifted_faces(P, par->verbose);
         /* 3 November 2026 (ISSUES 745): the faces fixed by small index sets (their dependent constraints are removed on
          * the face itself, by the facial reduction) */
-        {   const int ncf = clique_faces(P, par->verbose);
-            if (getenv("BRISK_CFSCAN")) { extern int g_cf_vectors, g_cf_sets; printf("cfscan m %d faces %d vectors %d sets %d\n", P->m, ncf, g_cf_vectors, g_cf_sets); fflush(stdout); exit(0); }   /* (experiments: the detection alone) */
-        }
-        if (getenv("BRISK_LFSCAN")) { extern double g_lf_time; printf("lfscan m %d faces %d time %.4f\n", P->m, nlf, g_lf_time); fflush(stdout); exit(0); }   /* (experiments: the detection alone) */
+        clique_faces(P, par->verbose);
         if (par->lp_face != 0) {   /* (9 November 2026, -lpface <levels>: a diagnosis, the problem unchanged; by default only where the free
                                     * elimination was refused with an estimate a face could bring below 1, at most the facial
                                     * reduction's gain threshold; -lpfaceall 1: wherever free variables are left as split pairs) */
@@ -1868,6 +1805,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         if (frc && do_fr == 1 && fr_deep_numeric(P) && P->ps->nrec > 0 && c0 < par->fr_gain * c1) {
             if (par->verbose >= 0)
                 printf("presolve: facial reduction of depth %d saves only %.1fx per iteration; solving without it\n", P->fr_depth, c0 / c1);
+            { extern int g_fr_undone_depth; extern double g_fr_undone_gain; g_fr_undone_depth = P->fr_depth; g_fr_undone_gain = c0 / c1; }
             { extern double g_dec_fr_t; g_dec_fr_t += wtime() - tfr0; }
             ps_free(P->ps);
             problem_free(P);
@@ -1876,11 +1814,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         } else if (frc) problem_free(&Pc);
     }
     u->fr_removed = P->ps->nrec;
-    {   /* 8 November 2026 (experiments: the order of the facial reduction and the symmetry search): the problem after the
-         * facial reduction written in SDPA form, and the run stops */
-        const char *wf = getenv("BRISK_WRITEFR");
-        if (wf) { const int rcw = write_sdpa(P, wf); printf("WRITEFR %s: %s (m %d, %d blocks, %d facial reduction records)\n", wf, rcw ? "failed" : "written", P->m, P->nblk, P->ps->nrec); fflush(stdout); exit(rcw ? 1 : 0); }
-    }
     u->fr_faces = 0; for (int r = 0; r < P->ps->nrec; r++) if (P->ps->rec[r].con <= -2) u->fr_faces++;
     free(u->undet); u->undet = NULL; u->nundet = 0;
     if (pre_fr && P->ps->nrec > 0) {
@@ -1902,13 +1835,12 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         if (!u->nundet) { free(u->undet); u->undet = NULL; }
     }
     free(pre_fr);
-    if (getenv("BRISK_SETUPT")) printf("   [setup: facial reduction done at %.2fs]\n", wtime() - tpre0);
     if (par->chordal != 0) {
         int nc = chordal_convert(P, par, par->verbose ? 1 : 0);
         if (nc && P->ps->mom) {
             /* the moment form has the original y as free pairs: embedding, pairs native
              * (augmented Lagrangian on the sparse Schur complement) */
-            if (!getenv("BRISK_MOM_NOHSD")) par->hsd = 1;
+            par->hsd = 1;
             /* NT: on the moment form HKM stalled more often (case300: 1e-6 against 3e-8) */
             /* (with the inequality multipliers eliminated, HKM is faster and as accurate:
              * case240/300/500/793 1.2-1.4x) */
@@ -1919,18 +1851,16 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
             if (par->verbose >= 0)
                 printf("chordal decomposition: %d block(s) split into cliques, m = %d\n", nc, P->m);
         }
-        if (getenv("BRISK_CLIQUEHASH")) { printf("CLIQUEHASH m %d blocks %d split %d presolve %.3f\n", P->m, P->nblk, nc, wtime() - tpre0); fflush(stdout); exit(0); }   /* (experiments: the conversion alone) */
     }
-    {   /* 5.12 (BRISK_MOMRULE=0: off) a moment relaxation as given: its largest block a moment
+    {   /* 5.12 a moment relaxation as given: its largest block a moment
          * matrix (every entry in exactly one constraint matrix, the entry (b, c) in the constraint
          * of the monomial b + c), at least one more block (a localizing matrix), and no LP part,
          * dual form, free variables, trace bound, chordal conversion or symmetry reduction (the
          * kernel and image forms of SOS programs go through those): the NT direction in the
          * embedding and the centred start 0.3 I, I (IMPLEMENTATION Section 13; a user's 72
          * relaxations 602 -> 514 iterations, 1151 -> 1054 s; no OPTIMAL lost under perturbations) */
-        static int momrule = -1; if (momrule < 0) { const char *e = getenv("BRISK_MOMRULE"); momrule = e ? atoi(e) : 1; }
         int has_lp = 0; for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_LP) has_lp = 1;
-        if (momrule && par->hsd_dir < 0 && par->init == 1 && !u->dual && !u->fe && u->tbR == 0 && !P->ps->chordal && !has_lp
+        if (par->hsd_dir < 0 && par->init == 1 && !u->dual && !u->fe && u->tbR == 0 && !P->ps->chordal && !has_lp
             && !u->sym && !u->sign && !u->alg) {
             int found = 0, nsdp = 0, nmax = 0;
             for (int k = 0; k < P->nblk; k++) if (P->blk[k].type == BLK_SDP) { nsdp++; if (P->blk[k].n > nmax) nmax = P->blk[k].n; }
@@ -1962,7 +1892,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
                 par->hsd_dir = 1; par->init = 3;
                 /* and no matrix-free attempt first: on these its CG steps grow from the first
                  * iterations (a user's 72: it ran on 9 and failed on all, 1-6 s each) */
-                if (!getenv("BRISK_MOMMF")) mf_want = 0;
+                mf_want = 0;
                 if (par->verbose >= 0) printf("moment relaxation: NT direction and the centred start\n");
             }
         }
@@ -1971,8 +1901,8 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
      * problem the same one (their dual values are 0), so it does not count as a change of the problem below; the
      * attempt's cost model and caps, computed with the rows as read, are computed again on the rows that remain. An SOS
      * polynomial SDP with 2,529 of its 15,178 rows repeated lost the attempt (P->m no longer the m of the decision) and
-     * took the factored embedding: 15.3 s against 5.1 s for the problem written without them. BRISK_MFDEP=0: as before */
-    const int mf_dep_ok = u->dep_removed + u->dep0_removed > 0 && P->m + u->dep_removed + u->dep0_removed == mf_m0 && !(getenv("BRISK_MFDEP") && atoi(getenv("BRISK_MFDEP")) == 0);
+     * took the factored embedding: 15.3 s against 5.1 s for the problem written without them */
+    const int mf_dep_ok = u->dep_removed + u->dep0_removed > 0 && P->m + u->dep_removed + u->dep0_removed == mf_m0;
     if (mf_want && mf_dep_ok) {
         double s3 = 0, nz = 0;
         for (int k = 0; k < P->nblk; k++) { if (P->blk[k].type == BLK_SDP) s3 += (double)P->blk[k].n * P->blk[k].n * P->blk[k].n;
@@ -1985,7 +1915,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         if (mf_cgcap < 100) mf_cgcap = 100;
         if (mf_cgcap > 3000) mf_cgcap = 3000;
     }
-    if (getenv("BRISK_MFTRYDRY")) { extern int g_sym_cap_bound; printf("MFTRY want %d chordal %d dual %d sym %d m %d->%d search cut %d\n", mf_want, P->ps->chordal, u->dual != NULL, u->sym || u->sign || u->alg, mf_m0, P->m, g_sym_cap_bound); exit(0); }
     if (mf_want && !P->ps->chordal && !u->dual && !u->sym && !u->sign && !u->alg && (P->m == mf_m0 || mf_dep_ok) && P->nblk == mf_nb0) {
         if (par->verbose >= 0) printf("matrix-free interior-point method first: m = %d and few dense blocks (-mftry 0 turns this off)\n", P->m);
         par->mf_try_budget = mf_budget;
@@ -2021,7 +1950,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         } else race_est = est2;
     }
     if (race_want == 3 && !P->ps->chordal && !u->dual) {
-        if (getenv("BRISK_FOMPROBE")) { printf("fom-probe: first, the interior-point method's estimated work %.3e\n", race_est); fflush(stdout); exit(0); }   /* (test: the route only) */
         par->fom_handover = 1; par->fom_handover_ipm = race_est;
         if (par->verbose >= 0) printf("first-order engine first: the interior-point method's estimated work %.2e operations; the engine hands over when its projected work exceeds it (-fomfirst 0 turns this off)\n", race_est);
         return 6;
@@ -2068,7 +1996,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         }
         exit(0);
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: conversion done at %.2fs]\n", wtime() - tpre0);
     problem_prepare(P, par);
     u->tpre = wtime() - tpre0;
     if (g_log_brief && !g_pre_logged && par->verbose > 0) {   /* (ISSUES 725: the problem and the presolve before the iterations, once a run) */
@@ -2091,7 +2018,6 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         if (w) printf("%s%s\n", applied ? "          " : "Presolve: ", nf);
         g_log_user--;
     }
-    if (getenv("BRISK_SETUPT")) printf("   [setup: problem_prepare done at %.2fs]\n", u->tpre);
     long nroute[8] = { 0, 0, 0, 0, 0, 0, 0, 0 }, nweyl = 0;
     int maxn = 0, nsdp = 0, nlp = 0, nlr = 0, ndict = 0, dq = 0, dstr = 0, ncls = 0;
     long lrR = 0, ncK = 0, ncC = 0;
@@ -2238,7 +2164,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         /* 4.34: the matrix-free interior-point method (mfipm.c); its result is what the run
          * returns, measured on the file data */
         const int ntb = brisk_threads_busy(par->verbose); brisk_log_threads(par->verbose);   /* 4.42: only the free cores (solver.c) */
-        if (par->mf_trial && !getenv("BRISK_MFTRYNOWARM")) {
+        if (par->mf_trial) {
             /* 5.7: the automatic first attempt: if it does not end OPTIMAL but came below a
              * merit of 1e-3, the standard method starts from that iterate (the hybrid's
              * hand-off; tru13: 9 factorizations instead of 30) */
@@ -2340,11 +2266,9 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
     u->yo = calloc(u->O->m + 1, sizeof(double));
     PSResult *pr = &u->pr;
     free(u->xc_o); u->xc_o = u->xc_p ? malloc(sizeof(int) * (u->O->nblk + 1)) : NULL;
-    postsolve_set_time_left(ps_time_left(par)); postsolve_set_tol(par->tol);
-    { extern void brisk_memtrace(const char *); brisk_memtrace("postsolve start"); }
+    postsolve_set_time_left(ps_time_left(par)); postsolve_set_tol(res_tol(R, par->tol));
     ps_rebuild_for(u, par);
     postsolve(P, u->O, u->X, u->y, &u->Xo, u->yo, pr, par->verbose, u->xc_p, u->xc_o);
-    { extern void brisk_memtrace(const char *); brisk_memtrace("postsolve end"); }
     if (u->xc_o) { int any = 0; for (int o = 0; o < u->O->nblk; o++) any |= u->xc_o[o] >= 0; if (!any) { free(u->xc_o); u->xc_o = NULL; } }
     int status = R->status;
     double acc = 0;
@@ -2353,7 +2277,7 @@ static int run_pipeline_core(const char *fname, Params *par, int do_fr, int forc
         acc = brisk_acc_err(pr->err);
         /* the status reflects the returned point as measured on the original data */
         if (status == ST_OPTIMAL || status == ST_REDUCED || status == ST_MAXIT || status == ST_NUMERIC || status == ST_TIME) {
-            if (acc <= par->tol) status = ST_OPTIMAL;
+            if (acc <= res_tol(R, par->tol)) status = ST_OPTIMAL;
             else if (acc <= par->red_acc) status = ST_REDUCED;
             else if (status == ST_OPTIMAL || status == ST_REDUCED) status = ST_NUMERIC;
         }
@@ -2698,13 +2622,25 @@ static void freeelim_hint(int status) {
     printf("The presolve eliminated the %d free variables by substitution. To keep them%s:\n"
            "  %s   keeps the free variables (may end more accurately)\n", g_fe_band, syn_head(), k);
 }
+/* 26 November 2026 (the owner): a solve that misses the tolerance after the depth rule undid a facial reduction names -fr,
+ * which keeps it (roa_acrobot_d6_K, SDP: depth 6, 3.2x per iteration against -frgain 4; reduced accuracy in about 4 s by
+ * default, OPTIMAL in 1.3 s with -fr, the duals it cannot rebuild returned as NaN) */
+int g_fr_undone_depth = 0; double g_fr_undone_gain = 0;
+static int frdepth_hint(int status) {
+    if (!g_fr_undone_depth || (status != ST_REDUCED && status != ST_NUMERIC)) return 0;
+    printf("The presolve undid a facial reduction of depth %d (it saves only %.1fx per iteration). To keep it%s:\n"
+           "  %s   keeps it (the duals it cannot rebuild are then NaN)\n",
+           g_fr_undone_depth, g_fr_undone_gain, syn_head(), syn_kv("fr", NULL, 0));
+    return 1;
+}
+static int g_fr_hinted = 0;   /* (the -fr line printed: the line that names -nofr for the same reduction's time is left out) */
 static void decision_hint(void) {
     extern double g_t_all_note, g_dec_sym_t, g_dec_fr_t;
     const double t = g_t_all_note;
     if (!(t > 0)) return;
     const char *ks = syn_kv("sym", "none", 1), *kf = syn_kv("nofr", NULL, 0);
     /* (5 % of the run, and at least 0.1 s: a search of milliseconds on a tiny problem is not worth an option) */
-    const int ws = g_dec_sym_t > 0.05 * t && g_dec_sym_t >= 0.1, wf = g_dec_fr_t > 0.05 * t && g_dec_fr_t >= 0.1;
+    const int ws = g_dec_sym_t > 0.05 * t && g_dec_sym_t >= 0.1, wf = !g_fr_hinted && g_dec_fr_t > 0.05 * t && g_dec_fr_t >= 0.1;
     if (!ws && !wf) return;
     const int w = (int)((ws && wf) ? (strlen(ks) > strlen(kf) ? strlen(ks) : strlen(kf)) : ws ? strlen(ks) : strlen(kf));
     printf("The presolve spent %.1f s (%.0f %% of the time) on decisions that led to nothing. To skip them%s:\n",
@@ -2810,9 +2746,7 @@ static int fr_duals_lost(const Run *u, const Params *par, int do_fr, double *acc
      * which returns the rebuilt entries as they are */
     /* (10 November 2026, the evening: off by default, the owner: "I want mittleman to return no nans"; a rebuild a little above
      * the tolerance is returned as it is at reduced accuracy, as in 1.6.5: taha1b 2.1e-8, pglib_opf_case1888_rte 1.1e-8, SDP.
-     * BRISK_FRSTRICT=1: on) */
-    static int strict = -1; if (strict < 0) { const char *e = getenv("BRISK_FRSTRICT"); strict = e && atoi(e) != 0; }
-    if (strict && !lost && cand && par->fr_dual != 2 && el > par->tol && el >= 0.5 * u->acc && face <= par->tol) lost = 1;
+     * the rule removed in the code audit of 18 November 2026) */
     if (acc_apart) *acc_apart = !lost ? u->acc : face;
     return lost;
 }
@@ -2970,7 +2904,7 @@ static int fr_tonly_phase(Run *u, const Params *par, int force_route, double *t_
                 memcpy(u->yo, y2, sizeof(double) * (size_t)m);
                 pr.recovered = u->pr.recovered; pr.unrecovered = u->pr.unrecovered; pr.fr_corrected = u->pr.fr_corrected; pr.t = u->pr.t;
                 u->pr = pr; u->acc = acc;
-                u->status = acc <= par->tol ? ST_OPTIMAL : ST_REDUCED;
+                u->status = acc <= res_tol(&u->R, par->tol) ? ST_OPTIMAL : ST_REDUCED;
                 kept = 1;
                 if (par->verbose >= 0) printf("  kept: DIMACS error %.1e on the problem as read (%.2f s)\n", acc, *t_used);
             } else if (par->verbose >= 0) printf("  not kept: DIMACS error %.1e on the problem as read (%.2f s)\n", acc, *t_used);
@@ -3038,7 +2972,7 @@ static int fr_dual_phase(Run *u, const Params *par, int force_route, double *t_u
             memcpy(u->yo, second.yo, sizeof(double) * (size_t)m);
             pr.recovered = u->pr.recovered; pr.unrecovered = u->pr.unrecovered; pr.fr_corrected = u->pr.fr_corrected; pr.t = u->pr.t;
             u->pr = pr; u->acc = acc;
-            u->status = acc <= par->tol ? ST_OPTIMAL : acc <= par->red_acc ? ST_REDUCED : ST_NUMERIC;
+            u->status = acc <= res_tol(&u->R, par->tol) ? ST_OPTIMAL : acc <= par->red_acc ? ST_REDUCED : ST_NUMERIC;
             kept = 1;
             if (par->verbose >= 0) printf("  the dual of the second solve is kept: DIMACS error %.1e on the problem as read\n", acc);
         } else if (par->verbose >= 0) printf("  the second solve's dual is not better (DIMACS error %.1e); the first solve is returned\n", acc);
@@ -3242,7 +3176,7 @@ void brisk_log_summary(const char *problem, const char *solve, double t, const c
  * (the low-rank method, or the dictionary of their factors' columns); returns the number of such blocks */
 static int lowrank_used(const Problem *PP, long *ncl, long *rtot) {
     int nbl = 0; *ncl = 0; *rtot = 0;
-    char *seen = calloc((size_t)PP->m + 1, 1);   /* (a constraint counted once, however many blocks it touches) */
+    char *seen = brisk_try_calloc((size_t)PP->m + 1, 1);   /* (a constraint counted once, however many blocks it touches) */
     for (int k = 0; k < PP->nblk; k++) {
         const Block *B = &PP->blk[k];
         if (B->lowrank) { nbl++; *rtot += B->lrR; for (int t = 0; t < B->ncon; t++) if (seen && !seen[B->con[t]]) { seen[B->con[t]] = 1; (*ncl)++; } }
@@ -3314,7 +3248,8 @@ void brisk_fmt_bound7(char *buf, size_t sz, double v, int dir) { brisk_fmt_bound
  * when the dropped digits are not all zero and the direction asks for a larger magnitude */
 void brisk_fmt_bound(char *buf, size_t sz, double v, int dir, int nd) {
     if (!isfinite(v)) { snprintf(buf, sz, "%g", v); return; }
-    if (nd < 2) nd = 2; if (nd > 15) nd = 15;
+    if (nd < 2) nd = 2;
+    if (nd > 15) nd = 15;
     char w[96]; snprintf(w, sizeof w, "%.60e", fabs(v));
     const int neg = v < 0;
     long long m = w[0] - '0'; int k = 1;
@@ -3459,6 +3394,7 @@ static void print_summary_lines(const Run *u, const Params *par, const PSOrig *O
         printf("The facial reduction removed constraints before the verdict. To solve without it%s:\n  %s   solves without the facial reduction\n", syn_head(), syn_kv("nofr", NULL, 0));
     blkscale_hint(status);
     freeelim_hint(status);
+    g_fr_hinted = frdepth_hint(status);
     decision_hint();
     if (g_fr_dual_face) {
         /* 7 November 2026 (the owner): the duals the problem left by the facial reduction does not determine are NaN; the
@@ -3696,18 +3632,24 @@ static int g_hp_inner = 0;   /* 5.0: this run is the double solve inside a high-
 #include <fcntl.h>
 static int hp_discard(const char *s, int is_err) { (void)s; (void)is_err; return 0; }
 /* the output of the inner double solve is dropped: the print hook (library) and stdout itself */
+/* (8 December 2026, ISSUES 978) the muting under way, put back by abort_reset when the solve that began it is ended by an
+ * abort: the host process's standard output was left on /dev/null and its print hook dropped */
+static int g_hp_mute_on = 0, g_hp_mute_fd = -1, g_hp_mute_depth = 0; static int (*g_hp_mute_hook)(const char *, int) = NULL;
+static int g_hp_xacc = 0;     /* (the outer run's acceptance of cone vectors, put back with it) */
 static int hp_mute_begin(int (**hook)(const char *, int)) {
     fflush(stdout);
     *hook = brisk_print_hook;
     if (brisk_print_hook) brisk_print_hook = hp_discard;
     const int fd = dup(1), nul = open("/dev/null", O_WRONLY);
     if (nul >= 0) { dup2(nul, 1); close(nul); }
+    g_hp_mute_on = 1; g_hp_mute_fd = fd; g_hp_mute_hook = *hook; g_hp_mute_depth = g_caller_depth;
     return fd;
 }
 static void hp_mute_end(int fd, int (*hook)(const char *, int)) {
     fflush(stdout);
     if (fd >= 0) { dup2(fd, 1); close(fd); }
     brisk_print_hook = hook;
+    g_hp_mute_on = 0;
 }
 /* 23 October 2026: a silent double solve of a problem given in memory by the default pipeline, as the one that warms
  * the high-precision solver; for the ray problems of its certificate check (hpsolve.c, ISSUES 256). Returns the status */
@@ -3721,7 +3663,7 @@ int brisk_double_solve_data(const BriskData *d, BriskResult *res) {
     g_brisk_result = res; g_brisk_data = d; g_hp_inner = 1;
     /* (26 October 2026: the caller reads X as matrices: no cone vectors from the inner solve, and the outer run's record
      * of them, g_xcone_res, left as it was; see the warm start below) */
-    const int xacc = g_xcone_accept; int *xres = g_xcone_res; g_xcone_accept = 0; g_xcone_res = NULL;
+    const int xacc = g_xcone_accept; int *xres = g_xcone_res; g_xcone_accept = 0; g_xcone_res = NULL; g_hp_xacc = xacc;
     int (*hook)(const char *, int) = NULL;
     const int fd = hp_mute_begin(&hook);
     brisk_main(4, av);
@@ -3733,11 +3675,23 @@ int brisk_double_solve_data(const BriskData *d, BriskResult *res) {
 
 /* ---- problems in SeDuMi format (sedumi.c) ------------------------------------------------ */
 #include <pthread.h>
+
+/* (8 December 2026, the outside audit, ISSUES 978) One solve at a time in a process. The solver keeps process-wide state
+ * (options, caches, the print hook, the jump point of an abort, the BLAS library's thread setting), so every library entry
+ * point that runs solver code or reads that state holds this lock (capi.c, hpsolve.c's accessors, the MATLAB gateway): a
+ * second caller waits until the first returns. Recursive (an entry point may call another), by a depth count of the
+ * calling thread; uncontended it costs one atomic operation a call. Not held by the result accessors (they read the result
+ * object) nor by the interrupt calls (they must reach a running solve). */
+static pthread_mutex_t g_api_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int g_api_depth;
+void brisk_api_lock(void) { if (g_api_depth++ == 0) pthread_mutex_lock(&g_api_mu); }
+void brisk_api_unlock(void) { if (--g_api_depth == 0) pthread_mutex_unlock(&g_api_mu); }
 #include "sedumi.h"
 extern _Thread_local volatile int *socp_stop_call;     /* (socp.h: the SOCP solver's second stop flag, the calling thread's) */
 #include "lpio.h"
 #include "lpsolve.h"
 #include "simplex.h"
+#include "netsimplex.h"
 #include "simplex_pre.h"
 #include "qp.h"
 /* the semidefinite solver on the SDPA form of a SeDuMi problem, by a direct call of the command
@@ -3776,6 +3730,8 @@ static void cone_preamble(const SedumiProb *P);
 static int log_brief_wanted(int argc, char **argv);
 extern int g_cone_brief;   /* (sedumi.c) */
 static void cone_problem_line(const SedumiProb *P);
+typedef struct { const SedumiProb *P; int argc; char **argv; SedumiRes *R; } SedumiCall;
+static int sedumi_call_fn(void *a) { SedumiCall *c = a; return sedumi_solve(c->P, c->argc, c->argv, c->R, sedumi_lib_sdp); }
 int brisk_run_sedumi(const SedumiProb *P, int argc, char **argv, SedumiRes *R) {
     char **av = caller_enter(&argc, argv, "c");
     if (av) argv = av;
@@ -3787,7 +3743,13 @@ int brisk_run_sedumi(const SedumiProb *P, int argc, char **argv, SedumiRes *R) {
     const int brief = !quiet0 && P->ns == 0 && g_caller_depth == 1 && log_brief_wanted(argc, argv);   /* (2 November 2026) */
     if (brief) { cone_lpm0 = args_lpm0(argc, argv); cone_preamble(P); }
     const int cb0 = g_cone_brief; g_cone_brief = brief;
-    const int rc = sedumi_solve(P, argc, argv, R, sedumi_lib_sdp);
+    /* (8 December 2026, ISSUES 978) under a jump point of its own: an abort inside returned through no jump point and
+     * ended the host process; after one the result is empty (8 December 2026: and what the aborted solve allocated is freed,
+     * brisk_guarded) */
+    memset(R, 0, sizeof *R); R->status = -1;
+    SedumiCall call = { P, argc, argv, R }; int aborted = 0;
+    const int rc = brisk_guarded(sedumi_call_fn, &call, &aborted, 1);
+    if (aborted) { memset(R, 0, sizeof *R); R->status = -1; }
     g_cone_brief = cb0;
     /* 5.10: the SOCP solver's summary also for a problem given in memory (the command line printed
      * it for a file only), so that the interfaces' logs end like the semidefinite solver's */
@@ -3860,14 +3822,15 @@ static void cone_summary(const SedumiProb *P, const SedumiRes *R) {
     char d[256]; cone_desc(d, sizeof d, P);
     printf("------------------------------------------------------------------------------------------\n");
     printf("Summary\n  Problem as read:   %s\n", d);
-    int np = 0; for (int i = 0; i < g_nnotes; i++) if (!strncmp(g_notes[i], "presolve: ", 10)) { printf("  %s%s\n", np ? "                   " : "Preprocessing:     ", g_notes[i] + 10); np++; }
+    int np = 0; for (int i = 0; i < g_nnotes; i++) if (!strncmp(g_notes[i], "presolve: ", 10) && !(g_log_wrap && g_note_diag[i])) { printf("  %s%s\n", np ? "                   " : "Preprocessing:     ", g_notes[i] + 10); np++; }
     if (!np) printf("  Preprocessing:     none applied\n");
-    if (R->lpm == 1) printf("  Solve:             LP interior-point method (normal equations, Mehrotra predictor-corrector), %d iterations\n", R->iters);
+    if (R->lpm == 1 && R->lpm_how[0]) printf("  Solve:             %s\n", R->lpm_how);
+    else if (R->lpm == 1) printf("  Solve:             LP interior-point method (normal equations, Mehrotra predictor-corrector), %d iterations\n", R->iters);
     else if (R->lpm == 2) {
-        printf("  Solve 1:           LP interior-point method, stopped without an optimal point (%.2f s)\n", R->lpm_time);
+        printf("  Solve 1:           %s, stopped without an optimal point (%.2f s)\n", R->lpm_how[0] ? R->lpm_how : "LP interior-point method", R->lpm_time);
         printf("  Solve 2:           SOCP solver (homogeneous self-dual model), %d iterations (%.2f s)\n", R->iters, R->time - R->lpm_time);
     } else printf("  Solve:             SOCP solver (homogeneous self-dual model), %d iterations\n", R->iters);
-    for (int i = 0; i < g_nnotes; i++) if (strncmp(g_notes[i], "presolve: ", 10)) printf("                     %s\n", g_notes[i]);
+    for (int i = 0; i < g_nnotes; i++) if (strncmp(g_notes[i], "presolve: ", 10) && !(g_log_wrap && g_note_diag[i])) printf("                     %s\n", g_notes[i]);
     if (R->status == 6) printf("                     stopped by the time limit\n"); else if (R->status == 3) printf("                     stopped at the iteration limit\n");
     /* (23 October 2026) the total time of the run, reading included (2013_firL1, SOCP: 11.7 s of reading were not counted) */
     if (g_cone_tread > 0) printf("  Time:              %.2f s (reading the file %.2f s, the solve %.2f s)\n", g_cone_tread + R->time, g_cone_tread, R->time);
@@ -3886,16 +3849,15 @@ static void cone_summary(const SedumiProb *P, const SedumiRes *R) {
     } else {
         printf("  DIMACS errors:     pinf %.1e, x in K %.1e, dinf %.1e, z in K* %.1e, gap %.1e, compl %.1e\n", R->err[0], R->err[1], R->err[2], R->err[3], R->err[4], R->err[5]);
         brisk_out_summary_line();
-        /* (11 November 2026, the SOCP developer) a result taken on a face of the feasible set (the problem has no strictly feasible point and no
-         * optimal multipliers): the errors above are measured on the problem as given, where the dual can only approach its optimum; the
+        /* (11 November 2026, the SOCP developer) a result taken on a face of the feasible set (the problem has no strictly feasible point): the errors above are measured on the problem as given, including the reconstructed dual point; the
          * closing line gives the measure the result was accepted on */
         { extern double socp_face_err(void); const double fe = socp_face_err();
-          if (fe >= 0 && R->status == 0) printf("Solved to error %.1e on a face of the feasible set (no strictly feasible point: the gap and complementarity above are measured on the problem as given, which has no optimal multipliers)\n", fe);
+          if (fe >= 0 && R->status == 0) printf("Solved to error %.1e on a face of the feasible set (no strictly feasible point: the errors above are for the point returned on the original problem)\n", fe);
           else printf("Solved to DIMACS error %.1e\n", e); }
     }
     /* (3 November 2026) after the LP method's attempt, how to go to the SOCP solver at once (the owner's rule: the advice
      * says how to avoid a re-solve) */
-    /* (11 November 2026, the owner: the facial reduction is off by default; a failed solve whose last iterate shows that the problem has
+    /* (11 November 2026, the owner: the facial reduction is off by default (on, -socpfr 2, from 23 November 2026: the advice then shows only with -socpfr 0); a failed solve whose last iterate shows that the problem has
      * no strictly feasible point says so, what the face is, and how to solve on it) */
     { extern long socp_face_advice(long *nkz, long *nkr); long nkz = 0, nkr = 0; const long nlz = socp_face_advice(&nkz, &nkr);
       if (nlz >= 0 && R->status != 0) {
@@ -3904,7 +3866,7 @@ static void cone_summary(const SedumiProb *P, const SedumiRes *R) {
           if (nkz) o_ += snprintf(wh + o_, sizeof wh - o_, "%ld cone%s %s zero, ", nkz, nkz == 1 ? "" : "s", nkz == 1 ? "is" : "are");
           if (nkr) o_ += snprintf(wh + o_, sizeof wh - o_, "%ld cone%s on one ray of %s boundary, ", nkr, nkr == 1 ? " lies" : "s lie", nkr == 1 ? "its" : "their");
           if (o_ >= 2) wh[o_ - 2] = 0;
-          printf("No strictly feasible point. In every feasible point %s, so the optimum lies on a face of the feasible set, which an interior-point method approaches only from inside, and the problem as given has no optimal multipliers.\n"
+          printf("No strictly feasible point. In every feasible point %s, so the optimum lies on a face of the feasible set, which an interior-point method approaches only from inside, and dual attainment on the original problem requires a separate check.\n"
                  "To solve it on that face (facial reduction)%s:\n  %s   the face solved again and its result returned\n", wh, syn_head(), syn_kv("socpfr", "1", 0));
       }
       else if (R->lpm == 2) printf("To solve it by the SOCP solver at once%s:\n  %s   the SOCP solver directly\n", syn_head(), syn_kv("lpmethod", "0", 0));
@@ -3964,6 +3926,8 @@ static int brisk_main_sedumi(int argc, char **argv, int ifile) {
             for (int i = 0; i < 6; i++) res->err[i + 1] = R.err[i];
             res->y = R.y; R.y = NULL;
             res->sn = P.n; res->have_x = P.ns == 0 || R.have_x; res->sx = R.x; R.x = NULL; res->sz = R.z; R.z = NULL;
+            /* (8 December 2026, ISSUES 978) what the arrays hold, a certificate checked on the file's data (z then -A'y) */
+            sedumi_kinds(&P, res->status, res->have_x, res->sx, res->y, res->sz, &res->pkind, &res->dkind);
             for (int s = 0; s < 2; s++) {        /* the bounds: the certificate x (SeDuMi's layout) and y */
                 res->bnd[s].asked = R.bnd[s].asked; res->bnd[s].have = R.bnd[s].have; res->bnd[s].valid = R.bnd[s].valid; res->bnd[s].certified = R.bnd[s].certified;
                 res->bnd[s].value = R.bnd[s].value; res->bnd[s].resid = R.bnd[s].resid; res->bnd[s].lammin = R.bnd[s].lammin; res->bnd[s].rigorous = R.bnd[s].rigorous;
@@ -4017,7 +3981,7 @@ static void lp_summary(const LpProb *L, const SedumiProb *P, const SedumiRes *R,
     printf("------------------------------------------------------------------------------------------\n");
     printf("Summary\n  Problem as read:   %s rows, %s columns (linear program, %s)\n", a, b, L->maxim ? "maximized" : "minimized");
     printf("  Preprocessing:     presolve and standard form: %s rows, %s columns (%.2f s)\n", c, d, tpre);
-    int np = 0; for (int i = 0; i < g_nnotes; i++) if (!strncmp(g_notes[i], "presolve: ", 10)) { printf("                     %s\n", g_notes[i] + 10); np++; }
+    int np = 0; for (int i = 0; i < g_nnotes; i++) if (!strncmp(g_notes[i], "presolve: ", 10) && !(g_log_wrap && g_note_diag[i])) { printf("                     %s\n", g_notes[i] + 10); np++; }
     static const char *const pre_x = " after the presolve of parallel rows and columns, doubleton equations and slack columns", *pre_s = " after the standard presolve", *pre_r = " on the problem as read";
     if (natt == 0 && brief)
         printf("  Solve:             %s, %d iterations\n", lpipm ? "interior-point method" : "SOCP solver (homogeneous self-dual model)", R->iters);
@@ -4036,7 +4000,7 @@ static void lp_summary(const LpProb *L, const SedumiProb *P, const SedumiRes *R,
         printf("  Solve %d:           %s%s, %d iterations (%.2f s); its result is returned\n", natt + 1, lpipm ? "LP interior-point method" : "SOCP solver (homogeneous self-dual model)",
                lpipm ? (sxpre == 1 ? pre_x : sxpre == 2 ? pre_r : pre_s) : "", R->iters, tlast);
     }
-    for (int i = 0; i < g_nnotes; i++) if (strncmp(g_notes[i], "presolve: ", 10)) printf("                     %s\n", g_notes[i]);
+    for (int i = 0; i < g_nnotes; i++) if (strncmp(g_notes[i], "presolve: ", 10) && !(g_log_wrap && g_note_diag[i])) printf("                     %s\n", g_notes[i]);
     if (R->status == 6) printf("                     stopped by the time limit\n"); else if (R->status == 3) printf("                     stopped at the iteration limit\n");
     {   int nth = 1;
 #ifdef _OPENMP
@@ -4079,6 +4043,8 @@ static void lp_summary(const LpProb *L, const SedumiProb *P, const SedumiRes *R,
     if (brief) g_log_user--;
 }
 /* the command line on an MPS file with -lpmethod 2 to 5: the simplex method (simplex.c) on the problem as read */
+static int g_try_net = 0;     /* (24 November 2026) the default route found a network matrix: the network simplex method first */
+static void lp_result_kinds(const LpProb *L, BriskResult *res);
 static int brisk_main_lp_simplex(LpProb *L, int ac, char **av, const char *fname, int method, int quiet, const char *xf, double t0, int lpcorr) {
     SimplexOpts o; memset(&o, 0, sizeof o);
     o.method = method; o.verbose = quiet ? 0 : 1;
@@ -4096,18 +4062,30 @@ static int brisk_main_lp_simplex(LpProb *L, int ac, char **av, const char *fname
         log_user("Method:   %s\n", method == 1 ? "dual simplex method" : method == 2 ? "primal simplex method" : method == 3 ? "interior-point method, then a crossover to an optimal basis"
                                     : "chosen automatically between the dual simplex method and the interior-point method with a crossover");
     }
-    if (getenv("BRISK_SXNOSCALE")) o.noscale = 1;
-    if (getenv("BRISK_SXNOPERTURB")) o.noperturb = 1;
     /* (12 November 2026, a diagnostic: BRISK_SXBASISFILE=<file>) a starting basis: "n m", then the n columns' and the m rows'
      * statuses (simplex.h: 0 basic, 1 at the lower bound, 2 at the upper, 3 zero, 4 fixed; a row's status names the row's bound) */
     int *bcs_ = NULL, *brs_ = NULL;
+    /* (24 November 2026) a network matrix (g_try_net: the default route found every column with at most two entries, each +-1):
+     * the network simplex method (netsimplex.c) gives an optimal basis, which the simplex code below factorizes and checks.
+     * A test, off: BRISK_NETSIMPLEX=1 turns it on (the primal method needs 0.9 to 1.5 million pivots on netlarge2 and lo10, LPs, most
+     * of them without flow: 48 s and 149 s, where the dual simplex method of Gurobi needs 3 s) */
+    NetInfo ni_; memset(&ni_, 0, sizeof ni_); int net_done = 0;
+    if (g_try_net && method == 1 && !getenv("BRISK_SXBASISFILE") && getenv("BRISK_NETSIMPLEX") && atoi(getenv("BRISK_NETSIMPLEX"))) {
+        bcs_ = brisk_try_malloc(sizeof(int) * ((size_t)L->n + 1)); brs_ = brisk_try_malloc(sizeof(int) * ((size_t)L->m + 1));
+        const int rn_ = (bcs_ && brs_) ? net_simplex_basis(L, bcs_, brs_, 0, o.timelimit, NULL, o.verbose, &ni_) : 1;
+        if (rn_ == 0) { o.cstat0 = bcs_; o.rstat0 = brs_; net_done = 1;
+            if (o.verbose >= 2) printf("  network simplex method: %ld pivots (%ld in phase 1, %ld bound flips, %ld without flow; a pivot changed %.0f potentials on average), %.2fs\n", ni_.pivots, ni_.pivots1, ni_.flips, ni_.degenerate, ni_.subtree, ni_.time);
+            if (o.timelimit > 0) o.timelimit = fmax(o.timelimit - ni_.time, 1e-3); }
+        else { if (o.verbose >= 2) printf("  network simplex method: %s (%.2fs)\n", rn_ == 1 ? "not a network matrix" : rn_ == 2 ? "infeasible or unbounded by it: left to the dual simplex method" : "stopped", ni_.time);
+            free(bcs_); free(brs_); bcs_ = brs_ = NULL; }
+    }
     {   const char *bf_ = getenv("BRISK_SXBASISFILE");
         if (bf_) { FILE *fb_ = fopen(bf_, "r"); int nb_ = 0, mb_ = 0;
             if (fb_ && fscanf(fb_, "%d %d", &nb_, &mb_) == 2 && nb_ == L->n && mb_ == L->m) {
                 bcs_ = malloc(sizeof(int) * ((size_t)nb_ + 1)); brs_ = malloc(sizeof(int) * ((size_t)mb_ + 1)); int ok_ = 1;
                 for (int j = 0; j < nb_ && ok_; j++) ok_ = fscanf(fb_, "%d", &bcs_[j]) == 1;
                 for (int i = 0; i < mb_ && ok_; i++) ok_ = fscanf(fb_, "%d", &brs_[i]) == 1;
-                if (ok_) { o.cstat0 = bcs_; o.rstat0 = brs_; if (getenv("BRISK_SXBASISPERT")) o.given_perturb = 1; if (!quiet) printf("  a starting basis read from %s\n", bf_); }   /* (BRISK_SXBASISPERT=1: solved as a round of row sifting is, the costs perturbed and the weights computed lazily) */
+                if (ok_) { o.cstat0 = bcs_; o.rstat0 = brs_; if (!quiet) printf("  a starting basis read from %s\n", bf_); }
             } else if (!quiet) printf("  the basis file %s does not fit the problem (%d x %d)\n", bf_, mb_, nb_);
             if (fb_) fclose(fb_); }
     }
@@ -4123,7 +4101,8 @@ static int brisk_main_lp_simplex(LpProb *L, int ac, char **av, const char *fname
     const int st = simplex_solve(L, &o, x, NULL, y, z, ocs_, ors_, &inf);
     if (bo_ && ocs_ && ors_) { FILE *fo_ = fopen(bo_, "w");
         if (fo_) { fprintf(fo_, "%d %d\n", L->n, L->m); for (int j = 0; j < L->n; j++) fprintf(fo_, "%d\n", ocs_[j]);
-                   for (int i = 0; i < L->m; i++) fprintf(fo_, "%d\n", ors_[i]); fclose(fo_); } }
+                   for (int i = 0; i < L->m; i++) fprintf(fo_, "%d\n", ors_[i]);
+                   fclose(fo_); } }
     free(ocs_); free(ors_);
     g_stab = st0; g_itab = it0;
     static const char *sname[] = {"OPTIMAL", "PRIMAL INFEASIBLE", "DUAL INFEASIBLE", "ITERATION LIMIT", "NUMERICAL DIFFICULTIES", "", "TIME LIMIT"};
@@ -4149,15 +4128,22 @@ static int brisk_main_lp_simplex(LpProb *L, int ac, char **av, const char *fname
                 printf("  Solve 1:           dual simplex method, %ld iterations (%.2f s), stopped: the interior-point method beside it finished first\n",
                        inf.iters_first, inf.t_first);
             else if (inf.auto_ipm)
-                printf("  Solve 1:           dual simplex method, %ld iterations (%.2f s), stopped at the predicted work of the interior-point method\n",
-                       inf.iters_first, inf.t_first);
+                printf("  Solve 1:           dual simplex method, %ld iterations (%.2f s), stopped %s\n",
+                       inf.iters_first, inf.t_first, inf.auto_ipm == 2 ? "for the interior-point method: the memory left does not hold both methods at once"
+                                                                       : "at the predicted work of the interior-point method");
             if (inf.asread_check) ;
             else if (inf.ipm_iters > 0)
-                printf("  Solve %d:           interior-point method, %d iterations (%.2f s), then crossover to a basis: %ld simplex iterations\n",
-                       inf.auto_ipm ? 2 : 1, inf.ipm_iters, inf.t_ipm, inf.iters - inf.iters_first);
+                printf("  Solve %d:           interior-point method, %d iterations (%.2f s), then crossover to a basis: %ld pushes and %ld simplex iterations (%.2f s)\n",
+                       inf.auto_ipm ? 2 : 1, inf.ipm_iters, inf.t_ipm, inf.pushes, inf.iters - inf.iters_first, inf.t_xo);
+            else if (net_done)
+                printf("  Solve:             network simplex method, %ld pivots (%.2f s); its basis checked by the dual simplex method (%ld iterations, %.2f s)\n",
+                       ni_.pivots, ni_.time, inf.iters, inf.time);
             else
                 printf("  Solve 1:           %s simplex method, %ld iterations (%ld dual, %ld primal; %ld in phase 1), %d factorizations (%.2f s)\n",
                        method == 2 ? "primal" : "dual", inf.iters, inf.iters_dual, inf.iters_primal, inf.iters_phase1, inf.nfactor, inf.time);
+            /* (24 November 2026) the notes, as in the other Summaries: the columns taken as fixed */
+            if (inf.n_narrow > 0) brisk_note("%d columns whose bounds differ by less than %.0e (relative) were taken as fixed", inf.n_narrow, sxpre_narrow_tol());
+            for (int i = 0; i < g_nnotes; i++) if (!(g_log_brief && g_note_diag[i])) printf("                     %s\n", g_notes[i]);
             if (brief) {
                 printf("  Time:              %.2f s\n  Number of threads: %d\n  Status:            %s\n", wtime() - t0, omp_get_max_threads(), ss);
                 if (st == 0) printf("  Objective:         %.10e\n", inf.obj);
@@ -4193,6 +4179,9 @@ static int brisk_main_lp_simplex(LpProb *L, int ac, char **av, const char *fname
         res->exit_code = rc; res->iters = (int)inf.iters; res->m = L->m; res->pobj = inf.obj; res->dobj = xok ? inf.obj : NAN; res->time = wtime() - t0;
         res->sn = L->n; res->have_x = xok; res->sx = x; x = NULL;
         if (xok) { res->y = y; y = NULL; res->sz = z; z = NULL; }     /* (10 November 2026: the rows' duals and the reduced costs, z = c - A'y) */
+        /* (8 December 2026, ISSUES 978) no certificate from this route (the simplex method's rays are not returned; sx is not
+         * given unless optimal): an infeasible or unbounded LP has none; the dual objective measured from y, not the objective copied */
+        lp_result_kinds(L, res);
     }
     (void)fname;
     free(x); free(y); free(z);
@@ -4229,8 +4218,7 @@ static double lp_std_objoff(LpProb *L, const LpMap *M, int nstd) {
  * columns, where BRISK's dual simplex method took 0.34 of it; the faster of the two per LP, 0.64 of Gurobi's time in the
  * geometric mean against 0.85 for the default. Gurobi's and CPLEX's defaults for an LP run the methods at once in the same
  * way. The result depends on which ends first (the race by the clock; the owner, 27 October 2026: the rule of the same
- * bits on every run does not apply to it); at one thread, or with -lpmethod 1, the interior-point method alone.
- * BRISK_LPNOCONC=1: off */
+ * bits on every run does not apply to it); at one thread, or with -lpmethod 1, the interior-point method alone. */
 typedef struct {
     pthread_t th; int started;
     LpProb L; SimplexOpts o; SimplexInfo inf; double *x, *y, *z;    /* (y, z: 10 November 2026, the rows' duals and the reduced costs for the result) */
@@ -4273,17 +4261,14 @@ static void *lp_conc_run(void *p) {
  * quota). The method's OpenMP team spins at its barriers; with the jobs' threads it must not outnumber the CPUs, or a team thread
  * waits for a CPU while the others spin: the outside LP benchmark asked for its machine's 5 logical CPUs under a quota of 4, and on
  * this host 5 threads on 4 cores make the race 2 to 12 times slower where the method wins (dense_border 0033, LP, 2.09 -> 22.9 s;
- * the method alone at 5 or 8 threads 1.9 s). BRISK_LPRACECAP=0: the count asked, as before */
+ * the method alone at 5 or 8 threads 1.9 s) */
 static int race_ipm_threads(int nt, int njobs) {
     int k = nt - njobs; if (k < 1) k = 1;
-    { static int less = -1; if (less < 0) { const char *e_ = getenv("BRISK_LPRACEIPMLESS"); less = e_ ? atoi(e_) : 0; }   /* (8 November 2026, a test: the method on fewer threads, a core left to the simplex job's memory traffic) */
-      if (less > 0) { k -= less; if (k < 1) k = 1; } }
-    static int cap = -1; if (cap < 0) { const char *e_ = getenv("BRISK_LPRACECAP"); cap = !(e_ && atoi(e_) == 0); }
-    if (cap) { const int a = brisk_avail_cpus(); if (a > 0 && k + njobs > a) { k = a - njobs; if (k < 1) k = 1; } }
+    { const int a = brisk_avail_cpus(); if (a > 0 && k + njobs > a) { k = a - njobs; if (k < 1) k = 1; } }
     return k;
 }
 static double g_racet0;    /* (BRISK_LPRACET, a diagnostic: the solve's start) */
-static int lp_conc_start(LpConc *c, const LpProb *L, double tlim, int aggb, volatile int *anywon, SxCanon *canon) {   /* (aggb: 1 the bounded substitution's job, 2 the direct job, no route through the dual problem) */
+static int lp_conc_start(LpConc *c, const LpProb *L, double tlim, int aggb, volatile int *anywon) {   /* (aggb: 1 the bounded substitution's job, 2 the direct job, no route through the dual problem) */
     LpProb *D = &c->L; *D = *L;
     const int n = L->n, m = L->m, nz = L->Ap[n];
     /* (7 November 2026) each copy checked: an allocation that fails (a large LP under a memory limit) leaves the job
@@ -4299,11 +4284,10 @@ static int lp_conc_start(LpConc *c, const LpProb *L, double tlim, int aggb, vola
     memset(&c->o, 0, sizeof c->o);
     c->o.method = 1; c->o.timelimit = tlim; c->o.stop = &c->stop;
     c->nthr = 1; c->o.threads = &c->nthr;
-    c->o.aggb_only = aggb == 1; c->o.no_dual_route = aggb == 2; c->anywon = anywon;
+    c->o.no_dual_route = aggb == 2; c->anywon = anywon;
     memset(&c->prog, 0, sizeof c->prog); c->o.prog = &c->prog;
     c->idle = 0; brisk_flag_set(&c->declined, 0); c->o.direct_peer = &c->declined;
-    c->o.canon = canon && canon->on ? canon : NULL;
-    c->x = calloc((size_t)n + 1, sizeof(double)); c->y = calloc((size_t)D->m + 1, sizeof(double)); c->z = calloc((size_t)n + 1, sizeof(double));
+    c->x = brisk_try_calloc((size_t)n + 1, sizeof(double)); c->y = brisk_try_calloc((size_t)D->m + 1, sizeof(double)); c->z = brisk_try_calloc((size_t)n + 1, sizeof(double));
     if (!c->x || !c->y || !c->z) { free(c->x); free(c->y); free(c->z); c->x = c->y = c->z = NULL; lp_free(D); return 0; }
     c->t0 = wtime();
     if (getenv("BRISK_LPRACET")) fprintf(stderr, "   [race timing: the job starts %.5f s after the solve's start]\n", c->t0 - g_racet0);
@@ -4382,10 +4366,10 @@ static void race_ipm_cb(void *ctx, int it, double pobj, double err) {
  * the busy-machine rule (brisk_threads_busy) lowered it to the free cores. (A give-back of the thread of any simplex job
  * that ended without a result, 5 November 2026, was removed on 7 November: on 73 tall LPs no job ended so) */
 typedef struct { RaceLog *rl; LpConc *a, *b; int base, cur; volatile int heavy, fms; int idled; int itlast, retired, snap_it; long snap_ns; double errprev, errlast, snap_t, snap_n, snap_tp; } RaceIpm;
-static void race_ipm_cb2(void *ctx, int it, double pobj, double err) {
+static void race_ipm_cb2(void *ctx, int it, double pobj, double err, double zp_, double zd_, double zpc_, double zdc_) { (void)zp_; (void)zd_; (void)zpc_; (void)zdc_;
     RaceIpm *Q = ctx;
     if (Q->rl && Q->rl->on) race_ipm_cb(Q->rl, it, pobj, err);
-    /* (10 November 2026; on by default, BRISK_LPRACERETIRE=0 off, =2 its predictions printed without acting) the dual simplex job
+    /* (10 November 2026; on by default) the dual simplex job
      * retired when it cannot finish first, its thread back to the interior-point method. Only on an LP whose normal equations'
      * factorization costs more than 2,000 products with A Theta A' (fact_heavy, the rule of the early iterations without a
      * factorization: an extra thread speeds such an iteration; on smaller ones it barely helps and the risk is the same), and
@@ -4463,8 +4447,7 @@ static void race_ipm_cb2(void *ctx, int it, double pobj, double err) {
             }
         }
     }
-    {   static int rr = -1; if (rr < 0) { const char *e_ = getenv("BRISK_LPRACERETIRE"); rr = e_ ? atoi(e_) : 1; if (rr < 0) rr = 0; }
-        if (rr && !Q->retired && Q->a && Q->a->started == 1 && !brisk_flag_get(&Q->a->done) && !brisk_flag_get(&Q->a->stop)) {
+    {   if (!Q->retired && Q->a && Q->a->started == 1 && !brisk_flag_get(&Q->a->done) && !brisk_flag_get(&Q->a->stop)) {
             const double tn = wtime();
             const SimplexProgress *P = &Q->a->prog;
             /* a new solve of the method (a re-solve inside the route) starts the watch again */
@@ -4482,9 +4465,7 @@ static void race_ipm_cb2(void *ctx, int it, double pobj, double err) {
                 krem = krem < 1 ? 1 : krem > 40 ? 40 : krem;
                 const double tipm = krem * tau, dn = Q->snap_n - (double)P->ninf, dt = P->tpub - Q->snap_tp;
                 const double rsx = dn > 0 && dt > 0 ? (double)P->ninf / (dn / dt) : 1e300;
-                if (rr == 2) fprintf(stderr, "   [retire watch: it %d (window from %d, factorization-heavy %d), tau %.3g s, err %.2e, rho %.3f, krem %.1f, method left %.3g s; job: ninf %ld (window from %.0f, %.3g s), its left %.3g s]\n",
-                                     it, Q->snap_it, Q->heavy, tau, Q->errlast, rho, krem, tipm, P->ninf, Q->snap_n, dt, rsx);
-                else if (rsx > 3.0 * tipm) {
+                if (rsx > 3.0 * tipm) {
                     brisk_flag_set(&Q->a->stop, 1); Q->retired = 1;
                     if (Q->cur == 0) Q->cur = Q->base = omp_get_max_threads();
                     const int av = brisk_avail_cpus();
@@ -4498,14 +4479,13 @@ static void race_ipm_cb2(void *ctx, int it, double pobj, double err) {
      * through the dual problem (it would repeat the first's solve: the first job decides on the presolved problem, the
      * second was started on a test of the problem as read; irish-electricity, LP), and its thread comes back to the
      * method. The first job stops it itself (simplex.h, direct_peer) once it is started; this catches a decision taken
-     * just before. BRISK_LPCONC2DUP=0: neither */
-    static int c2dup = -1; if (c2dup < 0) { const char *e_ = getenv("BRISK_LPCONC2DUP"); c2dup = !(e_ && atoi(e_) == 0); }
-    if (c2dup && Q->a && Q->b && Q->b->started == 1 && Q->b->o.no_dual_route && brisk_flag_get(&Q->a->declined) && !brisk_flag_get(&Q->b->stop)) {
+     * just before */
+    if (Q->a && Q->b && Q->b->started == 1 && Q->b->o.no_dual_route && brisk_flag_get(&Q->a->declined) && !brisk_flag_get(&Q->b->stop)) {
         brisk_flag_set(&Q->b->stop, 1);
         if (getenv("BRISK_LPDBG")) printf("   [iteration %d: the first simplex job declined the route through the dual problem; the second, which solves the problem itself, stopped]\n", it);
     }
     /* (its stop flag is the one the first job raises when it declines; a winner's raises it too, but then this method stops) */
-    const int bfree = c2dup && Q->b && Q->b->started && brisk_flag_get(&Q->b->done) && !brisk_flag_get(&Q->b->won) && !Q->b->idle && Q->b->o.no_dual_route && brisk_flag_get(&Q->b->stop);
+    const int bfree = Q->b && Q->b->started && brisk_flag_get(&Q->b->done) && !brisk_flag_get(&Q->b->won) && !Q->b->idle && Q->b->o.no_dual_route && brisk_flag_get(&Q->b->stop);
     if (!bfree) return;
     if (Q->cur == 0) Q->cur = Q->base = omp_get_max_threads();
     if (Q->base + 1 != Q->cur) {
@@ -4576,7 +4556,7 @@ static double lp_point_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M
     double *xr = calloc((size_t)nr + 1, sizeof(double)), *yo = calloc((size_t)L->m + 1, sizeof(double));
     int *csr = calloc((size_t)nr + 1, sizeof(int)), *rsr = calloc((size_t)mr + 1, sizeof(int)), *cso = malloc(sizeof(int) * ((size_t)L->n + 1)), *rso = malloc(sizeof(int) * ((size_t)L->m + 1));
     lp_recover((LpProb *)Lw, (LpMap *)M, Rx, xr);                     /* (statuses SX_BASIC = 0 from calloc) */
-    if (getenv("BRISK_LPDBG")) { double eb_, er_; lp_errors((LpProb *)Lw, xr, &eb_, &er_); printf("   [the reduced problem: bound violation %.1e, row violation %.1e]\n", eb_, er_); }
+    if (getenv("BRISK_LPDBG")) { double eb_, er_; lp_errors((LpProb *)Lw, xr, &eb_, &er_); fprintf(stderr, "   [the reduced problem: bound violation %.1e, row violation %.1e]\n", eb_, er_); }
     sxpre_postsolve(SP, xr, NULL, csr, rsr, x, yo, cso, rso);
     double obj = L->c0; for (int j = 0; j < L->n; j++) obj += L->c[j] * x[j];
     free(xr); free(yo); free(csr); free(rsr); free(cso); free(rso);
@@ -4594,7 +4574,6 @@ static double lp_point_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M
  * an interior point is only near its bounds (adlittle, LP: 4.7e-6 from 0 with a multiplier of 0.39, a relative gap of 1e-11) */
 static double lp_dual_err(const LpProb *L, const double *x, const double *y, const double *z) {
     const int m = L->m, n = L->n; double cmax = 0, worst = 0, px = L->c0, dv = L->c0;
-    const char *de_ = getenv("BRISK_LPDUALDBG"); const int dbg = de_ ? atoi(de_) : 0, dbg1 = de_ != NULL;   /* (read once) */
     for (int j = 0; j < n; j++) cmax = fmax(cmax, fabs(L->c[j]));
     for (int j = 0; j < n; j++) {
         double r = L->c[j];
@@ -4604,28 +4583,52 @@ static double lp_dual_err(const LpProb *L, const double *x, const double *y, con
         const int hl = L->l[j] > -1e29, hu = L->u[j] < 1e29;
         if (z[j] > 0) { if (hl) dv += z[j] * L->l[j]; else worst = fmax(worst, z[j]); }
         else if (z[j] < 0) { if (hu) dv += z[j] * L->u[j]; else worst = fmax(worst, -z[j]); }
-        if (dbg >= 3 && ((z[j] > 1e-6 && !hl) || (z[j] < -1e-6 && !hu))) fprintf(stderr, "[duals] column %d: z %.4g of the wrong sign, x %.10g in [%.4g, %.4g]\n", j, z[j], x[j], L->l[j], L->u[j]);
     }
     for (int i = 0; i < m; i++) {
         const int hl = L->rl[i] > -1e29, hu = L->ru[i] < 1e29;
         if (y[i] > 0) { if (hl) dv += y[i] * L->rl[i]; else worst = fmax(worst, y[i]); }
         else if (y[i] < 0) { if (hu) dv += y[i] * L->ru[i]; else worst = fmax(worst, -y[i]); }
-        if (dbg >= 3 && ((y[i] > 1e-6 && !hl) || (y[i] < -1e-6 && !hu))) fprintf(stderr, "[duals] row %d: y %.4g of the wrong sign, [%.4g, %.4g]\n", i, y[i], L->rl[i], L->ru[i]);
     }
-    if (dbg1) fprintf(stderr, "[duals] sign %.3e, gap %.3e (primal %.10g, dual %.10g)\n", worst / (1 + cmax), fabs(px - dv) / (1 + fabs(px)), px, dv);
     return fmax(worst / (1 + cmax), fabs(px - dv) / (1 + fabs(px)));
 }
 /* (10 November 2026) the reduced costs z = c - A'y of the problem as read (for the result's duals) */
 static void lp_reduced_costs(const LpProb *L, const double *y, double *z) {
     for (int j = 0; j < L->n; j++) { double t = L->c[j]; for (int p = L->Ap[j]; p < L->Ap[j + 1]; p++) t -= L->Ax[p] * y[L->Ai[p]]; z[j] = t; }
 }
+/* (8 December 2026, ISSUES 978: the LP routes returned a ray, or the shift vector, as the point and the objective as the dual
+ * objective) what an LP result holds, on L as read: status 1, a Farkas certificate y when lpg_farkas_check passes (sz then
+ * -A'y), else nothing; status 2, a ray in sx when lpg_ray_check passes, else nothing; any other status, the point and a dual
+ * point y with its dual objective, measured (lpg_dual_objective) */
+static void lp_result_kinds(const LpProb *L, BriskResult *res) {
+    LpgForm F; lpg_from_lp(&F, L);
+    const int st = res->status;
+    if (st == 1) {
+        res->pkind = 0; res->dkind = 0;
+        if (res->y && (res->sz || (res->sz = brisk_try_malloc(sizeof(double) * ((size_t)L->n + 1)))))
+            res->dkind = lpg_farkas_check(&F, res->y, NULL, res->sz, NULL) ? 2 : 0;
+    } else if (st == 2) {
+        res->dkind = 0; res->pkind = res->sx && lpg_ray_check(&F, res->sx, NULL) ? 2 : 0;
+    } else if (st >= 0) {
+        res->pkind = res->have_x && res->sx ? 1 : 0; res->dkind = res->y ? 1 : 0;
+        if (res->dkind == 1) res->dobj = lpg_dual_objective(&F, L->c0, res->y);
+    }
+}
+/* (8 December 2026, ISSUES 978) a ray of the problem as read from the method's ray Rx: the map of the point (the standard
+ * form's shifts and offsets, the presolves' postsolve) is affine, so the ray is the image of Rx less the image of 0 (lp_recover
+ * had added the bound shifts to the direction); checked on the data afterwards, as every certificate */
+static double lp_point_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M, const SxPre *SP, const double *Rx, double *x);
+static void lp_ray_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M, const SxPre *SP, int nstd, const double *Rx, double *d) {
+    double *z0 = brisk_try_calloc((size_t)nstd + 1, sizeof(double)), *x0 = brisk_try_calloc((size_t)L->n + 1, sizeof(double));
+    lp_point_as_read(L, Lw, M, SP, Rx, d);
+    if (z0 && x0) { lp_point_as_read(L, Lw, M, SP, z0, x0); for (int j = 0; j < L->n; j++) d[j] -= x0[j]; }
+    else for (int j = 0; j < L->n; j++) d[j] = NAN;      /* (no memory: no ray, the check refuses it) */
+    free(z0); free(x0);
+}
 static void lp_point_y_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M, const SxPre *SP, const double *Rx, const double *Ry, double *x, double *y) {
-    if (getenv("BRISK_LPDUALDBG")) fprintf(stderr, "[duals] the %s postsolve\n", SP ? "simplex presolve's" : "standard presolve's");
     if (!SP) {
         lp_recover((LpProb *)L, (LpMap *)M, Rx, x);
         for (int i = 0; i < L->m; i++) y[i] = M->rpos[i] >= 0 ? M->rsgn[i] * Ry[M->rpos[i]] : 0.0;
-        static int dps = -1; if (dps < 0) { const char *e_ = getenv("BRISK_LPDUALPS"); dps = !(e_ && atoi(e_) == 0); }
-        if (dps) lp_dual_postsolve(L, x, y);     /* (11 November 2026) the removed rows' duals; BRISK_LPDUALPS=0: 0 as before */
+        lp_dual_postsolve(L, M, x, y);     /* (11 November 2026) the removed rows' duals */
         return;
     }
     const int mr = Lw->m, nr = Lw->n;
@@ -4633,17 +4636,15 @@ static void lp_point_y_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M
     int *csr = calloc((size_t)nr + 1, sizeof(int)), *rsr = calloc((size_t)mr + 1, sizeof(int)), *cso = malloc(sizeof(int) * ((size_t)L->n + 1)), *rso = malloc(sizeof(int) * ((size_t)L->m + 1));
     lp_recover((LpProb *)Lw, (LpMap *)M, Rx, xr);
     for (int i = 0; i < mr; i++) yr[i] = M->rpos[i] >= 0 ? M->rsgn[i] * Ry[M->rpos[i]] : 0.0;
-    { static int dps0 = -1; if (dps0 < 0) { const char *e_ = getenv("BRISK_LPDUALPS"); dps0 = !(e_ && atoi(e_) == 0); }
-      if (dps0) lp_dual_postsolve(Lw, xr, yr); }   /* (the standard presolve ran on the reduced problem: its removed rows first) */
+    lp_dual_postsolve(Lw, M, xr, yr);   /* (the standard presolve ran on the reduced problem: its removed rows first) */
     /* (11 November 2026, the LP developer) the statuses the point implies, for the postsolve's dual steps: the simplex presolve's
      * postsolve finds the duals of the rows it removed (a singleton row made a bound, a free column singleton, ...) from which
      * variables are at a bound, read from the statuses of a basis. A point of the interior-point method has none, and every
      * column passed as basic (0) gave every such row the dual 0: 31 of netlib's 98 LPs returned no duals when the method gave
      * the result. A variable is taken at a bound when its multiplier has that bound's sign and is larger than its distance to
-     * the bound (the larger of a complementary pair); a row likewise. BRISK_LPDUALPS=0: all basic, as before */
-    static int dps = -1; if (dps < 0) { const char *e_ = getenv("BRISK_LPDUALPS"); dps = !(e_ && atoi(e_) == 0); }
-    if (dps) {
-        double *ax = calloc((size_t)mr + 1, sizeof(double));
+     * the bound (the larger of a complementary pair); a row likewise */
+    {
+        double *ax = brisk_try_calloc((size_t)mr + 1, sizeof(double));
         if (ax) {
             for (int j = 0; j < nr; j++) {
                 double zj = Lw->c[j];
@@ -4667,7 +4668,6 @@ static void lp_point_y_as_read(const LpProb *L, const LpProb *Lw, const LpMap *M
             free(ax);
         }
     }
-    if (getenv("BRISK_LPDUALDBG")) { double *zr_ = calloc((size_t)nr + 1, sizeof(double)); if (zr_) { lp_reduced_costs(Lw, yr, zr_); fprintf(stderr, "[duals] on the reduced problem:\n"); (void)lp_dual_err(Lw, xr, yr, zr_); free(zr_); } }
     sxpre_postsolve(SP, xr, yr, csr, rsr, x, y, cso, rso);
     free(xr); free(yr); free(csr); free(rsr); free(cso); free(rso);
 }
@@ -4685,9 +4685,9 @@ static int lp_copy_in(const LpProb *P, LpProb *L) {
     L->c = malloc(sizeof(double) * ((size_t)n + 1)); L->l = malloc(sizeof(double) * ((size_t)n + 1)); L->u = malloc(sizeof(double) * ((size_t)n + 1));
     L->rl = malloc(sizeof(double) * ((size_t)m + 1)); L->ru = malloc(sizeof(double) * ((size_t)m + 1));
     if (!L->Ap || !L->Ai || !L->Ax || !L->c || !L->l || !L->u || !L->rl || !L->ru) { lp_free(L); return -1; }
-    memcpy(L->Ap, P->Ap, sizeof(int) * ((size_t)n + 1)); memcpy(L->Ai, P->Ai, sizeof(int) * (size_t)nz); memcpy(L->Ax, P->Ax, sizeof(double) * (size_t)nz);
+    memcpy(L->Ap, P->Ap, sizeof(int) * ((size_t)n + 1)); if (nz > 0) { memcpy(L->Ai, P->Ai, sizeof(int) * (size_t)nz); memcpy(L->Ax, P->Ax, sizeof(double) * (size_t)nz); }   /* (memcpy only for positive lengths: a NULL array with none is legitimate, ISSUES 978) */
     memcpy(L->c, P->c, sizeof(double) * (size_t)n); memcpy(L->l, P->l, sizeof(double) * (size_t)n); memcpy(L->u, P->u, sizeof(double) * (size_t)n);
-    memcpy(L->rl, P->rl, sizeof(double) * (size_t)m); memcpy(L->ru, P->ru, sizeof(double) * (size_t)m);
+    if (m > 0) { memcpy(L->rl, P->rl, sizeof(double) * (size_t)m); memcpy(L->ru, P->ru, sizeof(double) * (size_t)m); }
     return 0;
 }
 static int brisk_main_lp(int argc, char **argv, int ifile) {
@@ -4696,7 +4696,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     if (g_lp_data && argv[ifile] == g_lp_data_name) { if (lp_copy_in(g_lp_data, &L)) { fprintf(stderr, "brisk: out of memory (the LP's copy)\n"); return 1; } }
     else if (lp_read_mps(argv[ifile], &L, msg, sizeof msg)) { fprintf(stderr, "brisk: %s\n", msg); return 2; }
     char **av = malloc(sizeof(char *) * ((size_t)argc + 1));
-    int ac = 0, quiet = 0, pre = 3, lpm = 1, lpcorr = -1, lpm_given = 0;
+    int ac = 0, quiet = 0, pre = 3, lpm = 1, lpcorr = -1, lpm_given = 0, lp_xo = -1;   /* lp_xo: -crossover (-1 not given) */
     double tlim_lp = 0;
     const char *xf = NULL;
     for (int i = 1; i < argc; i++) {
@@ -4704,6 +4704,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
         if (i + 1 < argc && !strcmp(argv[i], "-x")) { xf = argv[i + 1]; i++; continue; }
         if (i + 1 < argc && !strcmp(argv[i], "-lppresolve")) { pre = atoi(argv[i + 1]); i++; continue; }
         if (i + 1 < argc && !strcmp(argv[i], "-lpmethod")) { lpm = atoi(argv[i + 1]); lpm_given = 1; i++; continue; }
+        if (i + 1 < argc && !strcmp(argv[i], "-crossover")) { lp_xo = atoi(argv[i + 1]) != 0; i++; continue; }
         if (i + 1 < argc && !strcmp(argv[i], "-timelimit")) tlim_lp = atof(argv[i + 1]);
         if (i + 1 < argc && !strcmp(argv[i], "-lpcorr")) { lpcorr = atoi(argv[i + 1]); i++; continue; }
         if (!strcmp(argv[i], "-q")) quiet = 1;
@@ -4724,9 +4725,9 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     /* (3 November 2026) dual infeasibility decided before any method runs, by the bounds on the duals that the rows' sides
      * and the columns alone in their rows imply (lp_ray_singletons, lpio.c), with its primal ray checked on the data and
      * returned as the certificate: neos-3283608-agout and neos-3230376-yser (LPs) went through the presolve, the folding and
-     * the interior-point method (0.7 and 4 s; Gurobi's presolve decides them in 0.02 and 0.2 s). BRISK_LPDUALBOX=0: off */
+     * the interior-point method (0.7 and 4 s; Gurobi's presolve decides them in 0.02 and 0.2 s) */
     if (L.m > 0 && L.n > 0) {
-        double *dr = malloc(sizeof(double) * ((size_t)L.n + 1));
+        double *dr = brisk_try_malloc(sizeof(double) * ((size_t)L.n + 1));
         const int kr = dr ? lp_ray_singletons(&L, dr) : -1;
         if (kr >= 0) {
             const char *cn = L.cname && L.cname[kr] ? L.cname[kr] : "(unnamed)";
@@ -4752,7 +4753,9 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                 BriskResult *res = g_brisk_result;
                 res->status = 2; snprintf(res->status_str, sizeof res->status_str, "DUAL INFEASIBLE");
                 res->exit_code = 12; res->iters = 0; res->m = L.m; res->pobj = res->dobj = 0; res->time = wtime() - t0;
-                res->sn = L.n; res->have_x = 1; res->sx = dr; dr = NULL;
+                /* (8 December 2026, ISSUES 978) the ray as a ray, not as the point (have_x had been 1) */
+                res->sn = L.n; res->have_x = 0; res->sx = dr; dr = NULL;
+                lp_result_kinds(&L, res);
             }
             free(dr); lp_free(&L); free(av);
             return 12;
@@ -4771,7 +4774,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     if (lpm == 1 && !lpm_given && sx_bound_point(&L, NULL, NULL, NULL, NULL, NULL, NULL, NULL)) lpm = 2;
     {   static int tinyl = -1; if (tinyl < 0) { const char *e_ = getenv("BRISK_LPTINYDUAL"); tinyl = e_ ? atoi(e_) : 1000; }
         if (lpm == 1 && !lpm_given && tinyl > 0 && L.Ap[L.n] < tinyl) lpm = 2; }
-    /* (10 November 2026; on by default, BRISK_LPNETDUAL=0 off) an LP whose matrix is a network matrix (every column at most two nonzeros, each +-1:
+    /* (10 November 2026; on by default) an LP whose matrix is a network matrix (every column at most two nonzeros, each +-1:
      * flows, transportation, dispatch and inventory balances) by the dual simplex method alone, not the race: its iterations are
      * hypersparse and cheap there, while the interior-point method's normal equations are a graph's Laplacian with heavy fill; on the
      * outside benchmark's 369 transport, network, dispatch and inventory LPs the interior-point method with crossover never came
@@ -4779,15 +4782,23 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
      * times the dual simplex method alone. On the 136 network-matrix LPs at hand (those families, fresh copies of them, and the earlier
      * benchmark's production-inventory LPs) the dual simplex method alone took 0.859 of the default route's time, nowhere slower
      * beyond the timing's noise; no LP of the MIPLIB, netlib or Kennington sets is a network matrix. The test is one pass over the matrix */
-    {   static int netd = -1; if (netd < 0) { const char *e_ = getenv("BRISK_LPNETDUAL"); netd = e_ ? atoi(e_) : 1; }
-        if (lpm == 1 && !lpm_given && netd > 0 && L.n > 0) {
+    g_try_net = 0;      /* (7 December 2026: of this solve only; it stayed set for the process's later solves) */
+    {   if (lpm == 1 && !lpm_given && L.n > 0) {
             int net = 1;
             for (int j = 0; j < L.n && net; j++) {
                 int k = 0;
                 for (int p = L.Ap[j]; p < L.Ap[j + 1]; p++) { if (L.Ax[p] == 0) continue; if (++k > 2 || fabs(L.Ax[p]) != 1.0) { net = 0; break; } }
             }
-            if (net) lpm = 2;
+            if (net) { lpm = 2; g_try_net = 1; }
         } }
+    /* (16 November 2026, the owner's decision) the default returns an optimal basic solution: the interior-point method's point
+     * goes to a crossover (the route of -lpmethod 5: the dual simplex method and the interior-point method with a crossover at
+     * the same time; the routes above end at a basis anyway). -crossover 0|1 forces the crossover off or on wherever the
+     * interior-point method is used: -crossover 0 keeps the default race without a crossover (and turns -lpmethod 4 and 5 into
+     * the interior-point method alone and the default race); -crossover 1 adds it to -lpmethod 1, which has none by default */
+    if (lp_xo == 0) { if (lpm == 4) lpm = 1; else if (lpm == 5) { lpm = 1; lpm_given = 0; } }
+    else if (lpm == 1 && !lpm_given) lpm = 5;
+    else if (lpm == 1 && lp_xo == 1) lpm = 4;
     if (lpm >= 2 && lpm <= 5) {
         const int rcs = brisk_main_lp_simplex(&L, ac, av, argv[ifile], lpm == 5 ? 0 : lpm == 4 ? 3 : lpm == 3 ? 2 : 1, quiet, xf, t0, lpcorr);
         lp_free(&L); free(av);
@@ -4795,29 +4806,22 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     }
     /* (27 October 2026, the night) the dual simplex method beside the interior-point method (lp_conc_run) */
     LpConc cc, cc2; memset(&cc, 0, sizeof cc); memset(&cc2, 0, sizeof cc2);
-    /* (7 November 2026, later; BRISK_LPFOLDSCALE=1) the problem as read on the scaling that does not depend on the input's,
-     * computed once and shared by the folding check below and the dual simplex jobs' symmetry of the problem as read
-     * (simplex_pre.c, sxpre_canon_get: the first to ask computes it, the others wait for the same result) */
-    SxCanon lpcanon; memset(&lpcanon, 0, sizeof lpcanon);
-    {   static int fscc = -1; if (fscc < 0) fscc = getenv("BRISK_LPFOLDSCALE") && atoi(getenv("BRISK_LPFOLDSCALE")) > 0;
-        if (fscc && lpm == 1 && pre >= 3 && !getenv("BRISK_LPNOFOLD") && !(getenv("BRISK_LPSXPRE") && atoi(getenv("BRISK_LPSXPRE")) == 0) && L.m > 0 && L.n > 0)
-            sxpre_canon_init(&lpcanon, &L, 0.5); }
     volatile int conc_any = 0;      /* (a simplex job ended with a result: the interior-point method's stop flag; the jobs are joined before this function returns) */
     char ipm_line[1024] = "";     /* (the method's status lines: printed once its result is the one taken) */
     const int nt_all = omp_get_max_threads();
     if (getenv("BRISK_LPDBG")) printf("   [t %.3f s: the race starts; t0 %.3f of the clock]\n", wtime() - t0, t0);
     g_racet0 = t0;
-    if (lpm == 1 && !lpm_given && nt_all >= 2 && L.m > 0 && L.n > 0 && !getenv("BRISK_LPNOCONC") && lp_conc_start(&cc, &L, tlim_lp, 0, &conc_any, &lpcanon)) {
+    if (lpm == 1 && !lpm_given && nt_all >= 2 && L.m > 0 && L.n > 0 && lp_conc_start(&cc, &L, tlim_lp, 0, &conc_any)) {
         /* with four threads or more, when the simplex job would go through the dual problem of a tall problem, a second
          * simplex job solving the problem itself, the interior-point method on one thread fewer (the race pairs them
          * too: on 12 held-out LPs the route through the dual problem was taken on 5, three to four times slower on
-         * s1234 and 1.7 on stockholm, 4.5 times faster on momentum2). BRISK_LPCONC2=1; not by default (2 November 2026):
+         * s1234 and 1.7 on stockholm, 4.5 times faster on momentum2). From four threads, not by default (2 November 2026):
          * on the 55 development LPs where it starts, total time 379 -> 279 s, the geometric mean at the noise of the
          * untouched LPs (neos-2075418-temuka 86 -> 23 s, rmine13 86 -> 26 s, LPs), but on a fresh held-out set (the
          * solve call on the problem in memory) 4 % slower in geometric mean (H_svm_2 6.0 -> 9.6 s: the interior-point
          * method on one thread fewer where it wins); its wins come from the first job's choice of the route through the
-         * dual problem, which is where they are to be fixed (ISSUES 612). BRISK_LPCONC2=2: when the bounded substitution can apply, the second job solves the problem with it
-         * instead (satellites2-25, LP: 9.2 -> 5.4 s), not by default: on the 97 LPs where it starts, geometric mean 1.041
+         * dual problem, which is where they are to be fixed (ISSUES 612). When the bounded substitution can apply, the second job solving the problem with it
+         * instead (satellites2-25, LP: 9.2 -> 5.4 s): dropped (18 November 2026, the code audit); on the 97 LPs where it starts, geometric mean 1.041
          * against the job off (the interior-point method on one thread fewer: rail02, LP, 42.9 -> 61.3 s); run by the
          * first simplex job itself instead, 1.013 (ofi, LP, 30 s -> the time limit of 120 s; tried and dropped) */
         /* (5 November 2026, the owner: "What about doing a race between dual simplex on primal vs dual simplex on dual, for
@@ -4825,28 +4829,26 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
          * method keeps at least BRISK_LPCONC2MIN threads (3) beside the two simplex jobs, i.e. with 5 threads or more: on 54
          * tall LPs the dual simplex method alone takes 1.547 s directly and 1.621 s through the dual (geometric means), the
          * better of the two 1.135 s, and no quantity known before solving tells which (ISSUES 612); at 4 threads the
-         * interior-point method on 2 threads lost on a held-out set (above). BRISK_LPCONC2=0: never; 1: from 4 threads */
-        /* (7 November 2026) BRISK_LPCONC2IDLE=1: the second job at the idle scheduling priority (lp_conc_idle), the
+         * interior-point method on 2 threads lost on a held-out set (above) */
+        /* (7 November 2026) the second job at the idle scheduling priority (lp_conc_idle), the
          * interior-point method on the thread it would take; the threshold then counts the method's threads beside the
          * first job only (with BRISK_LPCONC2MIN 3: from four threads) */
-        static int c2idle = -1; if (c2idle < 0) { const char *e_ = getenv("BRISK_LPCONC2IDLE"); c2idle = !(e_ && atoi(e_) == 0); }   /* (on since 7 November 2026: at four threads, the 55 tall development LPs 0.956 of the time, the 18 tall held-out LPs 1.001, the losses of the second job taking a core gone: physiciansched3-3 40.5 -> 29.9 s; BRISK_LPCONC2IDLE=0: off) */
+        int c2idle = 1;   /* (on since 7 November 2026: at four threads, the 55 tall development LPs 0.956 of the time, the 18 tall held-out LPs 1.001, the losses of the second job taking a core gone: physiciansched3-3 40.5 -> 29.9 s) */
 #if !(defined(__linux__) && defined(SCHED_IDLE))
         c2idle = 0;
 #endif
         static int c2min = -1; if (c2min < 0) { const char *e_ = getenv("BRISK_LPCONC2MIN"); c2min = e_ ? atoi(e_) : 3; }
-        const char *e2 = getenv("BRISK_LPCONC2");
-        const int c2on = e2 ? (atoi(e2) > 0 && nt_all >= 4) : (nt_all - (c2idle ? 1 : 2) >= c2min && c2min > 0);
+        const int c2on = nt_all - (c2idle ? 1 : 2) >= c2min && c2min > 0;
         if (c2on) {
-            const int kind = e2 && atoi(e2) == 2 && simplex_aggb_possible(&L) ? 1 : simplex_dual_route_possible(&L) ? 2 : 0;
+            const int kind = simplex_dual_route_possible(&L) ? 2 : 0;
             /* (7 November 2026) not when the first job has declined the route through the dual problem already: the
-             * second would repeat its solve (BRISK_LPCONC2DUP=0: started all the same) */
-            const int c2dup = !(getenv("BRISK_LPCONC2DUP") && atoi(getenv("BRISK_LPCONC2DUP")) == 0);
-            if (kind && !(kind == 2 && c2dup && brisk_flag_get(&cc.declined)) && lp_conc_start(&cc2, &L, tlim_lp, kind, &conc_any, &lpcanon)) {
+             * second would repeat its solve */
+            if (kind && !(kind == 2 && brisk_flag_get(&cc.declined)) && lp_conc_start(&cc2, &L, tlim_lp, kind, &conc_any)) {
                 cc.peer = &cc2; cc2.peer = &cc;
                 if (c2idle) lp_conc_idle(&cc2);
                 /* the first job stops the second itself once it declines that route (simplex.h, direct_peer); a decision
                  * taken before this assignment is caught here or at the method's next iteration (race_ipm_cb2) */
-                if (kind == 2 && c2dup) { cc.o.direct_peer = &cc2.stop; __sync_synchronize(); if (brisk_flag_get(&cc.declined)) brisk_flag_set(&cc2.stop, 1); }
+                if (kind == 2) { cc.o.direct_peer = &cc2.stop; __sync_synchronize(); if (brisk_flag_get(&cc.declined)) brisk_flag_set(&cc2.stop, 1); }
             }
             if (getenv("BRISK_LPDBG")) fprintf(stderr, "   [the second simplex job: kind %d (1 the bounded substitution, 2 the direct solve), %s%s]\n", kind, cc2.started ? "started" : "not started", cc2.idle ? ", at the idle priority" : "");
         }
@@ -4862,8 +4864,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     /* (4 November 2026) the race's log (race_row above): the default log only, not with -v or -q */
     RaceLog rlog; memset(&rlog, 0, sizeof rlog);
     {   int vflag = 0; for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "-v") || !strcmp(argv[i], "-vv")) vflag = 1;
-        static int rlo = -1; if (rlo < 0) { const char *e_ = getenv("BRISK_LPRACELOG"); rlo = !(e_ && atoi(e_) == 0); }
-        if (rlo && g_log_brief && !quiet && !vflag && lpm && cc.started) race_begin(&rlog, &cc, t0, L.maxim); }
+        if (g_log_brief && !quiet && !vflag && lpm && cc.started) race_begin(&rlog, &cc, t0, L.maxim); }
     SedumiProb P; LpMap M;
     const double tp0 = wtime();
     double *ub = NULL;
@@ -4871,7 +4872,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
      * (simplex_pre.c: parallel rows and columns, doubleton equations, slack columns, forcing and redundant rows), then
      * lpio.c's own reductions on it. The postsolve carries the primal point back with every reduced status basic: each
      * removed column then takes a value that keeps its row and its bounds (only x is returned on this route).
-     * BRISK_LPSXPRE=0 or -lppresolve 2 (22 October 2026: level 3 is the default and has it): lpio.c's presolve alone, as before. */
+     * -lppresolve 2 (22 October 2026: level 3 is the default and has it): lpio.c's presolve alone, as before. */
     LpProb Lr; SxPre *SP = NULL; LpProb *Lw = &L;
     /* (the same night) not when the problem as read folds to at most half its rows and columns: the folding (lpsolve.c,
      * the coarsest equitable partition) is then the larger reduction, and the simplex method's presolve, which merges
@@ -4880,34 +4881,23 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
      * needs its reductions to converge). The partition of the problem as read: rows by their two sides, columns by cost
      * and bounds. (22 October 2026: only when that presolve would run; at -lppresolve 2 it cost lp_cheb_10000x300, 6.04
      * million nonzeros, 0.35 s for an answer not used, ISSUES 421) */
-    int lpsym = 0, lpsym_keepdep = 0, lpfoldsc = 0;   /* (lpfoldsc: the problem as read on the scaled data was built, BRISK_LPFOLDSCALE) */
+    int lpsym = 0, lpsym_keepdep = 0;
     /* (4 November 2026) the folding below stops when the dual simplex method beside it has its result (its stop flag) */
     const volatile int *lpsf0 = lp_get_stop(); if (cc.started) lp_set_stop(&conc_any);
-    if (lpm == 1 && pre >= 3 && !getenv("BRISK_LPNOFOLD") && !(getenv("BRISK_LPSXPRE") && atoi(getenv("BRISK_LPSXPRE")) == 0) && L.m > 0 && L.n > 0) {
-      /* (7 November 2026) BRISK_LPFOLDSCALE=1: when the problem as read does not fold, its partition on the scaling that does
-       * not depend on the input's (lp_canon_problem; the rows' or columns' rescaled copies of a problem that folds) */
-      static int fsc0 = -1; if (fsc0 < 0) fsc0 = getenv("BRISK_LPFOLDSCALE") && atoi(getenv("BRISK_LPFOLDSCALE")) > 0;
-      LpProb Lsc; int has_lsc = 0;
-      for (int att = 0; att < 2; att++) {
-        const LpProb *Lf = att ? &Lsc : &L;
-        if (att == 1) { if (lpsym || !fsc0) break;
-            const LpProb *Sp = NULL; const int g_ = sxpre_canon_get(&lpcanon, &L, &Sp, NULL, NULL, getenv("BRISK_LPDBG") != NULL);
-            if (g_ == 0) break;
-            if (g_ > 0) Lsc = *Sp;     /* (the shared one's arrays, freed with it) */
-            else { if (!sxpre_canon_problem(&L, &Lsc, 0.5, getenv("BRISK_LPDBG") != NULL)) break; has_lsc = 1; } }
+    if (lpm == 1 && pre >= 3 && !getenv("BRISK_LPNOFOLD") && L.m > 0 && L.n > 0) {
+      {
+        const LpProb *Lf = &L;
         double *hb = malloc(sizeof(double) * ((size_t)Lf->m + 1)), *hc = malloc(sizeof(double) * ((size_t)Lf->n + 1)), *hu = malloc(sizeof(double) * ((size_t)Lf->n + 1));
         int *rcl = malloc(sizeof(int) * ((size_t)Lf->m + 1)), *ccl = malloc(sizeof(int) * ((size_t)Lf->n + 1)), nrc = 0, ncc = 0;
         for (int i = 0; i < Lf->m; i++) hb[i] = lp_bounds_key(Lf->rl[i], Lf->ru[i]);
         for (int j = 0; j < Lf->n; j++) { hc[j] = Lf->c[j]; hu[j] = lp_bounds_key(Lf->l[j], Lf->u[j]); }
-        lpsym = (getenv("BRISK_LPFOLDOLD") ? lp_fold_partition(Lf->m, Lf->n, 0, Lf->Ap, Lf->Ai, Lf->Ax, hb, hc, hu, rcl, ccl, &nrc, &ncc)
-                 : lp_fold_partition_stop(Lf->m, Lf->n, 0, Lf->Ap, Lf->Ai, Lf->Ax, hb, hc, hu, rcl, ccl, &nrc, &ncc, 0.5)) && (double)nrc + ncc <= 0.5 * ((double)Lf->m + Lf->n);
-        if (att == 1) lpfoldsc = lpsym;   /* (the interior-point method tries the scaled folding only then) */
+        lpsym = lp_fold_partition_stop(Lf->m, Lf->n, 0, Lf->Ap, Lf->Ai, Lf->Ax, hb, hc, hu, rcl, ccl, &nrc, &ncc, 0.5) && (double)nrc + ncc <= 0.5 * ((double)Lf->m + Lf->n);
         if (getenv("BRISK_LPDBG")) printf("   [the problem as read: %d row and %d column classes of %d and %d%s]\n", nrc, ncc, Lf->m, Lf->n, lpsym ? ": folded first, the simplex method's presolve skipped" : "");
         /* (28 October 2026, ISSUES 626) the dependent equality rows when the problem folds: dropping them may break the partition
          * (qap15, LP: one dependent row of a class of equivalent rows dropped, the fold 6,330 -> 2,121 rows lost, 1.3 -> 33 s) or
          * restore it (copies of quantile regressions with redundant equations, LP: 1,341 row classes with them, 442 without, the
          * original's). The partition without them decides: the standard presolve drops them unless it has more classes */
-        if (lpsym && !(getenv("BRISK_LPDEPROWS") && atoi(getenv("BRISK_LPDEPROWS")) == 0)) {
+        if (lpsym) {
             int me = 0; for (int i = 0; i < Lf->m; i++) if (Lf->rl[i] == Lf->ru[i] && Lf->rl[i] > -LP_INF) me++;
             lpsym_keepdep = 1;
             if (me >= 2) {
@@ -4941,12 +4931,11 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
         }
         free(hb); free(hc); free(hu); free(rcl); free(ccl);
       }
-      if (has_lsc) { free(Lsc.Ax); free(Lsc.rl); free(Lsc.c); free(Lsc.l); }
     }
     lp_set_stop(lpsf0);
     if (getenv("BRISK_LPDBG")) printf("   [t %.3f s: the folding check of the problem as read done]\n", wtime() - t0);
     int pv_st = 0, pv_sx = 0; double pv_t = 0; char pv_why[96] = "";   /* (a presolve's verdict, checked on the problem as read) */
-    if (lpm == 1 && pre >= 3 && !lpsym && !(getenv("BRISK_LPSXPRE") && atoi(getenv("BRISK_LPSXPRE")) == 0)) {
+    if (lpm == 1 && pre >= 3 && !lpsym) {
         char why[160] = "";
         /* (28 October 2026, the night) the presolves on this thread stop when the dual simplex method beside it has its
          * result (their flags per thread, restored after each call: neos-4984115-canche, LP, the standard presolve 45 s
@@ -4958,7 +4947,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
         /* (27 October 2026, the night) its verdict of infeasible or unbounded is checked on the problem as read with the
          * standard presolve (Solve 1 and 2 in the Summary): the presolve decides in exact arithmetic on data rounded to the
          * file's digits and gives no certificate (dell, LP: found infeasible, optimal within 4e-9 for Gurobi, HiGHS and
-         * the simplex method on the problem as read). BRISK_LPNOASREADCHECK=1: the verdict returned, as before */
+         * the simplex method on the problem as read) */
         /* (28 October 2026, the night) an unbounded verdict stands without that solve when the problem as read has a column
          * that is a ray by the signs of its data alone (lp_ray_column: exact; the solve to confirm took 10-64 s on unbounded
          * held-out LPs) */
@@ -4966,7 +4955,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
         if (ps == 2 && (rayj = lp_ray_column(&L)) >= 0)
             snprintf(why, sizeof why, "column %s of the problem as read improves the objective without limit, and no row or bound stops it",
                      L.cname && L.cname[rayj] ? L.cname[rayj] : "(unnamed)");
-        if ((ps == 1 || ps == 2) && rayj < 0 && !getenv("BRISK_LPNOASREADCHECK")) {
+        if ((ps == 1 || ps == 2) && rayj < 0) {
             pv_st = ps; pv_sx = 1; pv_t = wtime() - tp0; snprintf(pv_why, sizeof pv_why, "%s", why);
             if (!quiet) printf("  the presolve of parallel rows and columns, doubleton equations and slack columns found the problem %s (%s): solving the problem as read with the standard presolve, to confirm\n",
                                ps == 1 ? "infeasible" : "unbounded", why);
@@ -4975,13 +4964,14 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
             if (!quiet) printf("status: %s (presolve: %s)   iterations: 0   time: %.3fs\n", ps == 1 ? "PRIMAL INFEASIBLE" : "DUAL INFEASIBLE", why, wtime() - t0);
             const int rcp = ps == 1 ? 11 : 12;
             if (g_brisk_result) { g_brisk_result->status = ps; snprintf(g_brisk_result->status_str, sizeof g_brisk_result->status_str, "%s", ps == 1 ? "PRIMAL INFEASIBLE" : "DUAL INFEASIBLE"); g_brisk_result->exit_code = rcp; }
-            sxpre_free(SP); lp_conc_free(&cc); lp_conc_free(&cc2); sxpre_canon_free(&lpcanon); lp_free(&L); free(av);
+            sxpre_free(SP); lp_conc_free(&cc); lp_conc_free(&cc2); lp_free(&L); free(av);
             return rcp;
         }
         if (ps == 0) Lw = &Lr; else { sxpre_free(SP); SP = NULL; }
         /* (31 October 2026, ISSUES 638) the Summary says when equations were combined: the problem is the same, its form not */
         { extern int sxpre_nsparsify(const SxPre *P);
           if (SP && sxpre_nsparsify(SP) > 0 && !quiet) brisk_note("the presolve replaced %d equations by their difference with another (entries that cancel exactly)", sxpre_nsparsify(SP)); }
+        if (SP && sxpre_nnarrow(SP) > 0 && !quiet) brisk_note("%d columns whose bounds differ by less than %.0e (relative) were taken as fixed", sxpre_nnarrow(SP), sxpre_narrow_tol());
         if (ps == 0 && getenv("BRISK_LPDBG")) {
             double bm = 0, rm = 0; for (int j = 0; j < Lr.n; j++) { if (Lr.l[j] > -1e30) bm = fmax(bm, fabs(Lr.l[j])); if (Lr.u[j] < 1e30) bm = fmax(bm, fabs(Lr.u[j])); }
             for (int i = 0; i < Lr.m; i++) { if (Lr.rl[i] > -1e30) rm = fmax(rm, fabs(Lr.rl[i])); if (Lr.ru[i] < 1e30) rm = fmax(rm, fabs(Lr.ru[i])); }
@@ -4991,8 +4981,10 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     }
     const volatile int *lps0 = lp_get_stop(); if (cc.started) lp_set_stop(&conc_any);
     /* (28 October 2026, ISSUES 626) no search for dependent rows when the simplex method's presolve removed them, nor when the
-     * problem as read folds and dropping them would break the partition (lpsym_keepdep, above) */
-    lp_set_nodeprows(SP != NULL || lpsym_keepdep);
+     * problem as read folds and dropping them would break the partition (lpsym_keepdep, above). (24 November 2026) It left the
+     * dependent equations that imply bounds far tighter than the columns' own (sxpre_dep_kept): with those the search is made
+     * here, after the bounds are taken */
+    lp_set_nodeprows((SP != NULL && !sxpre_dep_kept(SP)) || lpsym_keepdep);
     if (lpm) lp_to_std(Lw, pre, quiet ? 0 : 1, &P, &M, &ub); else lp_to_sedumi(Lw, pre, quiet ? 0 : 1, &P, &M);
     if (getenv("BRISK_LPRACET") && cc.started) fprintf(stderr, "   [race timing: the standard form done at %.5f s after the job's start]\n", wtime() - cc.t0);
     lp_set_nodeprows(0);
@@ -5001,7 +4993,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
     int asread_raw = 0;   /* (the problem as read without presolve: after a decline, or a presolve's verdict) */
     /* (27 October 2026, the night) the standard presolve's verdict of infeasible or unbounded: the problem as read is solved
      * without it, as the simplex method's presolve's above */
-    if (lpm && pre > 0 && (M.status == 1 || M.status == 2) && !pv_st && !getenv("BRISK_LPNOASREADCHECK") && !(M.status == 2 && lp_ray_column(&L) >= 0)) {
+    if (lpm && pre > 0 && (M.status == 1 || M.status == 2) && !pv_st && !(M.status == 2 && lp_ray_column(&L) >= 0)) {
         pv_st = M.status; pv_sx = 0; pv_t = wtime() - tp0; pv_why[0] = 0;
         if (!quiet) printf("  the standard presolve found the problem %s: solving the problem as read without the presolve, to confirm\n", M.status == 1 ? "infeasible" : "unbounded");
         sedumi_free(&P); lp_map_free(&M); free(ub); ub = NULL;
@@ -5023,16 +5015,17 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
         rc = M.status == 1 ? 11 : 12;
         if (g_brisk_result) { g_brisk_result->status = M.status; snprintf(g_brisk_result->status_str, sizeof g_brisk_result->status_str, "%s", M.status == 1 ? "PRIMAL INFEASIBLE" : "DUAL INFEASIBLE"); g_brisk_result->exit_code = rc; }
     } else {
-        SedumiRes R;
+        SedumiRes R; int lp_nofit = 0;     /* (lp_nofit: the interior-point method's factor does not fit in the memory left; no SOCP solver then) */
         if (P.n == 0) {          /* everything was fixed by the presolve */
             memset(&R, 0, sizeof R); R.status = 0; snprintf(R.status_str, sizeof R.status_str, "OPTIMAL");
             R.x = calloc(1, sizeof(double)); R.y = calloc((size_t)P.m + 1, sizeof(double)); R.z = calloc(1, sizeof(double));
             if (!quiet) printf("status: OPTIMAL (solved by the presolve)   iterations: 0\n");
         } else {
             int done = 0;
+            lp_nofit = 0;
             if (lpm) {
                 /* the dedicated interior-point method on the bounded form; the SOCP solver when it gives up */
-                LpIpmOpts o; LpIpmInfo inf; memset(&o, 0, sizeof o); o.foldscale = lpfoldsc;
+                LpIpmOpts o; LpIpmInfo inf; memset(&o, 0, sizeof o);
                 o.tol = 1e-8; o.kcorr = lpcorr; o.verbose = quiet ? 0 : 1;
                 if (cc.started) o.stop = &conc_any;
                 RaceIpm rq; memset(&rq, 0, sizeof rq); rq.rl = &rlog; rq.a = &cc; rq.b = &cc2;
@@ -5052,16 +5045,16 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                 for (int attempt = 0; ; attempt++) {
                     memset(&R, 0, sizeof R);
                     R.x = calloc((size_t)P.n + 1, sizeof(double)); R.y = calloc((size_t)P.m + 1, sizeof(double)); R.z = calloc((size_t)P.n + 1, sizeof(double));
-                    o.objoff = getenv("BRISK_LPNOOBJOFF") ? 0.0 : lp_std_objoff(Lw, &M, P.n);
+                    o.objoff = lp_std_objoff(Lw, &M, P.n);
                     const double ta = wtime();
                     /* (24 October 2026) on the problem the simplex method's presolve left, the method's own analysis is
                      * compared with that of the problem as read, as on the interior-point route of the simplex method: when
                      * the presolved iteration is expensive and the problem as read's costs at most half (the presolve's
                      * substitutions can fill the normal equations), the method declines and runs on the problem as read
                      * (rail02, LP: 1.05e11 against 3.47e10 flops an iteration; 549 s at four threads, Gurobi 43 s).
-                     * BRISK_LPASREAD=0: off */
+                     */
                     void *arx = NULL;
-                    if (SP && attempt == 0 && !(getenv("BRISK_LPASREAD") && atoi(getenv("BRISK_LPASREAD")) == 0)) {
+                    if (SP && attempt == 0) {
                         arx = sx_asread_new(&L, Lw, quiet ? 0 : 1);
                         o.analyzed = sx_asread_cb; o.analyzed_ctx = arx;
                     }
@@ -5071,7 +5064,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                     if (getenv("BRISK_LPDBG")) printf("   [t %.3f s: the interior-point method starts]\n", wtime() - t0);
                     const int itab0 = g_itab; g_itab = g_log_brief && !quiet;   /* (3 November 2026: the default log's iteration table) */
                     if (getenv("BRISK_LPRACET") && cc.started) fprintf(stderr, "   [race timing: the method starts at %.5f s after the job's start]\n", wtime() - cc.t0);
-                    int st = lpipm_solve(P.m, P.n, P.nf, P.Ap, P.Ai, P.Ax, P.b, P.c, ub, &o, R.x, R.y, R.z, &inf), viol_next = 0;
+                    int st = lpipm_solve(P.m, P.n, P.nf, P.Ap, P.Ai, P.Ax, P.b, P.c, ub, &o, R.x, R.y, R.z, &inf);
                     if (getenv("BRISK_LPRACET") && cc.started) fprintf(stderr, "   [race timing: the method returned %d after %d iterations at %.5f s after the job's start]\n", st, inf.iters, wtime() - cc.t0);
                     g_itab = itab0;
                     if (getenv("BRISK_LPDBG")) printf("   [t %.3f s: the interior-point method ends, status %d]\n", wtime() - t0, st);
@@ -5081,16 +5074,19 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                      * method still beside it. Before, such a point sent the run to wait for the simplex method, while a failed
                      * factorization of the same attempt went on to the standard presolve: satellites2-60-fs (LP) 2.9 s as written
                      * (the factorization failed, the second attempt 1.5 s), 11-12 s on permuted copies (a point 6.6e-6 off).
-                     * BRISK_LPVIOLNEXT=0: as before */
-                    {   static int vnext = -1; if (vnext < 0) { const char *e_ = getenv("BRISK_LPVIOLNEXT"); vnext = !(e_ && atoi(e_) == 0); }
-                        if (vnext && st == 0 && SP && attempt == 0 && R.x && !(arx && sx_asread_declined(arx))) {
+                     */
+                    {   if (st == 0 && SP && attempt == 0 && R.x && !(arx && sx_asread_declined(arx))) {
                             lp_point_as_read(&L, Lw, &M, SP, R.x, x);
                             const double v = lp_rowviol_act(&L, x);
                             memset(x, 0, sizeof(double) * (size_t)L.n);
-                            if (v > lp_accept_lim()) { st = 4; viol_next = 1; snprintf(inf.why, sizeof inf.why, "its point violates a row of the problem as read by %.1e of its activity", v); }
+                            if (v > lp_accept_lim()) { st = 4; snprintf(inf.why, sizeof inf.why, "its point violates a row of the problem as read by %.1e of its activity", v); }
                         }
                     }
                     const int declined = arx && sx_asread_declined(arx);
+                    /* (16 November 2026) the dense-column choice the comparison made on the problem as read, handed to the attempt
+                     * that solves it (the same standard form, no presolve), so that it is not made again (rail03, LP: 2.1 s);
+                     * every other attempt makes its own (o.dthr 0) */
+                    o.dthr = declined ? sx_asread_dthr(arx) : 0.0;
                     o.analyzed = NULL; o.analyzed_ctx = NULL; sx_asread_free(arx);
                     if (declined) { inf.iters = 0; snprintf(inf.why, sizeof inf.why, "the problem as read costs less an iteration"); }
                     /* (27 October 2026, the night) stopped by the dual simplex method beside it, which ended with a result:
@@ -5102,7 +5098,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                     /* (24 October 2026) the last attempt of the method stopped without progress within a hundred times the
                      * tolerance: its best point is returned at reduced accuracy (the advice gives the simplex method's optimal
                      * basic solution) instead of the SOCP solver's solve from the start (rail02, LP: stopped after 54
-                     * iterations at 1e-6, then 372 s in the SOCP solver). BRISK_LPNEARKEEP=0: the SOCP solver, as before */
+                     * iterations at 1e-6, then 372 s in the SOCP solver) */
                     /* (31 October 2026, ISSUES 640) not when the dense columns' correction lost its accuracy: the SOCP solver keeps
                      * them apart in its augmented system, stably (l1_regression P316, LP: "reduced accuracy" at a gap of 6.2e-7
                      * here, OPTIMAL in 0.03 s by the SOCP solver) */
@@ -5112,15 +5108,12 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                      * the start. Q083_energy (LP, 242 dense columns): lost at iteration 45 (gap 4.8e-8), the crossover 6.7 s
                      * (101,174 pushes, 229 simplex iterations), where the SOCP solver took 17 s an iteration until the dual
                      * simplex method beside it ended at 701 s. When the crossover does not end optimal, the SOCP solver as
-                     * before. BRISK_LPXOLOST=0: the SOCP solver always */
+                     * before */
                     /* (1 November 2026) and likewise a point where the method stalled near the optimum for another reason (no
                      * progress, the step lengths): neos-5052403-cygnet (LP) stalled twice at a gap of 2e-8 (22 iterations, 8.5 s,
                      * then 20 s after the standard presolve) and its point was returned at reduced accuracy after the dual simplex
                      * method beside it had its twice the time, 90 s in all. When the crossover does not end optimal, the route
-                     * goes on as before (the second attempt, or the point at reduced accuracy). BRISK_LPXOSTALL=0: only after the
-                     * loss of the dense columns' correction */
-                    static int xostall = -1; if (xostall < 0) { const char *e = getenv("BRISK_LPXOSTALL"); xostall = !(e && atoi(e) == 0); }
-                    static int xobud = -1; if (xobud < 0) { const char *e = getenv("BRISK_LPXOBUDGET"); xobud = !(e && atoi(e) == 0); }
+                     * goes on as before (the second attempt, or the point at reduced accuracy) */
                     const double xo_err = brisk_nmax(brisk_nmax(inf.pinf, inf.dinf), inf.gap);
                     const int xo_band = xo_err <= 100.0 * o.tol;
                     /* (2 November 2026) after a loss of the dense columns' correction outside the band (errors up to 1e-2),
@@ -5128,37 +5121,27 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                      * solver's new start costs; the SOCP solver as before when it does not finish within it (the run then
                      * longer by at most that time). On the 54 LPs with dense columns and the held-out energy LPs
                      * (-lpmethod 1): 563 -> 523 s, no status changed; rmine13 88.6 -> 54.1 s, ns1905797 0.97 -> 0.63 s,
-                     * neos-4306827-ravan 2.9 -> 4.1 s (the attempt fails). BRISK_LPXOBUDGET=0: not. A decision on the clock (the
+                     * neos-4306827-ravan 2.9 -> 4.1 s (the attempt fails). A decision on the clock (the
                      * crossover can end differently from run to run near its budget): approved by the owner on 11 November 2026 */
-                    const int xo_budgeted = !xo_band && xobud && inf.dense_lost && xo_err <= 1e-2;
+                    const int xo_budgeted = !xo_band && inf.dense_lost && xo_err <= 1e-2;
                     /* (3 November 2026) and a point optimal by the method's own measures that violates a row of the problem as
-                     * read beyond 1e-6 of its activity (viol_next): the crossover from it first, the second attempt after the
+                     * read beyond 1e-6 of its activity: the crossover from it first, the second attempt after the
                      * standard presolve only when the crossover does not end optimal. The method's measures are relative to
                      * the largest right-hand side, so on badly scaled data a row of small activity can be off after the
                      * postsolve while the point is optimal to 1e-8 by them: ofi (LP, right-hand sides to 6e11) converged in 35
                      * iterations, its point 1.9e-6 off a row, and the second attempt and the SOCP solver then took 100 s more.
-                     * BRISK_LPVIOLXO=0: the second attempt at once, as before */
-                    static int violxo = -1; if (violxo < 0) { const char *e = getenv("BRISK_LPVIOLXO"); violxo = !(e && atoi(e) == 0); }
-                    if (!declined && st == 4 && (!viol_next || violxo) && (inf.dense_lost || xostall || (viol_next && violxo)) && (xo_band || xo_budgeted)
-                        && !(getenv("BRISK_LPXOLOST") && atoi(getenv("BRISK_LPXOLOST")) == 0)) {
+                     */
+                    /* (7 December 2026) not when the crossover is switched off explicitly (-crossover 0): the request is
+                     * kept, the solve goes on to the second attempt and the status says what happened */
+                    if (!declined && st == 4 && (xo_band || xo_budgeted) && lp_xo == 0 && !quiet)
+                        printf("  the LP interior-point method stopped near the optimum; its point is not taken to the crossover (-crossover 0)\n");
+                    if (!declined && st == 4 && (xo_band || xo_budgeted) && lp_xo != 0) {
                         double *yL = calloc((size_t)L.m + 1, sizeof(double)), *x0 = calloc((size_t)L.n + 1, sizeof(double));
                         lp_point_y_as_read(&L, Lw, &M, SP, R.x, R.y, x0, yL);
                         SimplexOpts so; memset(&so, 0, sizeof so);
                         so.xstart = x0; so.ystart = yL; so.nopresolve = 1; so.verbose = o.verbose >= 2 ? 1 : 0;
                         if (tlim_lp > 0) so.timelimit = fmax(tlim_lp - (wtime() - t0), 1e-3);
-                        /* (7 November 2026, BRISK_LPXOSTALLBUD=1, off) and the crossover from a point where the method stalled
-                         * within the band, with the same budget: it is taken because from next to an optimal basis it costs a
-                         * fraction of the second attempt; when it costs more than the method spent, the second attempt follows as
-                         * when it does not end optimal. The rescaled copy of neos-799711 (LP, columns rescaled; the dual form's
-                         * 4,142 free y as exact free columns): the method stalled at 8e-7 after 4.3 s and the crossover failed
-                         * after 10.9 s (6,810 primal infeasibilities up to 5.7e9 after its pushes), the second attempt then 0.7 s.
-                         * Temporary: the crossover's failure on the rescaled copy is not explained */
-                        static int xosb = -1; if (xosb < 0) { const char *e_ = getenv("BRISK_LPXOSTALLBUD"); xosb = e_ ? atoi(e_) : 0; }
-                        if (xo_budgeted || (xosb > 0 && xo_band)) so.timelimit = so.timelimit > 0 ? fmin(so.timelimit, fmax(wtime() - ta, 1.0)) : fmax(wtime() - ta, 1.0);
-                        /* (with it, the budget for all the crossover's calls together: the reset to the time limit after the
-                         * crossover on the reduced problem below gave the call on the problem as read the whole time limit again;
-                         * the dense columns' budget has the same reset) */
-                        const double xo_bud = xosb > 0 && (xo_budgeted || xo_band) ? so.timelimit : 0.0;
+                        if (xo_budgeted) so.timelimit = so.timelimit > 0 ? fmin(so.timelimit, fmax(wtime() - ta, 1.0)) : fmax(wtime() - ta, 1.0);
                         if (cc.started) so.stop = &conc_any;
                         if (!quiet) printf("  the LP interior-point method stopped after %d iterations near the optimum (%s; errors pinf %.1e dinf %.1e gap %.1e): its point goes to the crossover\n",
                                            inf.iters, inf.why, inf.pinf, inf.dinf, inf.gap);
@@ -5167,8 +5150,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                         /* (4 November 2026) a tall problem's crossover through its dual problem (simplex_crossover_dual): a basis
                          * of as many rows as it has columns, where the problem's own needs a dual push for every row whose dual is
                          * not zero (rmine13, LP: 163,343 dual pushes, 14.5 s). Not applied, or not optimal: the crossover on the
-                         * problem as read, as before. BRISK_LPXODUAL=0: off */
-                        static int xod = -1; if (xod < 0) { const char *e_ = getenv("BRISK_LPXODUAL"); xod = !(e_ && atoi(e_) == 0); }
+                         * problem as read, as before */
                         int xst = -1, xo_out = 0;
                         /* (4 November 2026) the crossover on the reduced problem the method solved (the simplex method's presolve), from
                          * its point there, before the postsolve: the point is accurate there (its own errors) and the problem smaller;
@@ -5176,11 +5158,10 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                          * method's own presolved route does. On the problem as read, from the postsolved point: ofi (LP), 422,587 rows
                          * against 104,822 reduced, 106,092 pushes and 13,629 simplex iterations, 7.8 s (Gurobi's crossover on its
                          * presolved problem 0.7 s). Not optimal: the crossover on the problem as read, as before.
-                         * BRISK_LPXOREDUCED=0: off */
-                        static int xored = -1; if (xored < 0) { const char *e_ = getenv("BRISK_LPXOREDUCED"); xored = !(e_ && atoi(e_) == 0); }
+                         */
                         /* (a tall reduced problem: the crossover through the dual problem below, on the problem as read: rmine13, LP,
                          * 3.65 s that way, 14.9 s on its reduced problem directly) */
-                        if (xored && SP && Lw != &L && !(xod && simplex_dual_route_possible(Lw))) {
+                        if (SP && Lw != &L && !simplex_dual_route_possible(Lw)) {
                             const int mr = Lw->m, nr = Lw->n;
                             double *xr0 = calloc((size_t)nr + 1, sizeof(double)), *yr0 = calloc((size_t)mr + 1, sizeof(double));
                             double *xr = calloc((size_t)nr + 1, sizeof(double)), *yr = calloc((size_t)mr + 1, sizeof(double));
@@ -5197,10 +5178,9 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                                 sxpre_postsolve(SP, xr, yr, csr, rsr, xa, ya, cs, rs);
                                 /* (the postsolved solution taken when optimal on the problem as read, as the simplex methods'
                                  * presolved route does: ofi, LP, the solve from its basis was 4 iterations and 0.47 s of
-                                 * set-up on 422,587 rows. BRISK_LPXODIRECT=0: always that solve) */
-                                static int xodir = -1; if (xodir < 0) { const char *e_ = getenv("BRISK_LPXODIRECT"); xodir = !(e_ && atoi(e_) == 0); }
+                                 * set-up on 422,587 rows) */
                                 SimplexInfo idr;
-                                if (xodir && simplex_postsolved_check(&L, xa, ya, cs, rs, x, &idr)) {
+                                if (simplex_postsolved_check(&L, xa, ya, cs, rs, x, &idr)) {
                                     xo_inf = idr; xo_inf.pushes = ir.pushes; xo_inf.iters = ir.iters; xst = 0;
                                     memcpy(xo_y, ya, sizeof(double) * (size_t)L.m); lp_reduced_costs(&L, xo_y, xo_z);
                                     if (!quiet && so.verbose) printf("  the postsolved basis is optimal on the problem as read (%.2f s)\n", wtime() - tx);
@@ -5224,9 +5204,8 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                             free(xr0); free(yr0); free(xr); free(yr); free(csr); free(rsr);
                             if (xo_out) { xst = 6; memset(&xo_inf, 0, sizeof xo_inf); xo_inf.status = 6; }
                             else if (tlim_lp > 0) so.timelimit = fmax(tlim_lp - (wtime() - t0), 1e-3);
-                            if (!xo_out && xo_bud > 0) so.timelimit = fmax(so.timelimit > 0 && tlim_lp > 0 ? fmin(so.timelimit, xo_bud - (wtime() - tx)) : xo_bud - (wtime() - tx), 1e-3);   /* (BRISK_LPXOSTALLBUD) */
                         }
-                        if (xst < 0 && xod && simplex_dual_route_possible(&L)) {
+                        if (xst < 0 && simplex_dual_route_possible(&L)) {
                             xst = simplex_crossover_dual(&L, &so, x0, yL, x, &xo_inf);
                             xo_ynone = 1;     /* (this route returns no duals) */
                             if (!quiet && so.verbose) printf("  the crossover through the dual problem: status %d (%.2f s)\n", xst, wtime() - tx);
@@ -5247,8 +5226,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                         }
                         memset(x, 0, sizeof(double) * (size_t)L.n);
                     }
-                    const int nearkeep = !declined && st == 4 && !inf.dense_lost && !(SP && attempt == 0) && brisk_nmax(brisk_nmax(inf.pinf, inf.dinf), inf.gap) <= 100.0 * o.tol
-                                         && !(getenv("BRISK_LPNEARKEEP") && atoi(getenv("BRISK_LPNEARKEEP")) == 0);
+                    const int nearkeep = !declined && st == 4 && !inf.dense_lost && !(SP && attempt == 0) && brisk_nmax(brisk_nmax(inf.pinf, inf.dinf), inf.gap) <= 100.0 * o.tol;
                     if (nearkeep) {
                         done = 1; lp_done = 1; R.status = 5; R.iters = inf.iters; R.pobj = inf.pobj; R.dobj = inf.dobj; R.have_x = 1; R.m = P.m; R.n = P.n;
                         R.err[0] = inf.pinf; R.err[2] = inf.dinf; R.err[4] = inf.gap;
@@ -5305,6 +5283,16 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                         }
                         sedumi_free(&P2); lp_map_free(&M2); free(ub2);
                     }
+                    /* (1 December 2026) not when its factor does not fit in the memory left: the SOCP solver factorizes a system
+                     * at least as large (the same normal equations) and makes its copies of the problem first, so it ran for
+                     * minutes and ended out of memory (parallel_rows-19 and nine other LPs of the outside benchmark of 30
+                     * November: 140 to 375 s to fail), or the process was killed. The dual simplex method beside it, when one
+                     * runs, still gives the result; otherwise the solve ends here and says so (lp_nofit, below) */
+                    if (strstr(inf.why, "does not fit")) {
+                        if (!quiet) printf("  the LP interior-point method stopped after %d iterations (%s)%s\n", inf.iters, inf.why, cc.started ? ": the dual simplex method beside it goes on" : "");
+                        lp_nofit = 1; R.status = 4; snprintf(R.status_str, sizeof R.status_str, "NUMERICAL DIFFICULTIES");
+                        break;
+                    }
                     if (!quiet) printf("  the LP interior-point method stopped after %d iterations (%s): solving with the SOCP solver (homogeneous model)\n", inf.iters, inf.why);
                     lp_to_sedumi(Lw, pre, 0, &P, &M);
                     break;
@@ -5320,9 +5308,8 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
              * set: the SOCP solver's certificate after 0.4 and 2.6 s, the run 60 and 66 s, Gurobi 0.03 and 0.26 s). The
              * first to end with a result gives it (below); the SOCP solver cannot be stopped from here, so a simplex
              * method that ends first is taken once it has ended (superseded later that night: the SOCP solver stops when
-             * the simplex method has its result, socp_stop_call below). BRISK_LPSOCPWAIT=1: the SOCP solver after the
-             * simplex method, as before */
-            if (!done && cc.started && (brisk_flag_get(&cc.done) || getenv("BRISK_LPSOCPWAIT"))) {
+             * the simplex method has its result, socp_stop_call below) */
+            if (!done && !lp_nofit && cc.started && brisk_flag_get(&cc.done)) {
                 cc.nthr = cc2.started == 1 ? (nt_all > 3 ? nt_all / 2 : 1) : nt_all;     /* (28 October 2026: the interior-point method's threads to the simplex method) */
                 cc2.nthr = cc.nthr; lp_conc_unidle(&cc2);
                 lp_conc_join2(&cc, &cc2, 0);
@@ -5331,7 +5318,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
             }
             /* (28 October 2026, later in the night) the SOCP solver stops when the simplex method beside it has its result
              * (socp_stop_call: the flag the simplex job raises; Ctrl-C's flag stays the solver's own) */
-            if (!done) {
+            if (!done && !lp_nofit) {
                 volatile int *const ssc0 = socp_stop_call; if (cc.started) socp_stop_call = &conc_any;
                 /* (28 October 2026, the night) within what is left of the run's time limit (above): its options with the
                  * time limit replaced */
@@ -5432,7 +5419,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                     else
                         printf("  Solve 1:           LP interior-point method on %d threads, stopped: the dual simplex method beside it ended first\n", nt_ipm);
                     printf("  Solve 2:           dual simplex method beside it%s (one thread%s), %ld iterations (%ld dual, %ld primal), %d factorizations (%.2f s); its result is returned\n",
-                           cc.o.aggb_only ? " on the problem with the bounded substitution of columns without cost" : cc.o.no_dual_route ? " on the problem itself (not through its dual problem)" : "",
+                           cc.o.no_dual_route ? " on the problem itself (not through its dual problem)" : "",
                            ipm_nores ? ", more once the interior-point method had ended" : "", si->iters, si->iters_dual, si->iters_primal, si->nfactor, cc.t);
                     printf("  Time:              %.2f s\n", wtime() - t0);
                     if (cc.st == 0) { double b_, r_; const char *k_ = lp_errvals(eb, er, &b_, &r_); printf("  Errors:            on the problem as read: bound violation %.1e, row violation %.1e (%s)\n%s\n", b_, r_, k_, snm[0]); }
@@ -5446,6 +5433,9 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                 res->exit_code = rc; res->iters = (int)si->iters; res->m = L.m; res->pobj = si->obj; res->dobj = si->obj; res->time = wtime() - t0;
                 res->sn = L.n; res->have_x = 1; res->sx = cc.x; cc.x = NULL;
                 if (cc.st == 0) { res->y = cc.y; cc.y = NULL; res->sz = cc.z; cc.z = NULL; }
+                /* (8 December 2026, ISSUES 978) an infeasible verdict of the simplex method carries no y here, and its x is a ray
+                 * only when the check on the data says so: nothing else is claimed; an optimum's dual objective measured from y */
+                lp_result_kinds(&L, res);
             }
         }
         if (xo_taken && !sx_taken) {    /* (1 November 2026) the crossover's optimal basic solution after the late loss */
@@ -5476,6 +5466,7 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                 res->exit_code = 0; res->iters = (int)si->iters; res->m = L.m; res->pobj = si->obj; res->dobj = si->obj; res->time = wtime() - t0;
                 res->sn = L.n; res->have_x = 1; res->sx = malloc(sizeof(double) * ((size_t)L.n + 1)); memcpy(res->sx, x, sizeof(double) * (size_t)L.n);
                 if (!xo_ynone) { res->y = xo_y; xo_y = NULL; res->sz = xo_z; xo_z = NULL; }
+                lp_result_kinds(&L, res);      /* (8 December 2026, ISSUES 978: the dual objective measured from y, not copied) */
             }
         }
         if (!sx_taken && R.status >= 0 && R.x) {
@@ -5492,6 +5483,14 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                         R.status = 5; snprintf(R.status_str, sizeof R.status_str, "SOLVED TO REDUCED ACCURACY"); rc = 10;
                         if (!quiet) printf("status: SOLVED TO REDUCED ACCURACY: a row of the problem as read is violated by %.1e of its activity\n"
                                            "  (an optimal basic solution by the simplex method: -lpmethod 5)\n", ea);
+                    }
+                    /* (24 November 2026) and when a bound of the problem as read is violated by more than the same limit
+                     * (relative to 1 + the bound's size): shs1023 (LP) was called optimal with two columns at -0.5625 below
+                     * their bound 0, which a presolve rule's tolerance had let through (lp_to_std, the eliminator) */
+                    else if (eb > lp_accept_lim()) {
+                        R.status = 5; snprintf(R.status_str, sizeof R.status_str, "SOLVED TO REDUCED ACCURACY"); rc = 10;
+                        if (!quiet) printf("status: SOLVED TO REDUCED ACCURACY: a bound of the problem as read is violated by %.1e (relative)\n"
+                                           "  (an optimal basic solution by the simplex method: -lpmethod 5)\n", eb);
                     }
                 }
                 if (!quiet) {
@@ -5511,31 +5510,62 @@ static int brisk_main_lp(int argc, char **argv, int ifile) {
                  * 9e-2), so they are returned only when they pass the measure below; the simplex methods and the crossover give the duals
                  * in every case (-lpmethod 2-5) */
                 if (R.y && (R.status == 0 || R.status == 5) && !L.maxim) {
-                    double *yv = calloc((size_t)L.m + 1, sizeof(double)), *zv = calloc((size_t)L.n + 1, sizeof(double)), *xt = calloc((size_t)L.n + 1, sizeof(double));
+                    double *yv = brisk_try_calloc((size_t)L.m + 1, sizeof(double)), *zv = brisk_try_calloc((size_t)L.n + 1, sizeof(double)), *xt = brisk_try_calloc((size_t)L.n + 1, sizeof(double));
                     /* (and only when they are the duals of the returned point: measured on the problem as read, 1e-6; the presolves'
                      * postsolve of a point that is not a basic solution does not carry every dual back: agg, boeing1, e226 of netlib
                      * up to 6.4 off) */
                     if (yv && zv && xt) { lp_point_y_as_read(&L, Lw, &M, SP, R.x, R.y, xt, yv); lp_reduced_costs(&L, yv, zv);
                         const double de_ = lp_dual_err(&L, x, yv, zv);
-                        if (getenv("BRISK_LPDUALDBG")) fprintf(stderr, "[duals] error %.3e (presolve ops %d)\n", de_, lp_presolve_nops());
-                        if (getenv("BRISK_LPDUALDBG") && atoi(getenv("BRISK_LPDUALDBG")) >= 2) { for (int i_ = 0; i_ < L.m; i_++) fprintf(stderr, "[duals] y[%d] %.6g (rows %.4g %.4g)\n", i_, yv[i_], L.rl[i_], L.ru[i_]); }
                         if (de_ <= 1e-6) { res->y = yv; res->sz = zv; yv = zv = NULL; } }
                     free(yv); free(zv); free(xt);
                 }
                 res->sn = L.n; res->have_x = 1; res->sx = x; x = NULL;
+                /* (8 December 2026, ISSUES 978) the certificates: a ray recovered as a direction (the point's map had added the
+                 * bound shifts), a Farkas y through the standard form's rows (it had been dropped); after the simplex method's
+                 * presolve no map of a Farkas certificate exists, and none is returned. Each checked on the problem as read */
+                if (R.status == 2) {
+                    double *d = brisk_try_malloc(sizeof(double) * ((size_t)L.n + 1));
+                    if (d) { lp_ray_as_read(&L, Lw, &M, SP, P.n, R.x, d); free(res->sx); res->sx = d; }
+                } else if (R.status == 1 && R.y && !SP && (res->y = brisk_try_calloc((size_t)L.m + 1, sizeof(double))))
+                    for (int i = 0; i < L.m; i++) res->y[i] = M.rpos[i] >= 0 ? M.rsgn[i] * R.y[M.rpos[i]] : 0.0;
+                lp_result_kinds(&L, res);
             }
+        }
+        if (lp_nofit && !sx_taken && !xo_taken) {      /* (no method gave a result: the status, the reason and the way on) */
+            const int timed = cc.started && tlim_lp > 0 && wtime() - t0 >= 0.98 * tlim_lp;      /* (the simplex method beside it ran to the time limit) */
+            const char *const stn = timed ? "TIME LIMIT" : "NUMERICAL DIFFICULTIES";
+            const char *const why2 = !cc.started ? "" : timed ? ", and the dual simplex method beside it reached the time limit" : ", and the dual simplex method beside it ended without a result";
+            rc = timed ? 15 : 14;
+            if (!quiet) {
+                printf("status: %s (the LP interior-point method's factor does not fit in the memory%s)   time: %.3fs\n", stn, why2, wtime() - t0);
+                if (!quiet_summary) {
+                    char a_[32], b_[32]; fmt_count(a_, sizeof a_, L.m); fmt_count(b_, sizeof b_, L.n);
+                    if (g_log_brief) g_log_user++;
+                    printf("------------------------------------------------------------------------------------------\n");
+                    printf("Summary\n  Problem as read:   %s rows, %s columns (linear program, %s)\n", a_, b_, L.maxim ? "maximized" : "minimized");
+                    for (int a = 0; a < natt; a++) printf("  Solve %d:           LP interior-point method, %d iterations (%.2f s), stopped: %s\n", a + 1, att[a].iters, att[a].t, att[a].why);
+                    for (int i = 0; i < g_nnotes; i++) printf("                     %s\n", g_notes[i]);
+                    printf("  Time:              %.2f s\n", wtime() - t0);
+                    printf("  Status:            %s\nNo solution: the interior-point method's factor does not fit in the memory%s\n", stn, why2);
+                    if (!cc.started) printf("To solve it by the dual simplex method%s:\n  %s   the dual simplex method (its factors are those of a basis, not of the normal equations)\n", syn_head(), syn_kv("lpmethod", "2", 0));
+                    if (g_log_brief) g_log_user--;
+                }
+            }
+            if (g_brisk_result) { BriskResult *res = g_brisk_result;
+                res->status = timed ? 6 : 4; snprintf(res->status_str, sizeof res->status_str, "%s", stn); res->exit_code = rc; res->m = L.m; res->time = wtime() - t0; }
         }
         sedumi_result_free(&R);
     }
-    lp_conc_free(&cc); lp_conc_free(&cc2); sxpre_canon_free(&lpcanon);
+    lp_conc_free(&cc); lp_conc_free(&cc2);
     free(x); free(ub); free(xo_y); free(xo_z); sedumi_free(&P); lp_map_free(&M); lp_free(&L); free(av);
     if (SP) { lp_free(&Lr); sxpre_free(SP); }
     return rc;
 }
 /* the command line on a CBF file (CBLIB): linear and second-order cones */
 /* (22 October 2026, the SOCP developer) the command line on a QPS file: a QP (a quadratic objective, QUADOBJ, QMATRIX
- * or QSECTION) by the QP solver (by default its active-set method for a small QP with H positive definite, its
- * interior-point method otherwise; -qpas, -qpipm: that method), a QCQP (quadratic constraints,
+ * or QSECTION) by the QP solver (by default the dual Newton method first for a strictly convex separable QP with
+ * equality rows, its active-set method for a small QP with H positive definite, its interior-point method otherwise;
+ * -qpas, -qpipm: that method), a QCQP (quadratic constraints,
  * QCMATRIX) by the SOCP solver through its reformulation (qcqp.c) */
 extern int (*qcqp_socp)(const SedumiProb *P, int argc, char **argv, SedumiRes *R);
 static int qcqp_socp_cli(const SedumiProb *P, int argc, char **argv, SedumiRes *R) { return sedumi_solve(P, argc, argv, R, sedumi_inner_sdp); }
@@ -5551,6 +5581,35 @@ void brisk_qp_fill_result(BriskResult *res, int n, int m, QpRes *R, double t) {
     res->exit_code = st == QP_OPTIMAL || st == QP_REDUCED ? 0 : 1; res->iters = R->iter; res->m = m; res->pobj = R->obj; res->dobj = R->obj; res->time = t;
     res->err[1] = R->pres; res->err[3] = R->dres; res->err[5] = R->gap;
     res->sn = n; res->have_x = 1; res->sx = R->x; R->x = NULL; res->y = R->y; R->y = NULL; res->sz = R->z; R->z = NULL;
+}
+/* (8 December 2026, ISSUES 978: a QP result gave its objective as the dual objective, and its certificates went out
+ * unchecked as the point) what a QP result holds, on P (the internal minimization: a maximized file's objective negated):
+ * status 1, a Farkas certificate (y, and sz = -A'y) when lpg_farkas_check passes; status 2, a ray in sx (H d = 0, c'd < 0)
+ * when lpg_ray_check passes; any other status the point and the dual point with its dual objective, measured
+ * (qp_dual_value). A QCQP's certificates are not returned: no check of them on its quadratic rows exists here. For a
+ * maximized file the dual point and the dual objective in the file's sense (the multipliers negated, as the LP route's:
+ * H x + c - A'y - z = 0 with the file's H and c) */
+void brisk_qp_result_kinds(BriskResult *res, const QpProb *P) {
+    const int st = res->status, n = P->n, m = P->m;
+    if (st < 0) { res->pkind = res->dkind = 0; return; }
+    if (!res->y) res->y = brisk_try_calloc((size_t)m + 1, sizeof(double));      /* (no rows: an empty y, so that a dual point has its y) */
+    LpgForm F; memset(&F, 0, sizeof F);
+    F.n = n; F.m = m; F.Ap = P->Ap; F.Ai = P->Ai; F.Ax = P->Ax; F.c = P->c; F.rl = P->rl; F.ru = P->ru; F.xl = P->xl; F.xu = P->xu;
+    F.sg = 1; F.binf = QP_INF; F.Hp = P->Hp; F.Hi = P->Hi; F.Hx = P->Hx;
+    if (st == 1) {
+        res->pkind = 0; res->dkind = 0;
+        if (!P->nqc && res->y && (res->sz || (res->sz = brisk_try_malloc(sizeof(double) * ((size_t)n + 1)))))
+            res->dkind = lpg_farkas_check(&F, res->y, NULL, res->sz, NULL) ? 2 : 0;
+    } else if (st == 2) {
+        res->dkind = 0; res->pkind = !P->nqc && res->sx && lpg_ray_check(&F, res->sx, NULL) ? 2 : 0;
+    } else {
+        res->pkind = res->sx ? 1 : 0; res->dkind = res->y && res->sz ? 1 : 0;
+        if (res->dkind == 1) {
+            const double d = qp_dual_value(P, res->sx, res->y, res->sz);
+            res->dobj = P->maxim ? -d : d;
+            if (P->maxim) { for (int i = 0; i < m; i++) res->y[i] = -res->y[i]; for (int j = 0; j < n; j++) res->sz[j] = -res->sz[j]; }
+        }
+    }
 }
 /* (23 October 2026, the SOCP developer) the advice after a QP solve that ran twice by the default choice: the active-set
  * method first, not optimal, then the interior-point method; how to ask for the interior-point method at once, in the
@@ -5609,14 +5668,13 @@ static int brisk_main_qp(int argc, char **argv, int ifile) {
     QpRes R;
     extern int g_stab;
     if (brief) {   /* (3 November 2026) the Method line above the iteration table: the choice qp_solve makes (qp.c) */
-        const int m1 = P.nqc ? -1 : o.method == QP_METHOD_AUTO ? (qp_as_small(&P) ? QP_METHOD_ACTIVESET : QP_METHOD_IPM) : o.method;
-        printf("Method:   %s\n", m1 < 0 ? "SOCP solver (each quadratic constraint as a rotated second-order cone)"
-               : m1 == QP_METHOD_ACTIVESET ? "QP active-set method (the dual method of Goldfarb and Idnani)" : "QP interior-point method");
-    }
+        if (P.nqc) printf("Method:   SOCP solver (each quadratic constraint as a rotated second-order cone)\n");
+    }   /* (29 November 2026: a QP's Method line is printed by qp_solve where it chooses, after its presolve: g_qpmeth) */
+    extern int g_qpmeth; const int qpmeth0 = g_qpmeth; g_qpmeth = brief && !P.nqc;
     const int itab0 = g_itab, stab0 = g_stab; g_itab = brief; g_stab = brief;   /* (3 November 2026: the default log's iteration
                                                                                   * tables: the interior-point and the active-set methods) */
     qp_solve(&P, &o, &R);
-    g_itab = itab0; g_stab = stab0;
+    g_itab = itab0; g_stab = stab0; g_qpmeth = qpmeth0;
     const int st = R.status;
     if (o.verbose || brief) {   /* (26 October 2026, the merge for 1.6: -q quiet as for the other formats) */
         printf("------------------------------------------------------------------------------------------\n");
@@ -5630,8 +5688,10 @@ static int brisk_main_qp(int argc, char **argv, int ifile) {
         }
         printf("  Problem as read:   %d row%s, %d variables (%s)\n", P.m, P.m == 1 ? "" : "s", P.n, P.nqc ? "convex QCQP" : "convex QP");
         const int used = R.method ? R.method : o.method;
+        if (!P.nqc && used == QP_METHOD_PRESOLVE) printf("  Solve:             presolve: forcing rows fix every variable at a bound, no iterations\n"); else
         printf("  Solve:             %s, %d iterations\n", P.nqc ? "SOCP solver (each quadratic constraint as a rotated second-order cone)"
-               : used == QP_METHOD_ACTIVESET ? "QP active-set method (the dual method of Goldfarb and Idnani)" : "QP interior-point method", R.iter);
+               : used == QP_METHOD_ACTIVESET ? "QP active-set method (the dual method of Goldfarb and Idnani)"
+               : used == QP_METHOD_DUALNEWTON ? "QP dual Newton method (Newton's method on the dual of the equality rows)" : "QP interior-point method", R.iter);
         if (R.t_as > 0) printf("                     Solve 1: QP active-set method, not optimal (%.2f s)\n"
                                "                     Solve 2: QP interior-point method (%.2f s)\n", R.t_as, R.time);
         if (R.resolves == 2) printf("                     Solve 1: SOCP solver at the tolerance %.0e (%.2f s)\n"
@@ -5656,7 +5716,7 @@ static int brisk_main_qp(int argc, char **argv, int ifile) {
     }
 summary_done:
     if (xout) { FILE *f = brisk_out_open(xout); if (f) { for (int j = 0; j < P.n; j++) fprintf(f, "%.17g\n", R.x[j]); brisk_out_close(f, xout); } }
-    if (g_brisk_result) brisk_qp_fill_result(g_brisk_result, P.n, P.m, &R, wtime() - t0);   /* (a library call on a QP or QCQP file) */
+    if (g_brisk_result) { brisk_qp_fill_result(g_brisk_result, P.n, P.m, &R, wtime() - t0); brisk_qp_result_kinds(g_brisk_result, &P); }   /* (a library call on a QP or QCQP file) */
     qp_res_free(&R); if (!inmem) qp_prob_free(&P);
     return st == QP_OPTIMAL ? 0 : st == QP_REDUCED ? 0 : 1;
 }
@@ -5667,10 +5727,11 @@ static int brisk_main_cbf(int argc, char **argv, int ifile) {
     for (int i = 1; i + 1 < argc; i++) if (i != ifile) {
         if (!strcmp(argv[i], "-x")) xout = argv[i + 1]; else if (!strcmp(argv[i], "-y")) yout = argv[i + 1]; else if (!strcmp(argv[i], "-z")) zout = argv[i + 1];
     }
-    CbfDualMap dm; const int wmap = xout || zout;
+    /* (8 December 2026, ISSUES 978) a library call's result in the file's variables and constraints too: the maps then always */
+    CbfDualMap dm; const int wmap = xout || zout || g_brisk_result, wdm = yout || zout || g_brisk_result;
     const double t0 = wtime();
-    if (cbf_read_vmap(argv[ifile], &P, &c0, &maxim, &nint, wmap ? &vmap : NULL, wmap ? &vmsgn : NULL, &nvar, yout || zout ? &dm : NULL, msg, sizeof msg)) { fprintf(stderr, "brisk: %s\n", msg); return 2; }
-    if (!(yout || zout)) memset(&dm, 0, sizeof dm);
+    if (cbf_read_vmap(argv[ifile], &P, &c0, &maxim, &nint, wmap ? &vmap : NULL, wmap ? &vmsgn : NULL, &nvar, wdm ? &dm : NULL, msg, sizeof msg)) { fprintf(stderr, "brisk: %s\n", msg); return 2; }
+    if (!wdm) memset(&dm, 0, sizeof dm);
     g_cone_tread = wtime() - t0;
     if (maxim) for (int j = 0; j < P.n; j++) P.c[j] = -P.c[j];
     char **av = malloc(sizeof(char *) * ((size_t)argc + 1));
@@ -5727,7 +5788,26 @@ static int brisk_main_cbf(int argc, char **argv, int ifile) {
             res->status = R.status; snprintf(res->status_str, sizeof res->status_str, "%s", R.status_str);
             res->exit_code = rc; res->iters = R.iters; res->m = P.m; res->pobj = obj; res->dobj = (maxim ? -R.dobj : R.dobj) + c0; res->time = R.time;
             for (int i = 0; i < 6; i++) res->err[i + 1] = R.err[i];
-            res->y = R.y; R.y = NULL; res->sn = P.n; res->have_x = 1; res->sx = R.x; R.x = NULL; res->sz = R.z; R.z = NULL;
+            /* (8 December 2026, ISSUES 978) the kinds, a certificate checked on the solver's form of the file (z then -A'y); then
+             * the vectors in the file's variables and constraints, as -x, -y and -z write them: a dual point in the file's sense
+             * (a maximized file's negated, as its objectives), a certificate as it is (a ray improves the file's objective, a
+             * Farkas certificate does not depend on the sense). Until then they stayed in the solver's form, its minimization */
+            sedumi_kinds(&P, R.status, 1, R.x, R.y, R.z, &res->pkind, &res->dkind);
+            double *fx = vmap ? calloc((size_t)nvar + 1, sizeof(double)) : NULL, *fz = vmap ? calloc((size_t)nvar + 1, sizeof(double)) : NULL;
+            double *fy = dm.rmap ? calloc((size_t)dm.ncon + 1, sizeof(double)) : NULL;
+            if (fx && fz && fy && R.x && R.y && R.z) {
+                const double s = res->dkind == 1 ? (maxim ? -1.0 : 1.0) : 1.0;
+                for (int i = 0; i < dm.ncon; i++) fy[i] = dm.rmap[i] >= 0 ? s * R.y[dm.rmap[i]] : 0.0;
+                for (int j = 0, q = 0; j < nvar; j++) {
+                    if (vmap[j] >= 0) { fx[j] = vmsgn[j] * R.x[vmap[j]]; fz[j] = s * vmsgn[j] * R.z[vmap[j]]; continue; }
+                    double v = res->dkind == 1 ? dm.c0col[q] : 0.0;      /* (a variable fixed at zero: c - A'y from the file's data) */
+                    for (long t = dm.zp[q]; t < dm.zp[q + 1]; t++) v -= dm.zx[t] * s * R.y[dm.zi[t]];
+                    fz[j] = v; q++;
+                }
+                res->y = fy; res->sx = fx; res->sz = fz; res->sn = nvar; res->m = dm.ncon; fy = fx = fz = NULL;
+            } else { res->y = R.y; R.y = NULL; res->sn = P.n; res->sx = R.x; R.x = NULL; res->sz = R.z; R.z = NULL; }
+            free(fx); free(fy); free(fz);
+            res->have_x = res->pkind == 1;
         }
     }
     sedumi_result_free(&R); sedumi_free(&P); free(av); free(vmap); free(vmsgn); cbf_dualmap_free(&dm);
@@ -5976,6 +6056,9 @@ opts_only:;
          * explicit -retryacc stays as given. */
         int tol_given = 0, retry_given = 0;
         for (int i = 1; i + 1 < argc; i++) { if (!strcmp(argv[i], "-tol")) tol_given = 1; if (!strcmp(argv[i], "-retryacc")) retry_given = 1; }
+        /* 26 November 2026 (the owner's rule): a tolerance given by the user (-tol, -acc, an interface's tol or acc option,
+         * which reach this parser as -tol and -acc) is met as given, also when the double-double endgame runs */
+        if (tol_given || acc_set >= 0) par.dd_relax = 1.0;
         if (tol_given && par.tol > 0) {
             if (!retry_given && 10.0 * par.tol > par.retry_acc) par.retry_acc = 10.0 * par.tol;
             if (100.0 * par.tol > par.red_acc) par.red_acc = 100.0 * par.tol;
@@ -5993,12 +6076,12 @@ opts_only:;
         return brisk_hp_certify_given(fname, g_brisk_data && fname == g_brisk_data_name ? g_brisk_data : NULL, g_brisk_result, cert_x, cert_y, par.hp_kind, par.hp_digits, par.verbose);
     g_certify_prior = par.bound_prior; g_certify_verbose = par.verbose;
     if (cert_x || cert_y) return certify_given(fname, cert_x, cert_y);
-    { extern int g_ps_rebuild; g_ps_rebuild = par.fr_dual == 2 || ps_rebuild_default(); }   /* the level-by-level rebuild of the removed duals: tried by default since 10 November 2026 (ps_rebuild_default) */
+    { extern int g_ps_rebuild; g_ps_rebuild = 1; }   /* the level-by-level rebuild of the removed duals: tried by default since 10 November 2026 */
     { extern int g_ps_fr_correct; const char *ef = getenv("BRISK_FRFIX"); g_ps_fr_correct = ef ? atoi(ef) != 0 : 0; }   /* 5.17: opt-in (BRISK_FRFIX=1): the default path pays nothing and says plainly that the recovery failed */
     { extern int g_ps_need_x; g_ps_need_x = (xfile != NULL || getenv("BRISK_XOUT") != NULL || par.crossover != 0 || par.bound_side != 0 || (g_brisk_result != NULL && par.returnx > 0)) ? 1
                                          : (g_brisk_result != NULL && par.returnx < 0) ? 2 : 0; }
     g_rank_par = &par;
-    g_natt = 0; g_run_no = 0; g_pre_logged = 0; g_infeas_unconf = 0; { extern int g_dup_inexact; g_dup_inexact = 0; } { extern int g_log_nmethod; g_log_nmethod = 0; } g_fr_dual_lost = 0; g_fr_dual_face = 0; g_fr_prim_face = 0; { extern int g_fr_depth_used; g_fr_depth_used = 0; } g_dec_sym_t = 0; g_dec_fr_t = 0; g_t_all_note = 0; g_amp_warn[0] = 0; g_fe_band = 0; g_first_name = NULL; g_mf_hand_t = -1; g_mf_hand_kept = 0; g_fom_kept = 0;
+    g_natt = 0; g_run_no = 0; g_pre_logged = 0; g_infeas_unconf = 0; { extern int g_dup_inexact; g_dup_inexact = 0; } { extern int g_log_nmethod; g_log_nmethod = 0; } g_fr_dual_lost = 0; g_fr_dual_face = 0; g_fr_prim_face = 0; { extern int g_fr_depth_used; g_fr_depth_used = 0; } g_dec_sym_t = 0; g_dec_fr_t = 0; g_t_all_note = 0; g_amp_warn[0] = 0; g_fe_band = 0; g_first_name = NULL; g_mf_hand_t = -1; g_mf_hand_kept = 0; g_fom_kept = 0; g_fr_undone_depth = 0; g_fr_undone_gain = 0;
     { extern int g_soc_used; g_soc_used = 0; }
     if (!(par.tol > 0)) { fprintf(stderr, "brisk: -tol must be positive\n"); return 1; }
     if (par.fom > 0) {
@@ -6010,10 +6093,10 @@ opts_only:;
         if (par.chordal < 0) par.chordal = 0;     /* the moment form of the conversion is the IPM's; the engine takes the blocks as read */
     }
     g_bm_pipe = 0;
-    if (par.bm == 1 && !getenv("BRISK_BMRAW") && bm_header_nsdp(fname, g_brisk_data && fname == g_brisk_data_name ? g_brisk_data : NULL) >= 2) {
+    if (par.bm == 1 && bm_header_nsdp(fname, g_brisk_data && fname == g_brisk_data_name ? g_brisk_data : NULL) >= 2) {
         /* 16 November 2026 (ISSUES 898): the multi-block Burer-Monteiro method solves the presolved problem (the sign symmetry
          * reduced Nakata's RDM problems 1.6-5 times in m), in the blocks as read otherwise (no dual form, trace bound or
-         * chordal conversion: those serve the Schur complement); BRISK_BMRAW=1: the file as read, as before */
+         * chordal conversion: those serve the Schur complement) */
         g_bm_pipe = 1; par.fom = 0; par.mfipm = 0;
         if (par.dualize < 0) par.dualize = 0;
         if (par.tracebound < 0) par.tracebound = 0;
@@ -6042,7 +6125,7 @@ opts_only:;
          * interior-point method starts cold in its own double level. */
         BriskResult warm; int have_warm = 0;
         memset(&warm, 0, sizeof(warm)); warm.status = -1;
-        if (!getenv("BRISK_HPCOLD")) {
+        {
             char **av = malloc(sizeof(char *) * (size_t)(argc + 2)); int ac = 0;
             for (int i = 0; i < argc; i++) {
                 const char *a = argv[i];
@@ -6061,7 +6144,7 @@ opts_only:;
              * its arrow blocks as vectors and left g_xcone_res set, and the SeDuMi path then read the high-precision
              * solver's matrices as vectors: a cone of dimension 3 came out at half its value. The inner solve now returns
              * matrices and leaves the record as it was) */
-            const int xacc = g_xcone_accept; int *xres = g_xcone_res; g_xcone_accept = 0; g_xcone_res = NULL;
+            const int xacc = g_xcone_accept; int *xres = g_xcone_res; g_xcone_accept = 0; g_xcone_res = NULL; g_hp_xacc = xacc;
             const double tw = wtime();
             int (*hook)(const char *, int) = NULL;
             const int fd = hp_mute_begin(&hook);
@@ -6161,7 +6244,6 @@ opts_only:;
                 if (par.verbose >= 0) printf("matrix-free interior-point method first: %.1e after %.1f s, continuing with the interior-point method with the factored Schur complement\n", rc == 0 ? u->acc : NAN, wtime() - tr0);
                 if (rc == 0) { att_log(g_mf_hand_t >= 0 ? "matrix-free interior-point method, then the interior-point method with the factored Schur complement from its iterate" : "matrix-free interior-point method", wtime() - tr0, u);
                                g_att[g_att_res].before = 1; att_opt(NULL, NULL, "mftry", "0"); textra += wtime() - tr0; }
-                if (getenv("BRISK_MFTRYONLY")) { printf("MFTRYONLY failed after %.2f s (since start %.2f)\n", wtime() - tr0, wtime() - par.t_start); exit(0); }
                 run_free(u);
                 par.mf_try = 0;
                 rc = run_pipeline(fname, &par, do_fr, force_route, u);
@@ -6320,7 +6402,7 @@ opts_only:;
      * (case588_sdet: 388 s for 8e-7 against 9 s for 2e-6; case1354: 2000 s) */
     int near_floor = 0;
     if (u->P.ps && u->P.ps->mom && u->measured && u->acc > 1e-6 && u->acc <= 1e-5
-        && u->P.ps->mom->cost0 > 20.0 * u->P.ps->mom->cost1 && par.chordal < 0 && !getenv("BRISK_FULLFALLBACK")) {
+        && u->P.ps->mom->cost0 > 20.0 * u->P.ps->mom->cost1 && par.chordal < 0) {
         near_floor = 1;
         if (par.verbose >= 0) printf("chordal: the moment form ended at %.1e; the unconverted problem costs %.0fx more per iteration, not re-solved\n",
                                      u->acc, u->P.ps->mom->cost0 / u->P.ps->mom->cost1);
@@ -6398,7 +6480,7 @@ opts_only:;
     if (!par.fom && !par.mfipm && par.acc_level == 2 && do_fr && u->fr_removed > 0 && u->measured && u->acc > 1e-8
         && brisk_nmax(brisk_nmax(u->R.relgap, u->R.pinf), brisk_nmax(u->R.dinf, u->R.relcomp)) <= 1e-8   /* the reduced solve passed 1e-8: */
                                                                                        /* the loss is the recovery's (swissroll: 8e-7 either way, 64 -> 129 s) */
-        && u->status != ST_PINFEAS && u->status != ST_DINFEAS && !getenv("BRISK_NOHIFALLBACK")
+        && u->status != ST_PINFEAS && u->status != ST_DINFEAS
         && (!brisk_stop_flag && !maxit_spent(u, &par) && (par.timelimit <= 0 || wtime() - par.t_start < 0.5 * par.timelimit))) {
         Params p2 = par;
         params_accuracy(&p2, 1);
@@ -6459,19 +6541,18 @@ opts_only:;
      * 5e-5 in both); the re-solve fired on two of the 150 development files where the elimination applies and gained a
      * factor of about 2 for twice the time (the owner's region of attraction, SDP: 3.1e-6 -> 1.6e-6, 21.7 s against
      * 9.5 s for the problem as read alone; roa_vdp_inner_d14_K: 1.2e-6 -> 7.2e-7, 34 s against 15 s; MOSEK 1.4e-4).
-     * roa_acrobot_d6_K, the case of 4.30, no longer ends in the band. BRISK_FEBAND=1: the re-solve as before.
+     * roa_acrobot_d6_K, the case of 4.30, no longer ends in the band.
      * The same in the band when the trace bound binds: its shift of the value is then of the order of the error, which is
      * measured on the file's data and so already holds it (the owner's file through brisk_sedumi: shift 8e-7 relative
      * against 3.3e-6, counted as binding, and solved again for 3.3e-6 -> 2.6e-6; from the command line 2.9e-7, not
      * counted). The binding bound's re-solve is for results far above the band (roa_univar_d16_I: 8.4e-4 -> 2.9e-7) */
-    const int tb_binding = u->measured && u->acc > par.tol && tb_binds(u, u->acc, par.tol);
+    const int tb_binding = u->measured && u->acc > res_tol(&u->R, par.tol) && tb_binds(u, u->acc, par.tol);
     const int in_band = u->measured && u->acc > 1e-6 && u->acc <= 1e-5;
     const int fe_band = u->fe && !u->fe->cheap && u->measured && par.free_elim < 0 && par.dualize < 0 && par.tracebound < 0
         && !u->dual && in_band && u->status != ST_PINFEAS && u->status != ST_DINFEAS;
-    const int fe_band_resolve = fe_band && ENV_ON("BRISK_FEBAND");
-    if (fe_band && !fe_band_resolve) g_fe_band = u->fe->ns > 0 ? u->fe->ns : 1;   /* (the count, for the advice) */
+    if (fe_band) g_fe_band = u->fe->ns > 0 ? u->fe->ns : 1;   /* (the count, for the advice) */
     if (u->fe && !u->fe->cheap && u->measured && par.free_elim < 0 && par.dualize < 0 && par.tracebound < 0
-        && (fe_band_resolve || (tb_binding && (!in_band || ENV_ON("BRISK_FEBAND"))))
+        && tb_binding && !in_band
         && u->status != ST_PINFEAS && u->status != ST_DINFEAS
         && (!brisk_stop_flag && !maxit_spent(u, &par) && (par.timelimit <= 0 || wtime() - par.t_start < 0.5 * par.timelimit))) {
         Params p2 = par;
@@ -6543,11 +6624,9 @@ opts_only:;
     /* 23 October 2026: not for an embedding result at reduced accuracy by its own measure as well (within ten times
      * red_acc on the problem as read and above red_acc in the solver's score, the cone violations included): the
      * embedding reached its floor there, and the in-solver retry no longer runs in that band (solver.c, rgate); a
-     * result the solver scored below red_acc and the problem as read does not (hinf11's case) is still re-solved.
-     * BRISK_RETRYBAND=0: as before */
+     * result the solver scored below red_acc and the problem as read does not (hinf11's case) is still re-solved. */
     const double s_in = brisk_nmax(brisk_nmax(brisk_nmax(u->R.relgap, u->R.relcomp), brisk_nmax(u->R.pinf, u->R.dinf)), brisk_nmax(u->R.err[2], u->R.err[4]));
-    const int hsd_band = u->R.methods == 2 && u->acc <= 10.0 * par.red_acc && s_in > par.red_acc
-                         && !(getenv("BRISK_RETRYBAND") && atoi(getenv("BRISK_RETRYBAND")) == 0);
+    const int hsd_band = u->R.methods == 2 && u->acc <= 10.0 * par.red_acc && s_in > par.red_acc;
     /* (27 October 2026, the night: the infeasible-start method takes no cone as a cone; a cone of order 45,001 as a dense
      * block ran out of memory and the process was killed, losing the embedding's result) */
     const int hsd_cones_too_big = u->R.methods == 2 && g_soc_used && u->O && sdp_form_bytes(u->O) > 0.6 * brisk_mem_limit();
@@ -6555,7 +6634,7 @@ opts_only:;
         printf("the self-dual embedding ended at %.1e on the original data; the infeasible-start method would need its cones as semidefinite blocks (%.0f GB): not re-solved\n", u->acc, sdp_form_bytes(u->O) / 1e9);
     if (hsd_user < 0 && u->measured && acc_apart_fr(u, &par, do_fr) > par.red_acc && u->status != ST_PINFEAS && u->status != ST_DINFEAS
         && (u->R.methods == 1 || u->R.methods == 2) && !hsd_band && !(u->P.ps && u->P.ps->chordal)
-        && !(u->R.free_hsd && u->acc < 1e-4 && !getenv("BRISK_FREERESOLVE"))   /* 4.24: split free pairs: the standard method stalls */
+        && !(u->R.free_hsd && u->acc < 1e-4)   /* 4.24: split free pairs: the standard method stalls */
         && !(u->fr_removed > 0 && u->pr.err[4] >= 0.5 * u->acc)      /* the removed duals: see below */
         && (!brisk_stop_flag && !maxit_spent(u, &par) && (par.timelimit <= 0 || wtime() - par.t_start < 0.5 * par.timelimit))
         && !hsd_cones_too_big) {
@@ -6651,7 +6730,7 @@ opts_only:;
                     undet_apply(u, &par, u->Ofin ? u->Ofin : u->O, NULL, NULL);   /* (the count of the entries) */
                     u->pr.err[1] = u->R.err[3]; u->pr.err[2] = u->R.err[4];
                     u->acc = acc_k;
-                    u->status = acc_k <= par.tol ? ST_OPTIMAL : ST_REDUCED;
+                    u->status = acc_k <= res_tol(&u->R, par.tol) ? ST_OPTIMAL : ST_REDUCED;
                 } else if (!resolve_follows && u->undet && par.fr_dual != 2 && !u->dual) {
                     /* 7 November 2026 (the owner: "No need to rebuild moments that the relaxation does not determine. Just
                      * do not return them"): the duals of the rows the facial reduction removed are not determined by the
@@ -6665,7 +6744,7 @@ opts_only:;
                     undet_apply(u, &par, u->Ofin ? u->Ofin : u->O, NULL, NULL);   /* (the count on the problem as read) */
                     u->pr.err[3] = u->R.err[3]; u->pr.err[4] = u->R.err[4];
                     u->acc = acc_k;
-                    u->status = acc_k <= par.tol ? ST_OPTIMAL : ST_REDUCED;
+                    u->status = acc_k <= res_tol(&u->R, par.tol) ? ST_OPTIMAL : ST_REDUCED;
                 } else {
                     u->status = ST_REDUCED;
                     u->acc = fmax(acc_k, fmin(u->pr.err[4], 1.0));
@@ -6689,7 +6768,7 @@ opts_only:;
          * budget for the last decade */
         if (!lost && frkeep && do_fr && u->fr_removed > 0 && u->measured && u->status != ST_OPTIMAL
             && u->status != ST_PINFEAS && u->status != ST_DINFEAS && u->pr.fr_corrected
-            && u->pr.err[4] > par.tol && u->pr.err[4] >= 0.5 * u->acc) {
+            && u->pr.err[4] > res_tol(&u->R, par.tol) && u->pr.err[4] >= 0.5 * u->acc) {
             if (par.verbose >= 0)
                 printf("postsolve: the duals of the %d removed constraint(s) are rebuilt through complementarity with the primal to a dual error of %.1e on the problem as read (the certificate recovery failed)\n", u->fr_removed, u->pr.err[4]);
             brisk_note("facial reduction: the duals of the %d removed constraint(s) could not be rebuilt from the reduction certificates; y was corrected through "
@@ -6771,7 +6850,7 @@ opts_only:;
             for (int i = 1; i <= 6; i++) u->pr.err[i] = ea[i];
             u->pr.pobj = pd[0]; u->pr.dobj = pd[1];
             u->acc = brisk_acc_err(ea);
-            if (u->acc <= par.tol) u->status = ST_OPTIMAL;
+            if (u->acc <= res_tol(&u->R, par.tol)) u->status = ST_OPTIMAL;
             else if (u->acc <= par.red_acc) u->status = ST_REDUCED;
         }
         textra += wtime() - tx0;
@@ -6850,7 +6929,7 @@ opts_only:;
                         bc->X = Xc; bc->nblk = Oc->nblk;
                         bc->value = u->pr.pobj; bc->resid = u->pr.err[1]; bc->lammin = -u->pr.err[2];
                     } else if (sd == 2 && u->yo) {
-                        double *yc = malloc(sizeof(double) * (Oc->m + 1));
+                        double *yc = brisk_try_malloc(sizeof(double) * (Oc->m + 1));
                         if (yc) {
                             memcpy(yc, u->yo, sizeof(double) * Oc->m);
                             free(bc->y); bc->y = yc;
@@ -6981,9 +7060,10 @@ opts_only:;
     /* 23 October 2026: the setup and what no part covers (the end phase's attempts, the polish probes, a method tried
      * first, the re-solves), so that the parts add up to the total: the probes' 14 s of metric_50's 35 s were found
      * only by stack samples */
-    const double t_other = t_all - tpre - pr.t - R.t_setup - R.t_schur - R.t_chol - R.t_dense - R.t_step;
-    printf("time: total %.3fs (read %.3f, presolve+analysis %.3f) | schur %.3f  chol/solve %.3f  dense %.3f  step %.3f  postsolve %.3f  setup %.3f  other %.3f\n",
-           t_all, tread, tpre, R.t_schur, R.t_chol, R.t_dense, R.t_step, pr.t, R.t_setup, t_other > 0 ? t_other : 0.0);
+    const double t_endph = brisk_endph_time(1);   /* (9 December 2026: the polishes and the endgame, before in "other") */
+    const double t_other = t_all - tpre - pr.t - R.t_setup - R.t_schur - R.t_chol - R.t_dense - R.t_step - t_endph;
+    printf("time: total %.3fs (read %.3f, presolve+analysis %.3f) | schur %.3f  chol/solve %.3f  dense %.3f  step %.3f  polish/endgame %.3f  postsolve %.3f  setup %.3f  other %.3f\n",
+           t_all, tread, tpre, R.t_schur, R.t_chol, R.t_dense, R.t_step, t_endph, pr.t, R.t_setup, t_other > 0 ? t_other : 0.0);
     /* 4.37 (A1): the bound of each side asked for; only a certified one is a bound */
     g_log_user++;   /* (ISSUES 725: the bound the user asked for is the user's) */
     for (int sd = 1; sd <= 2 && par.verbose != 0 && !g_log_brief; sd++) {   /* (3 November 2026: the default log has them in the Summary) */
@@ -7064,11 +7144,21 @@ opts_only:;
         for (size_t q = 0; q < O->nnz; q++) {
             int k = O->blk[q], i = O->ii[q], j = O->jj[q], n = abs(O->bs[k]);
             if (!Zo[k]) continue;
+            /* (8 December 2026, ISSUES 978) under a Farkas certificate y (primal infeasible, certified above) the result's Z is
+             * the certificate's -A'y, without C (C - A'y had been returned); the -z file keeps what the command line wrote */
+            if (O->con[q] < 0 && status == ST_PINFEAS && !zfile) continue;
             double c = O->con[q] < 0 ? O->v[q] : -yo[O->con[q]] * O->v[q];
             if (O->bs[k] < 0) Zo[k][i] += c;
             else { Zo[k][i + (size_t)j * n] += c; if (i != j) Zo[k][j + (size_t)i * n] += c; }
         }
         if (zfile) write_matrix_file(zfile, O, Zo);
+        if (g_brisk_result && status == ST_PINFEAS && zfile)     /* (C taken out again after the file) */
+            for (size_t q = 0; q < O->nnz; q++) {
+                const int k = O->blk[q], i = O->ii[q], j = O->jj[q], n = abs(O->bs[k]);
+                if (!Zo[k] || O->con[q] >= 0) continue;
+                if (O->bs[k] < 0) Zo[k][i] -= O->v[q];
+                else { Zo[k][i + (size_t)j * n] -= O->v[q]; if (i != j) Zo[k][j + (size_t)i * n] -= O->v[q]; }
+            }
         if (g_brisk_result) {
             /* 4.30 library interface: the solution of the problem as read, in memory */
             BriskResult *res = g_brisk_result;
@@ -7089,15 +7179,15 @@ opts_only:;
                 res->bnd[sd - 1].rigorous = rigorous[sd - 1];
                 snprintf(res->bnd[sd - 1].src, sizeof(res->bnd[0].src), "%s%s", prior[sd - 1] ? "a-priori bounds; " : "", prior[sd - 1] == 2 ? "the returned point" : bc->src);
                 if (sd == 1 && bc->X) {      /* (allocations checked: a copy that does not fit is left out, the bound kept) */
-                    res->bnd[0].X = calloc(O->nblk + 1, sizeof(double *));
+                    res->bnd[0].X = brisk_try_calloc(O->nblk + 1, sizeof(double *));
                     for (int k = 0; res->bnd[0].X && k < O->nblk; k++) {
                         const size_t len = O->bs[k] < 0 ? (size_t)-O->bs[k] : (size_t)O->bs[k] * O->bs[k];
-                        res->bnd[0].X[k] = malloc(sizeof(double) * (len + 1));
+                        res->bnd[0].X[k] = brisk_try_malloc(sizeof(double) * (len + 1));
                         if (!res->bnd[0].X[k]) { for (int q = 0; q < k; q++) free(res->bnd[0].X[q]); free(res->bnd[0].X); res->bnd[0].X = NULL; break; }
                         memcpy(res->bnd[0].X[k], bc->X[k], sizeof(double) * len);
                     }
                 }
-                if (sd == 2 && bc->y && (res->bnd[1].y = malloc(sizeof(double) * (O->m + 1)))) memcpy(res->bnd[1].y, bc->y, sizeof(double) * O->m);
+                if (sd == 2 && bc->y && (res->bnd[1].y = brisk_try_malloc(sizeof(double) * (O->m + 1)))) memcpy(res->bnd[1].y, bc->y, sizeof(double) * O->m);
             }
             {
                 const int s0 = (par.bound_side & 1) ? 0 : 1;
@@ -7135,11 +7225,11 @@ opts_only:;
             if (Xo && xfit) {
                 /* 5.16: the copy can fail on large blocks (two cones of 8192 read as arrow blocks: 1 GB
                  * more; under a 5 GB cap memcpy wrote through NULL): then no X, said so, y kept */
-                res->X = calloc((size_t)O->nblk + 1, sizeof(double *));
+                res->X = brisk_try_calloc((size_t)O->nblk + 1, sizeof(double *));
                 int ok = res->X != NULL;
                 for (int k = 0; k < O->nblk && ok; k++) {
                     const size_t n = abs(O->bs[k]), len = O->bs[k] < 0 || (g_xcone_res && g_xcone_res[k] >= 0) ? n : n * n;
-                    res->X[k] = malloc(sizeof(double) * (len + 1));
+                    res->X[k] = brisk_try_malloc(sizeof(double) * (len + 1));
                     if (!res->X[k]) { ok = 0; fprintf(stderr, "brisk: not enough memory to return X (block %d of order %zu: %.2f GB); y and the objectives are returned\n", k + 1, n, 8e-9 * (double)len); break; }
                     memcpy(res->X[k], Xo[k], sizeof(double) * len);
                 }
@@ -7319,14 +7409,21 @@ static void diagnose_cause(const Run *u, const Params *par, const PSOrig *O, dou
                  "no strictly feasible point", ynorm);
         return;
     }
-    if (Xo && trX * lamz / (1 + fabs(obj)) > 10 * fmax(gap, par->tol)) {
-        snprintf(out, len, "X is large (trace %.1e), so the small violation %.0e of Z >= 0 can move the objective by about %.0e, although the two objective values agree to %.0e",
-                 trX, lamz, trX * lamz / (1 + fabs(obj)), gap);
+    /* (18 November 2026, reported by the SDP developer on theta12: the text called a trace of 1 "large" and named Z while
+     * the result missed the tolerance on the primal residual) The bound |obj error| <= |lambda_min| * (trace or sum) is
+     * named only when that eigenvalue's DIMACS error is the largest one, i.e. the cause of the reduced result. */
+    double emax = 0;
+    for (int e = 1; e <= 6; e++) emax = fmax(emax, fabs(pr->err[e]));
+    if (Xo && pr->err[4] >= emax && trX * lamz / (1 + fabs(obj)) > 10 * fmax(gap, par->tol)) {
+        snprintf(out, len, "the least eigenvalue of Z (-%.0e in absolute terms) times the trace of X (%.1e) can move the objective by "
+                 "about %.0e (relative), although the two objective values agree to %.0e",
+                 lamz, trX, trX * lamz / (1 + fabs(obj)), gap);
         return;
     }
-    if (yo && ynorm * lamx / (1 + fabs(obj)) > 10 * fmax(gap, par->tol)) {
-        snprintf(out, len, "y is large (sum of |y_i| %.1e), so the small violation %.0e of X >= 0 can move the objective by about %.0e, although the two objective values agree to %.0e",
-                 ynorm, lamx, ynorm * lamx / (1 + fabs(obj)), gap);
+    if (yo && pr->err[2] >= emax && ynorm * lamx / (1 + fabs(obj)) > 10 * fmax(gap, par->tol)) {
+        snprintf(out, len, "the least eigenvalue of X (-%.0e in absolute terms) times the sum of |y_i| (%.1e) can move the objective by "
+                 "about %.0e (relative), although the two objective values agree to %.0e",
+                 lamx, ynorm, ynorm * lamx / (1 + fabs(obj)), gap);
         return;
     }
     if (u->R.nreg >= 5) {
@@ -7386,7 +7483,7 @@ void brisk_itab_row(int it, double pobj, double dobj, double pinf, double dinf, 
 /* (3 November 2026) the same for the simplex methods, whose iterations are many and cheap: a row at the first iteration,
  * then every n, n set at the 100th iteration from their speed (a row about every 0.05 s, 1, 2, 5, 10, ...), and the last.
  * The columns: the iteration, the method and phase, the objective, the sum of the primal infeasibilities and their count. */
-static struct { int on; long n, last, printed; double t0, obj, pinf; int ninf; char what[16]; } g_st;
+static struct { int on; long n, last, printed, rows; double t0, obj, pinf; int ninf; char what[16]; } g_st;
 static void stab_print(void) {
     log_user("%8ld  %-14s %+.10e   %.2e %7d  %7.2f\n", g_st.last, g_st.what, g_st.obj, g_st.pinf, g_st.ninf, wtime() - g_st.t0);
 }
@@ -7399,18 +7496,27 @@ int brisk_stab_due(long it) {   /* (whether the next row is to be printed: the c
         long k = 1; while (k * 10 <= n) k *= 10;
         g_st.n = n >= 5 * k ? 5 * k : n >= 2 * k ? 2 * k : k;
     }
+    /* (24 November 2026) every 50 rows the rows become ten times rarer: a row costs its caller a pass over the columns (the
+     * objective) and one over the rows (the infeasibilities), and at a fixed rate the table was 2,380 rows and 5 % of the time
+     * of a long solve on a large problem (stormG2_1000, LP: 476,001 iterations in 43 s, a row every 200). A long solve now
+     * has about 50 rows for each tenfold of its iterations, and the table costs it nothing that can be measured */
+    if (g_st.n > 0 && g_st.rows >= 50 && it % (10 * g_st.n) == 0) { g_st.n *= 10; g_st.rows = 0; }
     return g_st.n > 0 && it % g_st.n == 0;
 }
 void brisk_stab_row(long it, const char *what, double obj, double pinf, int ninf) {
     if (!g_stab) return;
     if (g_st.on && it == g_st.printed && !strcmp(what, g_st.what)) return;   /* (the same row twice: a phase's end and the due row) */
     if (!g_st.on) {
-        g_st.on = 1; g_st.n = 0; g_st.printed = -1; g_st.t0 = wtime();
+        g_st.on = 1; g_st.n = 0; g_st.printed = -1; g_st.rows = 0; g_st.t0 = wtime();
         log_user("    ITER  METHOD          OBJECTIVE          PRIMAL INF   ROWS     TIME\n");
     }
     g_st.last = it; g_st.obj = obj; g_st.pinf = pinf; g_st.ninf = ninf; snprintf(g_st.what, sizeof g_st.what, "%s", what);
-    stab_print(); g_st.printed = it;
+    stab_print(); g_st.printed = it; g_st.rows++;
 }
+/* (9 December 2026, the QP developer) whether brisk_stab_end will print a row: the caller computes the row's values only then (a
+ * QP model's silent re-solve computed the active-set method's last row, an objective and a pass over every constraint, to
+ * print nothing) */
+int brisk_stab_end_due(long it) { return g_stab && g_st.on && g_st.printed != it; }
 void brisk_stab_end(long it, const char *what, double obj, double pinf, int ninf) {   /* (the last iteration's row) */
     if (g_stab && g_st.on && g_st.printed != it) brisk_stab_row(it, what, obj, pinf, ninf);
     g_st.on = 0;
@@ -7509,7 +7615,7 @@ int brisk_printf(const char *fmt, ...) {
     if (LOG_DROPPED(stdout)) return 0;
     char buf[4096]; va_list ap; va_start(ap, fmt); const int n = vsnprintf(buf, sizeof buf, fmt, ap); va_end(ap);
     if (n < (int)sizeof buf) { log_wrapped(buf, sink_stdout, NULL); return n; }
-    char *big = malloc((size_t)n + 1); if (!big) return n;
+    char *big = brisk_try_malloc((size_t)n + 1); if (!big) return n;
     va_start(ap, fmt); vsnprintf(big, (size_t)n + 1, fmt, ap); va_end(ap);
     log_wrapped(big, sink_stdout, NULL); free(big); return n;
 }
@@ -7529,7 +7635,23 @@ void brisk_result_free(BriskResult *res) {
     for (int sd = 0; sd < 2; sd++) { free(res->bnd[sd].y); free(res->bnd[sd].sx); }
     free(res->y); free(res->bs); free(res->sx); free(res->sz);
     memset(res, 0, sizeof(*res));
-    res->status = -1;
+    res->status = -1; res->pkind = res->dkind = -1;
+}
+/* (8 December 2026, ISSUES 978) brisk.h. The defaults trust a certificate only where its route checked it (the semidefinite
+ * solver's verdicts are kept only when ps_infeas_check certifies them on the problem as read); the routes whose certificates
+ * are checked here set the kinds themselves (the SeDuMi form, the general LP, QP and SOCP forms, the models) */
+void brisk_result_kinds(BriskResult *r) {
+    if (!r) return;
+    const int px = r->have_x && (r->sx || r->X), st = r->status;
+    if (st < 0) { r->pkind = r->dkind = 0; }
+    else {
+        if (r->pkind < 0) r->pkind = st == 1 ? 0 : px ? (st == 2 ? 2 : 1) : 0;
+        if (r->dkind < 0) r->dkind = st == 2 ? 0 : r->y ? (st == 1 ? 2 : 1) : 0;
+    }
+    if (r->pkind > 0 && !(r->sx || r->X)) r->pkind = 0;      /* (a kind without its arrays is none) */
+    if (r->dkind > 0 && !r->y) r->dkind = 0;
+    r->have_x = r->pkind == 1;
+    if (r->dkind != 1) r->dobj = NAN;                        /* (measured from a dual point only) */
 }
 
 #ifdef BRISK_LIBRARY
@@ -7545,19 +7667,24 @@ static jmp_buf g_brisk_jmp;
 static int g_brisk_jmp_on = 0;
 static pthread_t g_brisk_jmp_th;                 /* (7 November 2026) the thread of brisk_run's jump point */
 static _Thread_local jmp_buf *g_brisk_tguard;    /* (a helper thread's own way out: BRISK_THREAD_GUARD, brisk.h) */
-void brisk_thread_guard_set(jmp_buf *jb) { g_brisk_tguard = jb; }
+/* (8 December 2026, ISSUES 978) the guarded call's allocations under a generation of the thread's own (alloc.c): a fatal
+ * error inside frees them (brisk_thread_guard_failed), while the solve goes on with its other methods */
+void brisk_thread_guard_set(jmp_buf *jb) { g_brisk_tguard = jb; if (jb) brisk_thread_track_begin(); else brisk_thread_track_end(0); }
+void brisk_thread_guard_failed(void) { brisk_thread_track_end(1); }
 
 /* exit() anywhere in the solver (an out-of-memory, an invalid option) returns to brisk_run
- * instead of ending the host process; the memory of the aborted solve is not reclaimed.
+ * instead of ending the host process; the memory of the aborted solve is freed there (8 December 2026, alloc.h).
  * (7 November 2026) Only on the thread that called brisk_run, after the LP race's jobs are stopped and joined; on a helper
  * thread under BRISK_THREAD_GUARD, to the guard; on any other thread the process is stopped: the jump point is on the
  * caller's stack, and a jump to it from another thread ran the rest of the solve on the wrong thread while the caller's
  * thread went on (the outside LP benchmark of 1.6.5: neos-4535459-waipa and supportcase11, LPs, under a memory limit) */
 void brisk_exit(int code) {
     const int v = code == 0 ? 1000 : code;
-    if (g_brisk_tguard) longjmp(*g_brisk_tguard, v);
+    if (g_brisk_tguard) { brisk_helpers_stop_own(); longjmp(*g_brisk_tguard, v); }     /* (8 December 2026: its own jobs first: the guard frees its blocks) */
     if (g_brisk_jmp_on) {
-        if (pthread_equal(pthread_self(), g_brisk_jmp_th)) { lp_conc_stop_all(); longjmp(g_brisk_jmp, v); }
+        /* (8 December 2026, ISSUES 978) the simplex method's jobs as well (brisk_helpers_stop, alloc.c), the detached ones
+         * included: the entry point frees the solve's blocks after the jump, and no thread may still use them */
+        if (pthread_equal(pthread_self(), g_brisk_jmp_th)) { lp_conc_stop_all(); brisk_helpers_stop(); longjmp(g_brisk_jmp, v); }
         fprintf(stderr, "brisk: a fatal error (code %d) in a helper thread, which cannot return to the caller: the process is stopped\n", code);
         fflush(stderr);
         abort();
@@ -7565,10 +7692,108 @@ void brisk_exit(int code) {
     exit(code);
 }
 
+/* (8 December 2026, the C library's audit, ISSUES 978) an allocation that failed (alloc.c), of any size, in a tracked solve or
+ * in an untracked call (the small-QP call, the models' re-solves): the call ends, as an exit() after the allocation would
+ * (brisk_exit: the jump back to the caller with the out-of-memory error; in a tracked solve its memory freed by the
+ * registry), wherever that jump can be taken from this thread: the caller's thread outside parallel regions, a helper
+ * thread under its guard, a thread inside a region under BRISK_PAR_GUARD at its level (the failure recorded, as
+ * brisk_par_fatal). Elsewhere (inside a region without a guard: the region's code tests the pointer, OMP_ALLOC.md) the null
+ * pointer is returned and the failure remembered for brisk_oom_resume; outside any call, the null pointer only. A caller
+ * that recovers by itself (a method that needs less memory, the best point reached, an optional step skipped) uses a try
+ * variant (alloc.h), which never comes here. So the solver's thousands of allocations need no test each, and none of them
+ * can write through a null pointer in the host process. */
+static int g_oom_pending = 0;      /* (an allocation failed where the call could not end at once) */
+static int oom_reachable(void) { return g_brisk_tguard || (g_brisk_jmp_on && pthread_equal(pthread_self(), g_brisk_jmp_th)); }
+void brisk_oom(size_t n) {
+#ifdef _OPENMP
+    const int lv = omp_get_level();
+    if (lv > 0) {
+        if (!(brisk_par_jb && brisk_par_jlv == lv)) { if (g_brisk_jmp_on || g_brisk_tguard) __atomic_store_n(&g_oom_pending, 1, __ATOMIC_RELAXED); return; }
+        brisk_fprintf(stderr, "brisk: out of memory (%zu bytes)\n", n);
+        __atomic_store_n(&brisk_par_code, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&brisk_par_nfail, 1, __ATOMIC_RELAXED);
+        longjmp(*brisk_par_jb, 1);
+    }
+#endif
+    if (!oom_reachable()) { if (g_brisk_jmp_on) __atomic_store_n(&g_oom_pending, 1, __ATOMIC_RELAXED); return; }
+    brisk_fprintf(stderr, "brisk: out of memory (%zu bytes)\n", n);
+    brisk_exit(1);
+}
+/* (8 December 2026, ISSUES 978) where a solver takes its own way out of a failed allocation (the SOCP solver's return point,
+ * schol_oom; its substitution's): when an allocation (not a try variant) failed earlier where the solve could not end at
+ * once (inside a parallel region without a guard), the solve ends here instead, as brisk_oom ends it (its own way out continued the solve and left what the
+ * failed attempt held in the host process); otherwise nothing */
+void brisk_oom_resume(void) {
+    if (!__atomic_load_n(&g_oom_pending, __ATOMIC_RELAXED)) return;
+#ifdef _OPENMP
+    if (omp_get_level() > 0) return;
+#endif
+    if (!oom_reachable()) return;
+    __atomic_store_n(&g_oom_pending, 0, __ATOMIC_RELAXED);
+    brisk_exit(1);
+}
+
+/* (8 December 2026, the outside audit, ISSUES 978) fn(arg) under a jump point of its own, as brisk_run sets one: a fatal
+ * error inside (exit(), which is brisk_exit in the library) returns here with a negative code (-1000 for exit(0), else
+ * minus the code) instead of ending the host process. The outer jump point is kept and put back (calls nest); after an abort
+ * the thread count and the floating-point mode the call started with are put back, and *aborted (when given) is 1. For the entry points that do not go
+ * through brisk_run: problems in SeDuMi's form, the QP and SOCP models, the small-QP call.
+ * (8 December 2026, ISSUES 978) track: the call's allocations are recorded (alloc.h), and after an abort every block the
+ * call still held is freed; not for the calls whose solve takes microseconds (the small-QP call, the models' re-solves),
+ * where the record's cost would show. */
+/* (8 December 2026, ISSUES 978) after an abort, before the registry frees the solve's blocks: every module's state kept
+ * between solves put back as a solve's end leaves it (its caches freed through their own routines, its views of a call
+ * cleared). A cache left pointing into the solve's blocks would be read or freed again by the next solve; a flag of a call
+ * left on changed the next solve's route; a count of nested calls left above zero kept the host's BLAS on one thread or a
+ * later solve's time limit unset. Bench/capi_audit_1208/REGISTRY.md lists them, and the buffers kept across
+ * solves, taken out of the registry where they are allocated (brisk_persist) */
+void chordal_abort_reset(void); void solver_abort_reset(void); void socp_abort_reset(void); void qp_ipm_abort_reset(void);
+void mfipm_abort_reset(void); void bound_abort_reset(void); void hp_abort_reset(void); void freeelim_abort_reset(void);
+void lpsolve_abort_reset(void); void qp_abort_reset(void); void qpas_abort_reset(void); void simplex_abort_reset(void);
+static void abort_reset(void) {
+    chordal_abort_reset(); solver_abort_reset(); socp_abort_reset(); qp_ipm_abort_reset(); mfipm_abort_reset();
+    bound_abort_reset(); hp_abort_reset(); freeelim_abort_reset(); lpsolve_abort_reset();
+    qp_abort_reset(); qpas_abort_reset(); simplex_abort_reset();
+    if (g_hp_mute_on && g_hp_mute_depth >= g_caller_depth) {
+        hp_mute_end(g_hp_mute_fd, g_hp_mute_hook); g_hp_inner = 0; g_xcone_accept = g_hp_xacc;
+    }
+    /* (the record of the result's cone vectors, handed to the caller of a nested run, the SeDuMi path: made in the aborted
+     * call or in one inside it, its block is the registry's to free) */
+    g_xcone_res = NULL;
+    orig_spare_drop();
+}
+int brisk_guarded(int (*fn)(void *), void *arg, int *aborted, int track) {
+    jmp_buf jmp_outer; memcpy(jmp_outer, g_brisk_jmp, sizeof(jmp_buf));
+    const int on_outer = g_brisk_jmp_on; const pthread_t th_outer = g_brisk_jmp_th;
+    const int nt0 = omp_get_max_threads();
+#if defined(__x86_64__) || defined(__i386__)
+    const unsigned int csr = _mm_getcsr();
+#endif
+    g_brisk_jmp_on = 1; g_brisk_jmp_th = pthread_self();
+    volatile int rc;
+    if (!on_outer) g_oom_pending = 0;
+    const int td0 = brisk_track_depth();     /* (a jump past a solver's own nested call ends it here: brisk_track_end_at) */
+    if (track) brisk_track_begin();
+    const int j = setjmp(g_brisk_jmp);
+    if (aborted) *aborted = j != 0;
+    if (j == 0) rc = fn(arg);
+    else {
+        rc = j == 1000 ? -1000 : -j;
+        omp_set_num_threads(nt0);
+#if defined(__x86_64__) || defined(__i386__)
+        _mm_setcsr(csr);
+#endif
+        abort_reset();
+    }
+    if (track) brisk_track_end_at(td0, j != 0);
+    else if (j != 0 && brisk_track_depth() > td0) brisk_track_end_at(td0, 0);     /* (an untracked call: only the levels a jump left above it, nothing freed) */
+    memcpy(g_brisk_jmp, jmp_outer, sizeof(jmp_buf)); g_brisk_jmp_on = on_outer; g_brisk_jmp_th = th_outer;
+    return rc;
+}
+
 typedef struct { char *b; size_t n, cap; } LogAcc;
 static void sink_acc(const char *p, int n, void *ctx) {
     LogAcc *a = (LogAcc *)ctx;
-    if (a->n + (size_t)n + 1 > a->cap) { size_t c = (a->n + (size_t)n + 1) * 2; char *nb = realloc(a->b, c); if (!nb) return; a->b = nb; a->cap = c; }
+    if (a->n + (size_t)n + 1 > a->cap) { size_t c = (a->n + (size_t)n + 1) * 2; char *nb = brisk_try_realloc(a->b, c); if (!nb) return; a->b = nb; a->cap = c; }
     memcpy(a->b + a->n, p, (size_t)n); a->n += (size_t)n; a->b[a->n] = 0;
 }
 static int brisk_vprint(FILE *f, const char *fmt, va_list ap) {
@@ -7576,7 +7801,7 @@ static int brisk_vprint(FILE *f, const char *fmt, va_list ap) {
     if (f == stdout && g_log_wrap) {   /* (the default log's width, as the command line's) */
         va_list aq; va_copy(aq, ap);
         const int n0 = vsnprintf(NULL, 0, fmt, aq); va_end(aq);
-        char *t = malloc((size_t)(n0 > 0 ? n0 : 0) + 1); if (!t) return n0;
+        char *t = brisk_try_malloc((size_t)(n0 > 0 ? n0 : 0) + 1); if (!t) return n0;
         vsnprintf(t, (size_t)n0 + 1, fmt, ap);
         LogAcc a = { NULL, 0, 0 }; log_wrapped(t, sink_acc, &a); free(t);
         if (a.b) { if (brisk_print_hook) brisk_print_hook(a.b, 0); else fputs(a.b, stdout); free(a.b); }
@@ -7589,7 +7814,7 @@ static int brisk_vprint(FILE *f, const char *fmt, va_list ap) {
     int n = vsnprintf(buf, sizeof(buf), fmt, aq);
     va_end(aq);
     if (n >= (int)sizeof(buf)) {
-        char *big = malloc((size_t)n + 1);
+        char *big = brisk_try_malloc((size_t)n + 1);
         if (!big) return n;
         vsnprintf(big, (size_t)n + 1, fmt, ap);
         brisk_print_hook(big, f == stderr);
@@ -7654,6 +7879,8 @@ int brisk_run_qp(const QpProb *P, int argc, char **argv, BriskResult *res) {
  * microseconds: the whole program around it (brisk_main's setup, its option parser, the result object) cost several times
  * the solve, most of all on cold caches (the owner's independent QP benchmark: 325 us a call of a QP of ten variables, the
  * solve 20 us). The same solve as brisk_run_qp's: the same options, the same qp_solve; no log (quiet only) */
+typedef struct { const QpProb *P; const QpOpts *o; QpRes *R; double *x, *y, *z, *info; } LeanCall;
+static int lean_call_fn(void *a);
 int brisk_qp_run_lean(const QpProb *P, int nopt, const char *const *opts, double *x, double *y, double *z, double *info) {
     QpOpts o; qp_default_opts(&o); o.verbose = 0;
     int nt = 0;
@@ -7683,22 +7910,12 @@ int brisk_qp_run_lean(const QpProb *P, int nopt, const char *const *opts, double
 #endif
     qcqp_socp = qcqp_socp_cli;
     QpRes R; memset(&R, 0, sizeof R);
-    g_brisk_jmp_on = 1;
-    const int j = setjmp(g_brisk_jmp);
-    volatile int rc = 0;
-    if (j == 0) {
-        const double t0 = wtime();
-        qp_solve(P, &o, &R);
-        const int st = R.status;
-        info[0] = st == QP_OPTIMAL ? 0 : st == QP_PRIMAL_INFEASIBLE ? 1 : st == QP_DUAL_INFEASIBLE ? 2 : st == QP_MAXIT ? 3 : st == QP_REDUCED ? 5 : st == QP_TIME ? 6 : st == QP_INPUT ? -1 : 4;
-        info[1] = R.iter; info[2] = R.obj; info[3] = R.pres; info[4] = R.dres; info[5] = R.gap; info[6] = wtime() - t0;
-        info[7] = R.method == QP_METHOD_ACTIVESET ? 1 : 2;
-        if (R.x) memcpy(x, R.x, sizeof(double) * (size_t)P->n); else memset(x, 0, sizeof(double) * (size_t)P->n);
-        if (R.y) memcpy(y, R.y, sizeof(double) * (size_t)P->m); else memset(y, 0, sizeof(double) * (size_t)P->m);
-        if (R.z) memcpy(z, R.z, sizeof(double) * (size_t)P->n); else memset(z, 0, sizeof(double) * (size_t)P->n);
-        rc = st == QP_OPTIMAL || st == QP_REDUCED ? 0 : 1;
-    } else rc = j == 1000 ? -1000 : -j;
-    g_brisk_jmp_on = 0;
+    /* (8 December 2026, ISSUES 978) under a jump point of its own (brisk_guarded): the jump point was switched on here without
+     * its thread and without keeping the outer one */
+    LeanCall call = { P, &o, &R, x, y, z, info };
+    int aborted = 0;
+    int rc = brisk_guarded(lean_call_fn, &call, &aborted, 0);
+    if (aborted) memset(&R, 0, sizeof R);       /* (what the aborted solve allocated is not reclaimed here) */
     qp_res_free(&R);
     omp_set_num_threads(nt0);
 #if defined(__x86_64__) || defined(__i386__)
@@ -7706,10 +7923,25 @@ int brisk_qp_run_lean(const QpProb *P, int nopt, const char *const *opts, double
 #endif
     return rc;
 }
+static int lean_call_fn(void *a) {
+    LeanCall *c = a; const QpProb *P = c->P; QpRes *R = c->R; double *info = c->info;
+    const size_t n = (size_t)P->n, m = (size_t)P->m;
+    const double t0 = wtime();
+    qp_solve(P, c->o, R);
+    const int st = R->status;
+    info[0] = st == QP_OPTIMAL ? 0 : st == QP_PRIMAL_INFEASIBLE ? 1 : st == QP_DUAL_INFEASIBLE ? 2 : st == QP_MAXIT ? 3 : st == QP_REDUCED ? 5 : st == QP_TIME ? 6 : st == QP_INPUT ? -1 : 4;
+    info[1] = R->iter; info[2] = R->obj; info[3] = R->pres; info[4] = R->dres; info[5] = R->gap; info[6] = wtime() - t0;
+    info[7] = R->method == QP_METHOD_ACTIVESET ? 1 : R->method == QP_METHOD_DUALNEWTON ? 3 : 2;   /* (3: the dual Newton method, qpdn.c) */
+    /* (copies of positive length only: y may be NULL when m = 0, ISSUES 978) */
+    if (n) { if (R->x) memcpy(c->x, R->x, sizeof(double) * n); else memset(c->x, 0, sizeof(double) * n); }
+    if (m) { if (R->y) memcpy(c->y, R->y, sizeof(double) * m); else memset(c->y, 0, sizeof(double) * m); }
+    if (n) { if (R->z) memcpy(c->z, R->z, sizeof(double) * n); else memset(c->z, 0, sizeof(double) * n); }
+    return st == QP_OPTIMAL || st == QP_REDUCED ? 0 : 1;
+}
 
 int brisk_run(int argc, char **argv, BriskResult *res) {
     memset(res, 0, sizeof(*res));
-    res->status = -1;
+    res->status = -1; res->pkind = res->dkind = -1;     /* (8 December 2026: set by the route or by brisk_result_kinds) */
     char **const av_caller = caller_enter(&argc, argv, "c");
     if (av_caller) argv = av_caller;
 #if defined(__x86_64__) || defined(__i386__)
@@ -7728,9 +7960,16 @@ int brisk_run(int argc, char **argv, BriskResult *res) {
     g_brisk_jmp_on = 1; g_brisk_jmp_th = pthread_self();
     volatile int rc;
     volatile int log_brief0 = g_log_brief, log_user0 = g_log_user;   /* (ISSUES 725: also after a solve left through brisk_exit) */
+    /* (8 December 2026, ISSUES 978) the solve's allocations recorded (alloc.h): after an abort every block the solve still
+     * held is freed and the result emptied (its arrays were among them) */
+    if (g_caller_depth <= 1) g_oom_pending = 0;
+    const int td0 = brisk_track_depth();
+    brisk_track_begin();
     const int j = setjmp(g_brisk_jmp);
     if (j == 0) rc = brisk_main(argc, argv);
-    else rc = j == 1000 ? -1000 : -j;
+    else { rc = j == 1000 ? -1000 : -j; abort_reset(); }
+    brisk_track_end_at(td0, j != 0);
+    if (j != 0) { memset(res, 0, sizeof(*res)); res->status = -1; res->pkind = res->dkind = -1; }
     g_log_brief = log_brief0; g_log_user = log_user0;
     nt_scope_end(nt_saved);
     memcpy(g_brisk_jmp, jmp_outer, sizeof(jmp_buf)); g_brisk_jmp_on = jmp_on_outer; g_brisk_jmp_th = jmp_th_outer;

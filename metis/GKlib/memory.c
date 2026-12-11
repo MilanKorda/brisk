@@ -12,95 +12,15 @@ can be used to define other memory allocation routines.
 \version\verbatim $Id: memory.c 21050 2017-05-25 03:53:58Z karypis $ \endverbatim
 */
 
-
 #include <GKlib.h>
 
 /* This is for the global mcore that tracks all heap allocations */
 static __thread gk_mcore_t *gkmcore = NULL;
 
-
 /*************************************************************************/
 /*! Define the set of memory allocation routines for each data type */
 /**************************************************************************/
-GK_MKALLOC(gk_c,    char)
-GK_MKALLOC(gk_i,    int)
-GK_MKALLOC(gk_i8,   int8_t)
-GK_MKALLOC(gk_i16,  int16_t)
-GK_MKALLOC(gk_i32,  int32_t)
-GK_MKALLOC(gk_i64,  int64_t)
-GK_MKALLOC(gk_ui8,  uint8_t)
-GK_MKALLOC(gk_ui16, uint16_t)
-GK_MKALLOC(gk_ui32, uint32_t)
-GK_MKALLOC(gk_ui64, uint64_t)
-GK_MKALLOC(gk_z,    ssize_t)
-GK_MKALLOC(gk_zu,   size_t)
-GK_MKALLOC(gk_f,    float)
-GK_MKALLOC(gk_d,    double)
 GK_MKALLOC(gk_idx,  gk_idx_t)
-
-GK_MKALLOC(gk_ckv,   gk_ckv_t)
-GK_MKALLOC(gk_ikv,   gk_ikv_t)
-GK_MKALLOC(gk_i8kv,  gk_i8kv_t)
-GK_MKALLOC(gk_i16kv, gk_i16kv_t)
-GK_MKALLOC(gk_i32kv, gk_i32kv_t)
-GK_MKALLOC(gk_i64kv, gk_i64kv_t)
-GK_MKALLOC(gk_zkv,   gk_zkv_t)
-GK_MKALLOC(gk_zukv,  gk_zukv_t)
-GK_MKALLOC(gk_fkv,   gk_fkv_t)
-GK_MKALLOC(gk_dkv,   gk_dkv_t)
-GK_MKALLOC(gk_skv,   gk_skv_t)
-GK_MKALLOC(gk_idxkv, gk_idxkv_t)
-
-
-
-
-
-
-/*************************************************************************/
-/*! This function allocates a two-dimensional matrix.
-  */
-/*************************************************************************/
-void gk_AllocMatrix(void ***r_matrix, size_t elmlen, size_t ndim1, size_t ndim2)
-{
-  size_t i, j;
-  void **matrix;
-
-  *r_matrix = NULL;
-
-  if ((matrix = (void **)gk_malloc(ndim1*sizeof(void *), "gk_AllocMatrix: matrix")) == NULL)
-    return;
-
-  for (i=0; i<ndim1; i++) {
-    if ((matrix[i] = (void *)gk_malloc(ndim2*elmlen, "gk_AllocMatrix: matrix[i]")) == NULL) {
-      for (j=0; j<i; j++) 
-        gk_free((void **)&matrix[j], LTERM);
-      return;
-    }
-  }
-
-  *r_matrix = matrix;
-}
-
-
-/*************************************************************************/
-/*! This function frees a two-dimensional matrix.
-  */
-/*************************************************************************/
-void gk_FreeMatrix(void ***r_matrix, size_t ndim1, size_t ndim2)
-{
-  size_t i;
-  void **matrix;
-
-  if ((matrix = *r_matrix) == NULL)
-    return;
-
-  for (i=0; i<ndim1; i++) 
-    gk_free((void **)&matrix[i], LTERM);
-
-  gk_free((void **)r_matrix, LTERM); 
-
-}
-
 
 /*************************************************************************/
 /*! This function initializes tracking of heap allocations. 
@@ -119,7 +39,6 @@ int gk_malloc_init()
   return 1;
 }
 
-
 /*************************************************************************/
 /*! This function frees the memory that has been allocated since the
     last call to gk_malloc_init().
@@ -135,7 +54,6 @@ void gk_malloc_cleanup(int showstats)
     }
   }
 }
-
 
 /*************************************************************************/
 /*! This function is my wrapper around malloc that provides the following
@@ -170,7 +88,6 @@ void *gk_malloc(size_t nbytes, char *msg)
   return ptr;
 }
 
-
 /*************************************************************************
 * This function is my wrapper around realloc
 **************************************************************************/
@@ -199,7 +116,6 @@ void *gk_realloc(void *oldptr, size_t nbytes, char *msg)
 
   return ptr;
 }
-
 
 /*************************************************************************
 * This function is my wrapper around free, allows multiple pointers    
@@ -232,7 +148,6 @@ void gk_free(void **ptr1,...)
   va_end(plist);
 }          
 
-
 /*************************************************************************
 * This function returns the current ammount of dynamically allocated
 * memory that is used by the system
@@ -245,7 +160,6 @@ size_t gk_GetCurMemoryUsed()
     return gkmcore->cur_hallocs;
 }
 
-
 /*************************************************************************
 * This function returns the maximum ammount of dynamically allocated 
 * memory that was used by the system
@@ -256,52 +170,4 @@ size_t gk_GetMaxMemoryUsed()
     return 0;
   else
     return gkmcore->max_hallocs;
-}
-
-
-/*************************************************************************/
-/*! This function returns the VmSize and VmRSS of the calling process. */
-/*************************************************************************/
-void gk_GetVMInfo(size_t *vmsize, size_t *vmrss)
-{
-  FILE *fp;
-  char fname[1024];
-
-  sprintf(fname, "/proc/%d/statm", getpid());
-  fp = gk_fopen(fname, "r", "proc/pid/statm");
-  if (fscanf(fp, "%zu %zu", vmsize, vmrss) != 2)
-    errexit("Failed to read to values from %s\n", fname);
-  gk_fclose(fp);
-
-  /*
-  *vmsize *= sysconf(_SC_PAGESIZE);
-  *vmrss  *= sysconf(_SC_PAGESIZE);
-  */
-
-  return;
-}
-
-
-/*************************************************************************/
-/*! This function returns the peak virtual memory of the calling process
-    by reading the VmPeak field in /proc/self/status . */
-/*************************************************************************/
-size_t gk_GetProcVmPeak()
-{
-  FILE *fp;
-  char line[128];
-  size_t vmpeak=0;
-
-  if (gk_fexists("/proc/self/status")) {
-    fp = gk_fopen("/proc/self/status", "r", "proc/self/status");
-    while (fgets(line, 128, fp) != NULL) {
-      if (strncmp(line, "VmPeak:", 7) == 0) {
-        vmpeak = atoll(line+8)*1024;
-        break;
-      }
-    }
-    gk_fclose(fp);
-  }
-
-  return vmpeak;
 }

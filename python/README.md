@@ -9,9 +9,15 @@ The `brisk` Python package runs the BRISK SDP solver from Python. It has two lay
 
 The solver is BRISK's compiled C library, `libbrisk`, the same code as the `./brisk` command
 line. Python calls it through `ctypes` (the standard library's foreign-function interface): the
-problem data are handed over as pointers to numpy arrays and the whole solve runs in C, so the
-Python layer costs milliseconds per solve. `pip install` builds `libbrisk` with BRISK's Makefile
-and puts it inside the package; no Python extension module is compiled.
+problem data are handed over as pointers to numpy arrays and the whole solve runs in C. The calls
+repeated in a loop (a QP model's and an MPC model's update and solve, a small QP solved at once)
+go through a small compiled module, `brisk/_fast.abi3.so`, which passes the arguments in a
+fraction of the time `ctypes` takes. `pip install` builds `libbrisk` and this module
+with BRISK's Makefile and puts both inside the package. The module needs only the C compiler
+that builds `libbrisk`, not Python's development headers: it uses Python's stable interface, so
+one file serves every Python from 3.9 on. Where it cannot be loaded (the free-threaded Python
+builds, which do not load such modules), the package calls the library through `ctypes`, with
+the same results; `BRISK_PYFAST=0` does the same on purpose.
 
 ## Contents
 
@@ -225,11 +231,11 @@ r = brisk.solve_lp([-1.0, -2], A=A, l=[-np.inf, -np.inf, -1], u=[4.0, 6, 3], lb=
 print(r.status_str, r.obj, r.x)      # OPTIMAL -5.0 [3. 1.]
 ```
 
-`solve_lp` solves the LP as an MPS file of the same LP would be solved (the default race of the interior-point and dual
-simplex methods, `options=["-lpmethod", "2"]` and the other LP options of the command line) and returns an `LpResult`: status,
+`solve_lp` solves the LP as an MPS file of the same LP would be solved (by default an optimal basic solution: the dual simplex method and the interior-point method followed by a crossover to an optimal basic solution, the first to finish giving it; `options=["-crossover", "0"]`: the interior-point method's
+solution without a crossover, optimal but not necessarily basic; `options=["-lpmethod", "2"]` and the other LP options of the command line) and returns an `LpResult`: status,
 status_str, obj, x (None when no point is returned), y (the rows' multipliers: >= 0 at l, <= 0 at u) and z = c - A'y (>= 0 at
-lb, <= 0 at ub), iterations, time. y and z come from the simplex methods and the crossover always, from the interior-point
-method when its duals, carried through the presolves, pass the measure of optimality (signs, and a duality gap within 1e-6;
+lb, <= 0 at ub), iterations, time. y and z come from the simplex methods and the crossover always (the default), from the interior-point
+method without a crossover (`-crossover 0`, `-lpmethod 1`) when its duals, carried through the presolves, pass the measure of optimality (signs, and a duality gap within 1e-6;
 otherwise None: `options=["-lpmethod", "4"]` gives them).
 
 ## Convex quadratic programs
@@ -247,9 +253,13 @@ print(r.status_str, r.obj, r.x)      # OPTIMAL -99.96 [2. 0.]
 (`brisk.QpResult`): `status` (0 optimal, 1 primal infeasible, 2 dual infeasible, 3 the iteration limit, 4 numerical
 difficulties, 5 reduced accuracy, 6 the time limit), `status_str`, `obj`, `x`, `y` (the rows' multipliers), `z` (the
 bounds' multipliers), with `P x + q - A'y - z = 0`, `errors` (primal, dual and gap errors on the problem as given),
-`iterations`. By default the solver chooses its method: the dual active-set method of Goldfarb and Idnani for a small
-QP with `P` positive definite (its dense work, about 2n³ + 2n(nnz(A) + n + m) flops, at most 4·10⁶: QPs of up to about
-a hundred variables, such as those of model predictive control), the interior-point method otherwise;
+`iterations`. By default the solver chooses its method: a strictly convex QP with `P` diagonal and only equality rows (at
+most 128) is tried first by Newton's method on its dual, kept when it meets the tolerance; otherwise the dual active-set
+method of Goldfarb and Idnani first for a QP
+that is small (its dense work, about 2n³ + 2n(nnz(A) + n + m) flops, at most 4·10⁶: up to about a hundred variables, such
+as the QPs of model predictive control) or whose set-up costs less than the interior-point method's estimated work (its
+budget); `P` may be positive definite or semidefinite. The interior-point method solves the QP when the budget runs out or
+the active-set method does not end optimal (the log's Summary then lists both solves);
 `options=["-qpas"]` asks for the active-set method, `options=["-qpipm"]` for the interior-point method. `brisk.solve_file("problem.qps")` reads a QPS file (also with quadratic
 constraints, QCMATRIX: a convex QCQP) and returns a `QpResult`.
 
@@ -285,6 +295,13 @@ A depth-first branch and bound on a 12-variable integer QP (117 nodes): 282 iter
 iterations cold. `brisk.BRISK()`
 solves the same problem through its conic form, CVXPY having turned the objective into a second-order cone.
 
+A QP written in the form of a linear MPC problem (the initial state's variables fixed by equality rows of one entry, the
+dynamics as equality rows, the cost and the inequality rows stage by stage, in any order of the variables and rows) is
+recognized at the model's first solve and solved through `brisk.MpcModel` (below), with its methods and warm starts; the
+result is returned on the QP as given. This holds under the model's own choice of method and with `active_set=False`
+(then by the stage-wise interior-point method); a solve that does not reach the tolerance that way is solved by the
+general method. `options={"qpmpc": 0}` turns the recognition off.
+
 For branch and bound on a mixed-integer SOCP, `brisk.SocpModel` keeps an SOCP in SeDuMi format (min c'x, A x = b,
 x in K; K as `solve_sedumi`'s, without semidefinite blocks) and re-solves it after bound changes on any column, each solve
 after an optimal one warm-started from it; a cutoff stops a node that cannot beat the incumbent (status 9):
@@ -301,6 +318,92 @@ mdl.set_var_bounds(j, lo=-np.inf)       # back
 `pt = mdl.save_point()` at a node and `mdl.restore_point(pt)` before each child start the children from their parent's
 point rather than from the last solve's. A depth-first branch and bound on CBLIB's 123 mixed-integer SOCPs (300 nodes
 each): the warm node solves take 0.666 of the cold iterations, with the same values.
+
+### MPC problems given by their stages: `brisk.MpcModel`
+
+`brisk.MpcModel` holds a linear model predictive control problem given stage by stage and solves it again for each new
+initial state x_0: stages k = 0, ..., N-1 with states x_k and inputs u_k, and the end stage N with states only:
+
+```
+minimize    sum_{k<N} 1/2 [x_k; u_k]'[Q_k S_k'; S_k R_k][x_k; u_k] + q_k'x_k + r_k'u_k  +  1/2 x_N'Q_N x_N + q_N'x_N
+            + the soft constraints' costs
+subject to  x_{k+1} = A_k x_k + B_k u_k + b_k  (k < N),   x_0 given,
+            xl_k <= x_k <= xu_k  (k = 1..N),   ul_k <= u_k <= uu_k  (k < N),   gl_k <= C_k x_k + D_k u_k <= gu_k  (k = 0..N, no D_N)
+```
+
+The numbers of states, inputs and rows, nx_k, nu_k and ng_k, may change from stage to stage: A_k is nx_{k+1} x nx_k,
+B_k nx_{k+1} x nu_k, S_k nu_k x nx_k, C_k ng_k x nx_k, D_k ng_k x nu_k; the matrices are dense. The bounds of x_0 are
+not used, x_0 being given. Any side of a bound or a row can be soft, lo - s_l <= a'z <= hi + s_u with slacks s_l, s_u >= 0
+that cost zl s_l + zu s_u + 1/2 (Zl s_l^2 + Zu s_u^2): a stage's weights `zl`, `zu`, `Zl`, `Zu` are vectors over its
+constraints in the order the bounds of x_k, the bounds of u_k, the rows (nx_k + nu_k + ng_k entries), and a finite side is
+soft when its linear or quadratic weight is positive. With linear weights above the multipliers of the problem with hard
+constraints, the solution is that problem's whenever it is feasible.
+
+`brisk.MpcModel(N, nx, nu, ng=None, active_set=None, options=None, verbose=False)` creates the model: `nx` has N + 1
+entries (or is one number for every stage), `nu` N entries (or one number), `ng` N + 1 entries, one number or `None` (no
+rows). Every matrix and vector starts at zero, every bound infinite, every constraint hard. The data are set by field:
+
+- `mdl.set(field, value, k=None)`, with `field` one of `A`, `B`, `b`, `Q`, `S`, `R`, `q`, `r`, `xl`, `xu`, `ul`, `uu`,
+  `C`, `D`, `gl`, `gu`, `zl`, `zu`, `Zl`, `Zu`: at stage `k`, or with `k=None` the same value at every stage that has
+  the field (stages 0 to N-1 for `A`, `B`, `b`, `S`, `R`, `r`, `ul`, `uu`, `D`; 0 to N for the others), which then
+  have the same size; the end stage, which has no inputs, takes the entries of the states and the rows from the soft
+  weights given for the others. A 1 x 1 matrix may be a number, a matrix of one row or column a vector.
+- `mdl.set_stages(field, values)`: a different value at every stage that has the field, in one call (a reference
+  trajectory, bounds that vary along the horizon, a time-varying model): a list with one value per stage, a 2-D array
+  with one row per stage (a vector field), or one vector of the stages' values in stage order (a matrix by columns). For example
+  `mdl.set_stages("q", [-Q @ xr for xr in xref])` sets q_k = -Q x_ref,k at the N + 1 stages. A value whose shape does not fit
+  (a transposed matrix, a 2-D array with one column per stage, a list entry of another shape) is refused with an error:
+  such a value has the right number of entries, and would otherwise be read in the wrong order. A complete example (two
+  carts, soft limits on the states, a set point and a moving reference): `examples/mpc/mpc_example.py`; the same program
+  in MATLAB/Octave, Julia and C is next to it.
+
+`u0 = mdl.solve(x0)` solves the problem from `x0` and returns u_0, the input to apply now. `mdl.info` holds `status` (0
+optimal), `status_str`, `iterations`, `obj` (the objective of the problem above, the terms in x_0 included), `errors`,
+`time` and `method`, the method that solved the step; `status` is 0 optimal, 1 primal infeasible, 2 dual infeasible, 3
+the iteration limit, 4 numerical difficulties, 5 solved to reduced accuracy, 6 the time limit (`-timelimit`, seconds a
+step), whatever the method. A step that cannot be set up (`x0` not finite) raises an error; a step without a solution (an
+infeasible one: hard constraints that no input meets) gives its status in `mdl.info`. After a solve, `mdl.get(field, k)`
+returns stage k's `"u"` (its inputs, k < N), `"x"` (its states, k = 0..N, the predicted trajectory), `"sl"` or `"su"`
+(its slacks, over its constraints in the order of the weights; 0 where hard), `"lam"` (the multipliers of its
+constraints, over the same entries: positive at a lower side, negative at an upper one) or `"pi"` (the multipliers of
+the dynamics from stage k to k + 1, k < N); `mdl.get(field)` returns every stage's, stacked in stage order. Any field can
+be changed between two solves: the vectors (`b`, `q`, `r`, the bounds, `zl`, `zu`) at little cost; a new matrix is
+condensed again (the stage-wise method takes it as it is); `Zl`, `Zu`, or a side that becomes finite, infinite, soft or
+hard prepares the problem again.
+
+Two methods solve it, each warm-started from the previous step: the active-set method on the condensed problem (the
+states eliminated once, the dense QP in the inputs and slacks solved by the dual active-set method, each step from the
+previous step's active set) and the stage-wise interior-point method (the problem in all its variables, its Newton
+systems solved stage by stage by the Riccati recursion, each step from the previous solution, as it is or shifted by one
+stage). By default (`active_set=None`) BRISK chooses between them from an estimate of their work on the problem's
+dimensions, and revises the choice from the work and iterations of the warm solves: it moves to the other method when
+that one's step costs clearly less, and to the stage-wise method when the matrices change before every solve. The choice
+follows counted work and iterations, not the clock, so the same data give the same results. `active_set=True` asks for
+the active-set method on the condensed problem (the option `-mpcas`), `active_set=False` for the stage-wise
+interior-point method (`-mpcipm`); `options` takes `-tol` (default 1e-8) and `-maxit`.
+
+```python
+import numpy as np, brisk
+dt, N = 0.1, 20                                   # a double integrator: x = (position, velocity), u = acceleration
+A = np.array([[1.0, dt], [0.0, 1.0]]); B = np.array([[0.5 * dt**2], [dt]])
+mdl = brisk.MpcModel(N, 2, 1)                     # N stages, 2 states and 1 input at every stage
+mdl.set("A", A); mdl.set("B", B)                  # every stage
+mdl.set("Q", np.diag([1.0, 0.1])); mdl.set("R", 0.01)
+mdl.set("Q", np.diag([10.0, 1.0]), k=N)           # the terminal cost
+mdl.set("ul", -1.0); mdl.set("uu", 1.0)           # |u_k| <= 1, hard
+mdl.set("xl", [-np.inf, -0.8]); mdl.set("xu", [np.inf, 0.8])   # |velocity| <= 0.8, soft:
+mdl.set("zl", [0.0, 100.0, 0.0]); mdl.set("zu", [0.0, 100.0, 0.0])   # (x bounds, u bound)
+x = np.array([3.0, 0.0])
+for step in range(60):                            # the closed loop
+    u0 = mdl.solve(x)                             # the input to apply now
+    x = A @ x + B @ u0
+print(mdl.info["status_str"], mdl.info["method"], np.round(x, 4))
+# OPTIMAL active-set (condensed) [-0.0007  0.0021]
+xN = mdl.get("x", N)                              # the last step's predicted end state
+mdl.close()
+```
+
+`python/examples/mpc_quickstart.py` is this example with its comments.
 
 ## Low level: SDPA data
 
@@ -376,8 +479,13 @@ interior-point code for linear and second-order cone programs); its options are 
 `maxit`, `timelimit`, `threads`. With semidefinite blocks, or with `socpsolver=0`, `prec`,
 `bound`, `certify`, `fom`, `mfipm`, `lralm`, the semidefinite solver is used (second-order
 cones as arrow blocks) with all its options. The result is a `brisk.ConeResult`: `x`, `y`,
-`z = c - A'y` in the SeDuMi order; for an infeasible problem `y` (status 1, b'y = 1) or `x`
-(status 2, c'x = −1) is the certificate.
+`z = c - A'y` in the SeDuMi order, points only; for an infeasible problem the certificate is
+`farkas_y` with `farkas_z = -A'y` (status 1, b'y = 1) or `ray` (status 2, c'x = −1), each checked
+on the data as given, and `dual_kind` resp. `primal_kind` is 2 (0 when none was found). Every
+result (`Result`, `ConeResult`, `QpResult`, `LpResult`) carries `primal_kind` (0 nothing, 1 a
+point, 2 a ray) and `dual_kind` (0 nothing, 1 a dual point, 2 a Farkas certificate) with these
+fields (`farkas_Z`, the blocks of -A'y, for `Result`); `dobj` is measured from the dual point,
+NaN without one.
 
 In CVXPY nothing changes: a model without PSD constraints (LP, QP, SOCP) goes to the cone
 solver, `prob.solve(solver=brisk.BRISK(), socpsolver=0)` forces the semidefinite solver.
@@ -410,6 +518,7 @@ threads run one after the other.
 | `brisk.BRISK()` | the CVXPY solver |
 | `brisk.BRISK_QP()` | the CVXPY solver for QPs (a quadratic objective, linear constraints) |
 | `brisk.QpModel(P, q, A, l, u, lb, ub)` | a QP re-solved after `set_var_bounds`, `set_row_bounds`, `set_cost` (`solve()`, `close()`) |
+| `brisk.MpcModel(N, nx, nu, ng=None)` | an MPC problem given by its stages (`set(field, value, k)`, `set_stages(field, values)`, `solve(x0)`, `get(field, k)`, `close()`) |
 | `brisk.SocpModel(A, b, c, K)` | an SOCP re-solved warm after `set_var_bounds`, `set_cost`, `set_cutoff` (`solve()`, `save_point()`, `restore_point(p)`, `close()`) |
 | `brisk.solve_file(path, options=None, verbose=True)` | solve an SDPA file, a SeDuMi MAT-file (`ConeResult`) or a QPS file (`QpResult`) |
 | `brisk.solve_lp(c, A, l, u, lb, ub, c0=0.0, options=None, verbose=True)` | solve an LP in general form (above) |

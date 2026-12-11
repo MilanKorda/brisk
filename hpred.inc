@@ -162,7 +162,7 @@ static int hpred_orbit(HPStage *S, const HPJob *J, HPJob *Jn, const Params *par)
     Problem P; hpred_shadow(J, &P);
     /* without the adapted basis (stage 3 computes it in the master precision), and applied
      * whenever the group is not trivial: fewer rows at no cost */
-    PSSym *G = sym_reduce(&P, par->symfile, par->verbose, par->symtime, par->symnodes, 0, 1.0, 1 << 30, par->chordal_density, par->symsigned);
+    PSSym *G = sym_reduce(&P, par->symfile, par->verbose, par->symtime, par->symnodes, 0, 1.0, par->symsigned);
     if (!G) { problem_free(&P); return 0; }
     const int mr = P.m;
     problem_free(&P);
@@ -175,7 +175,6 @@ static int hpred_orbit(HPStage *S, const HPJob *J, HPJob *Jn, const Params *par)
     int **bu = (int **)calloc((size_t)nb + 1, sizeof(int *)); signed char **bsg = (signed char **)calloc((size_t)nb + 1, sizeof(signed char *));
     for (int k = 0; k < nb; k++) brep[k] = -1;
     int okb = 1, nex = 0;
-    if (getenv("BRISK_HPNOEXCH")) okb = 0;
     for (int k0 = 0; k0 < nb && okb; k0++) {
         if (J->bs[k0] < 0 || brep[k0] >= 0) continue;
         const int n = J->bs[k0];

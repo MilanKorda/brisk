@@ -919,8 +919,16 @@ function _optimize_qp(o::Optimizer)
     h.model.output = _output(o)
     res = solve!(h.model)
     term, pst, dst = _qp_statuses(res.status)
-    b = o.cache.constraints.constants
+    # (8 December 2026) a certificate only when the library returned one, checked on the data (res.ray, res.farkas_y);
+    # the point's fields hold points only
     x, dual = res.x, res.y
+    if pst == MOI.INFEASIBILITY_CERTIFICATE
+        res.primal_kind == 2 ? (x = res.ray) : (pst = MOI.NO_SOLUTION)
+    end
+    if dst == MOI.INFEASIBILITY_CERTIFICATE
+        res.dual_kind == 2 ? (dual = res.farkas_y) : (dst = MOI.NO_SOLUTION)
+    end
+    b = o.cache.constraints.constants
     s = _Ax(o.cache.constraints.coefficients, x)
     pst == MOI.INFEASIBILITY_CERTIFICATE || (s .+= b)
     if pst == MOI.INFEASIBILITY_CERTIFICATE && (sx = maximum(abs, x; init = 0.0)) > 0
@@ -1018,7 +1026,10 @@ end
 
 # BRISK's status and errors -> MOI's statuses. (P) is BRISK's primal: MOI's primal in the
 # kernel form, MOI's dual in the image form.
-function _statuses(st::Int, err::NTuple{6,Float64}, have_x::Bool, kernel::Bool)
+# (8 December 2026) have_cert: the library returned the certificate of the verdict (a Farkas y for status 1, a ray for
+# status 2), checked on the data; INFEASIBILITY_CERTIFICATE only then, NO_SOLUTION otherwise
+_has_cert(res) = res.status == 1 ? res.dual_kind == 2 : res.status == 2 ? res.primal_kind == 2 : false
+function _statuses(st::Int, err::NTuple{6,Float64}, have_x::Bool, kernel::Bool, have_cert::Bool = true)
     ep = max(abs(err[1]), abs(err[2]))      # (P): A(X) = b, X in K
     ed = max(abs(err[3]), abs(err[4]))      # (D): C - A'y = Z in K
     near(e) = e <= 1e-6 ? MOI.NEARLY_FEASIBLE_POINT : MOI.UNKNOWN_RESULT_STATUS
@@ -1026,10 +1037,11 @@ function _statuses(st::Int, err::NTuple{6,Float64}, have_x::Bool, kernel::Bool)
     if st == 0
         return kernel ? (MOI.OPTIMAL, pP, MOI.FEASIBLE_POINT) : (MOI.OPTIMAL, MOI.FEASIBLE_POINT, pP)
     elseif st == 1                          # (P) infeasible: a ray y
-        return kernel ? (MOI.INFEASIBLE, MOI.NO_SOLUTION, MOI.INFEASIBILITY_CERTIFICATE) :
-                        (MOI.DUAL_INFEASIBLE, MOI.INFEASIBILITY_CERTIFICATE, MOI.NO_SOLUTION)
+        ry = have_cert ? MOI.INFEASIBILITY_CERTIFICATE : MOI.NO_SOLUTION
+        return kernel ? (MOI.INFEASIBLE, MOI.NO_SOLUTION, ry) :
+                        (MOI.DUAL_INFEASIBLE, ry, MOI.NO_SOLUTION)
     elseif st == 2                          # (D) infeasible: a ray X
-        rx = have_x ? MOI.INFEASIBILITY_CERTIFICATE : MOI.NO_SOLUTION
+        rx = have_cert ? MOI.INFEASIBILITY_CERTIFICATE : MOI.NO_SOLUTION
         return kernel ? (MOI.DUAL_INFEASIBLE, rx, MOI.NO_SOLUTION) : (MOI.INFEASIBLE, MOI.NO_SOLUTION, rx)
     end
     term = st == 5 ? MOI.ALMOST_OPTIMAL : st == 3 ? MOI.ITERATION_LIMIT : st == 4 ? MOI.NUMERICAL_ERROR :
@@ -1039,7 +1051,7 @@ function _statuses(st::Int, err::NTuple{6,Float64}, have_x::Bool, kernel::Bool)
     return kernel ? (term, sP, sD) : (term, sD, sP)
 end
 
-function _map_image(D::SDPAData, res::Result, nvar::Int, nrow::Int)
+function _map_image(D::SDPAData, res, nvar::Int, nrow::Int)
     x = zeros(nvar)
     for j in 1:nvar
         D.col[j] > 0 && (x[j] = -res.y[D.col[j]])
@@ -1056,7 +1068,7 @@ function _map_image(D::SDPAData, res::Result, nvar::Int, nrow::Int)
     return x, dual
 end
 
-function _map_kernel(D::SDPAData, res::Result, nvar::Int, nrow::Int, dual_ray::Bool)
+function _map_kernel(D::SDPAData, res, nvar::Int, nrow::Int, dual_ray::Bool)
     x = zeros(nvar)
     if res.X !== nothing
         for j in 1:nvar
@@ -1080,6 +1092,7 @@ function _map_kernel(D::SDPAData, res::Result, nvar::Int, nrow::Int, dual_ray::B
         else
             k = D.rowblk[r]
             k == 0 && continue                       # (a repeated bound, not written: dual 0)
+            isempty(res.Z[k]) && continue            # (no dual point: its blocks are empty, 8 December 2026)
             dual[r] = _entry(res.Z[k], D.rowi[r], D.rowj[r])
             dual_ray && (dual[r] -= get(cpos, (Int32(k), D.rowi[r], D.rowj[r]), 0.0))
         end
@@ -1110,12 +1123,15 @@ function MOI.optimize!(o::Optimizer)
         C = o.cone
         res = _solve_sedumi(C.m, C.n, C.Ap, C.Ai, C.Ax, C.b, C.c, C.nf, C.nl, C.q, C.r, C.s,
                             _tagged(option_args(_run_options(o)), "jump"), _output(o))
-        term, pst, dst = _statuses(res.status, res.dimacs, res.x !== nothing, false)
+        term, pst, dst = _statuses(res.status, res.dimacs, res.x !== nothing, false, _has_cert(res))
+        # (8 December 2026) the certificates apart from the point (MOI's primal is the SeDuMi form's dual)
+        yv = res.dual_kind == 2 ? res.farkas_y : res.y
+        xv = res.primal_kind == 2 ? res.ray : res.x
         x = zeros(nvar)
         for j in 1:nvar
-            C.col[j] > 0 && (x[j] = res.y[C.col[j]])
+            C.col[j] > 0 && (x[j] = yv[C.col[j]])
         end
-        dual = res.x === nothing ? zeros(nrow) : res.x[C.rowcol]
+        dual = xv === nothing ? zeros(nrow) : xv[C.rowcol]
         s = _Ax(A, x)
         pst == MOI.INFEASIBILITY_CERTIFICATE || (s .+= b)
         sol = _Solution(term, pst, dst, res.status_string, x, s, dual, 0.0, 0.0, res.solve_time,
@@ -1131,9 +1147,12 @@ function MOI.optimize!(o::Optimizer)
         kernel = D.form == :kernel
         res = _solve_data(D.m, D.blocksizes, D.c, D.mat, D.blk, D.i, D.j, D.v,
                           _tagged(option_args(_run_options(o)), "jump"), _output(o))
-        term, pst, dst = _statuses(res.status, res.dimacs, res.X !== nothing, kernel)
-        x, dual = kernel ? _map_kernel(D, res, nvar, nrow, dst == MOI.INFEASIBILITY_CERTIFICATE) :
-                           _map_image(D, res, nvar, nrow)
+        term, pst, dst = _statuses(res.status, res.dimacs, res.X !== nothing, kernel, _has_cert(res))
+        # (8 December 2026) the certificates apart from the point: a ray's blocks, a Farkas y with its Z = -A'y (no longer
+        # C - A'y: the subtraction of C below is then not needed)
+        R = (X = res.primal_kind == 2 ? res.ray : res.X, y = res.dual_kind == 2 ? res.farkas_y : res.y,
+             Z = res.dual_kind == 2 ? res.farkas_Z : res.Z)
+        x, dual = kernel ? _map_kernel(D, R, nvar, nrow, false) : _map_image(D, R, nvar, nrow)
         s = _Ax(A, x)
         pst == MOI.INFEASIBILITY_CERTIFICATE || (s .+= b)     # a primal ray: A d
         sol = _Solution(term, pst, dst, res.status_string, x, s, dual, 0.0, 0.0, res.solve_time,

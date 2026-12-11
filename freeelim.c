@@ -256,8 +256,6 @@ typedef struct { uint64_t h; int p; } HP;
 static int cmp_hp(const void *x, const void *y) { uint64_t a = ((const HP *)x)->h, b = ((const HP *)y)->h; return a < b ? -1 : a > b; }
 static int cmpu(const void *x, const void *y) { uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y; return a < b ? -1 : a > b; }
 typedef struct { uint64_t k; int f; } KF;
-typedef struct { uint64_t k; size_t q; } KQ;     /* (entry key, triplet index), for the dependent-row test */
-static int cmp_kq(const void *x, const void *y) { uint64_t a = ((const KQ *)x)->k, b = ((const KQ *)y)->k; return a < b ? -1 : a > b; }
 static int cmp_kf(const void *x, const void *y) { uint64_t a = ((const KF *)x)->k, b = ((const KF *)y)->k; return a < b ? -1 : a > b; }
 static int kf_find(const KF *kf, int n, uint64_t key) {
     int lo = 0, hi = n - 1;
@@ -356,6 +354,11 @@ static int g_fe_cheaponly = 0;   /* (the fill-free retry of a rejected eliminati
  * user's 10x1x1 grid took 17 iterations with the sparse pivots against 13, while every file the rule is for lies at 0.84
  * or below). BRISK_FEPIV fixes the tolerance (no probe); BRISK_FEPIVAUTO=0: the stable pivot alone, as before */
 static int g_fe_probe = 0; static double g_fe_probe_ratio = INFINITY, g_fe_probe_prod = INFINITY, g_fe_tol = 0;
+static const FreePair *g_given = NULL; static int g_ngiven = 0;   /* (the pairs given to the probe, below) */
+/* (8 December 2026, the C library's audit, ISSUES 978) after an aborted solve (main.c, abort_reset), before the registry frees
+ * the solve's blocks (alloc.h): the probe's state put back
+ * as between solves (an abort inside the probe left it on, and the next solve took the probe's route) */
+void freeelim_abort_reset(void) { g_given = NULL; g_ngiven = 0; g_fe_probe = 0; g_fe_tol = 0; }
 static long g_fe_probe_cand = 0;   /* (8 November 2026: the probe's rows that are candidates of the facial reduction) */
 double g_fe_refused_tol = 0;       /* (the pivot tolerance of the refused elimination g_fe_refused_cost describes; 0: the stable one) */
 void free_elim_force_tol(double t) { g_fe_tol = t; }   /* (the forced eliminations of the test in main.c take the refused one's tolerance) */
@@ -386,15 +389,12 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
     typedef FreePair Pair;
     Pair *pr = NULL;
     int cheap = 0, bycost = 0;
-    const double tfe0 = wtime(); const int fedbg = getenv("BRISK_FEDBG") != NULL;
     if (!g_fe_cheaponly) g_fe_refused_cost = 0;
     /* (9 November 2026) the probe below gets the pairs of the call that runs it (the same problem, unchanged): a D-optimal
-     * design's 12,000 LP columns of about 800 entries were read twice, 0.33 s each. BRISK_FEPAIRS=0: detected again */
-    static const FreePair *g_given = NULL; static int g_ngiven = 0;
+     * design's 12,000 LP columns of about 800 entries were read twice, 0.33 s each */
     int npr;
     if (g_given && g_fe_probe) { npr = g_ngiven; pr = malloc(sizeof(Pair) * (npr + 1)); memcpy(pr, g_given, sizeof(Pair) * npr); }
     else npr = free_pairs_detect(P, &pr);
-    if (fedbg) printf("   [free-elim: %d pairs detected %.2fs]\n", npr, wtime() - tfe0);
     if (npr == 0) { free(pr); return NULL; }
     if (automatic) {
         /* 4.30 auto rule: the kernel-form SOS class (few, moderate SDP blocks; the free
@@ -416,32 +416,29 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
              * fill-free mode as before. A sphere SOS with 153 multiplier coefficients (3 % of its 4,845 rows; the
              * owner's benchmark) went through the saddle form, 6.6 s, where its moment form, which the elimination
              * gives (4,692 rows, fewer nonzeros), takes 2.2 s. No trace bound for it (bycost): the bound is for the
-             * kernel forms of the class above, whose Gram side is unattained. BRISK_FEBYCOST=0: as before */
-            static int bc_env = -1; if (bc_env < 0) { const char *e = getenv("BRISK_FEBYCOST"); bc_env = !(e && atoi(e) == 0); }
-            if (bc_env && !g_fe_cheaponly && npr <= m) bycost = 1;
+             * kernel forms of the class above, whose Gram side is unattained */
+            if (!g_fe_cheaponly && npr <= m) bycost = 1;
             else { cheap = 1; maxfill = 4.0; }
         }
     }
     double r_probe = INFINITY, r_probe_p = INFINITY;     /* (8 November 2026: the estimate of the elimination within 0.1, see g_fe_probe; _p: by entries, below) */
-    if (automatic && !cheap && !g_fe_probe && !g_fe_cheaponly && g_fe_tol == 0 && !getenv("BRISK_FEPIV")
-        && !(getenv("BRISK_FEPIVAUTO") && atoi(getenv("BRISK_FEPIVAUTO")) == 0)) {
+    if (automatic && !cheap && !g_fe_probe && !g_fe_cheaponly && g_fe_tol == 0) {
         g_fe_probe = 1; g_fe_tol = 0.1; g_fe_probe_ratio = INFINITY; g_fe_probe_prod = INFINITY;
-        { static int gp = -1; if (gp < 0) { const char *e = getenv("BRISK_FEPAIRS"); gp = !(e && atoi(e) == 0); } if (gp) { g_given = pr; g_ngiven = npr; } }
+        g_given = pr; g_ngiven = npr;
         PSFreeElim *Fp = free_eliminate(P, 0, maxfill, automatic);
         g_given = NULL; g_ngiven = 0;
         if (Fp) free_elim_free(Fp);
         r_probe = g_fe_probe_ratio; r_probe_p = g_fe_probe_prod;
         g_fe_probe = 0; g_fe_tol = 0;
         if (!g_fe_cheaponly) g_fe_refused_cost = 0;
-        if (fedbg) printf("   [free-elim: the elimination within 0.1 of the largest entries is estimated at %.3f]\n", r_probe);
     }
     /* 22 October 2026: the fill-free mode eliminates a pair only through a row whose Markowitz product (live entries - 1)
      * (column count - 1) is at most maxfill, among the rows within the pivot tolerance of its column; when no pair has
      * such a row in the data as read, the loop below eliminates nothing and the problem is only rebuilt as it was. One
      * pass over the entries tells (aopt_90, the owner's benchmark, SDP: 2.5 s of rows built and rebuilt for its one free
-     * variable after the cost model had rejected the full elimination). BRISK_FEPRE=0: the full build always */
-    if (cheap && !(getenv("BRISK_FEPRE") && atoi(getenv("BRISK_FEPRE")) == 0)) {
-        const double g_fepiv_pre = getenv("BRISK_FEPIV") ? atof(getenv("BRISK_FEPIV")) : 0.1;   /* the loop's pivot tolerance */
+     * variable after the cost model had rejected the full elimination) */
+    if (cheap) {
+        const double g_fepiv_pre = 0.1;   /* the loop's pivot tolerance */
         int *rlen = calloc((size_t)m + 1, sizeof(int)), *slot = NULL, *soff = calloc((size_t)nb + 1, sizeof(int));
         for (int k = 0; k < nb; k++) soff[k + 1] = soff[k] + (P->blk[k].type == BLK_LP ? P->blk[k].n : 0);
         slot = malloc(sizeof(int) * ((size_t)soff[nb] + 1));
@@ -538,19 +535,17 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
      * step was quadratic (9 s for the 3485 pairs of the dual form of nn_n10_m50_K) */
     /* keys (count, f): the smallest count first, ties by the pair's index (the order of the
      * full rescan, so the pivots are the same as before) */
-    const int g_ferev = getenv("BRISK_FEREV") ? atoi(getenv("BRISK_FEREV")) : 0;
-    /* 7 November 2026: the pivot of a free column: the column's largest entry (the stable choice, BRISK_FEPIV, 1; it was 0.1),
-     * the sparsest such row; the pair is kept when that fills too much (BRISK_FEPIVR=0.1: then the sparsest row within 0.1
-     * of the largest first, an experiment: on Charlie's files and roa_vdp_inner_d12_K its eliminations filled more and the
+    /* 7 November 2026: the pivot of a free column: the column's largest entry (the stable choice, 1; it was 0.1),
+     * the sparsest such row; the pair is kept when that fills too much (removed in the code audit, 18 November 2026: the
+     * relaxed pivot, the sparsest row within 0.1 of the largest first, an experiment: on Charlie's files and roa_vdp_inner_d12_K its eliminations filled more and the
      * cost rule refused them, file 2 4.8 -> 7.9 s, the 5x2x2 grid 22.0 -> 34.3 s). The substitution's multipliers stay in every row of the problem solved, so their growth (up to 1/0.1 a
      * step, compounding along the chain of substitutions) conditions every iteration: a user's unsteady Navier-Stokes
      * relaxation (SDP), eliminated with pivots within 0.1: 31 iterations; with the largest entries: 19. With the largest
      * entries alone the fill test kept 296 pairs of roa_vdp_inner_d14_I (SDP) as pairs (38 iterations instead of 33). */
-    const double g_fepiv = g_fe_tol > 0 ? g_fe_tol : getenv("BRISK_FEPIV") ? atof(getenv("BRISK_FEPIV")) : 1.0;   /* the stable pivot (relative to the column's largest entry) */
-    const double g_fepivr = getenv("BRISK_FEPIVR") ? atof(getenv("BRISK_FEPIVR")) : 0.0;   /* the relaxed pivot when the stable one fills too much (0: none) */   /* debugging: 1 reversed tie-break, 2 none */
+    const double g_fepiv = g_fe_tol > 0 ? g_fe_tol : 1.0;   /* the stable pivot (relative to the column's largest entry) */
     int64_t *hk = fx(sizeof(int64_t) * (npr + 1)); int *hf = fx(sizeof(int) * (npr + 1)); int nh = 0, hc = npr + 1;
 #define HPUSH(k_, f_) do { if (nh == hc) { hc *= 2; hk = realloc(hk, sizeof(int64_t) * hc); hf = realloc(hf, sizeof(int) * hc); } \
-        int i_ = nh++; hk[i_] = (int64_t)(k_) * npr + (g_ferev == 2 ? 0 : g_ferev ? npr - 1 - (f_) : (f_)); hf[i_] = (f_); \
+        int i_ = nh++; hk[i_] = (int64_t)(k_) * npr + (f_); hf[i_] = (f_); \
         while (i_ > 0) { int p_ = (i_ - 1) / 2; if (hk[p_] <= hk[i_]) break; int64_t tk = hk[p_]; int tf = hf[p_]; hk[p_] = hk[i_]; hf[p_] = hf[i_]; hk[i_] = tk; hf[i_] = tf; i_ = p_; } } while (0)
 #define HPOP() do { nh--; hk[0] = hk[nh]; hf[0] = hf[nh]; int i_ = 0; \
         for (;;) { int l_ = 2 * i_ + 1, r_ = l_ + 1, s_ = i_; if (l_ < nh && hk[l_] < hk[s_]) s_ = l_; if (r_ < nh && hk[r_] < hk[s_]) s_ = r_; if (s_ == i_) break; \
@@ -562,14 +557,13 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
         for (int q_ = 0; q_ < w_; q_++) { seen[cl[f3_][q_]] = 0; } \
         cn[f3_] = w_; HPUSH(w_, f3_); } while (0)
     for (int f = 0; f < npr; f++) RECOUNT(f);
-    if (fedbg) printf("   [free-elim: rows and columns built %.2fs]\n", wtime() - tfe0);
     long naxpy = 0, laxpy = 0;
     for (;;) {
         int best = -1;
         while (nh > 0) {
             const int f0 = hf[0]; const int64_t k0 = hk[0];
             HPOP();
-            if (elim[f0] || skip[f0] || k0 != (int64_t)cn[f0] * npr + (g_ferev == 2 ? 0 : g_ferev ? npr - 1 - f0 : f0)) continue;
+            if (elim[f0] || skip[f0] || k0 != (int64_t)cn[f0] * npr + f0) continue;
             best = f0; break;
         }
         if (best < 0) break;
@@ -578,17 +572,13 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
         double amax = 0;
         for (int q = 0; q < cn[f]; q++) amax = fmax(amax, fabs(row_get(&R[cl[f][q]], fk[f])));
         int piv = -1; double pmk = 1e300, pa = 0;
-        int pivr = -1; double pmkr = 1e300, par = 0;
         for (int q = 0; q < cn[f]; q++) {
             int r = cl[f][q];
             double a = row_get(&R[r], fk[f]);
-            if (fabs(a) < (g_fepivr > 0 ? g_fepivr : g_fepiv) * amax) continue;
             double mkz = (double)(R[r].live - 1) * (cn[f] - 1);
-            if (mkz < pmkr || (mkz == pmkr && fabs(a) > fabs(par))) { pmkr = mkz; pivr = r; par = a; }
             if (fabs(a) < g_fepiv * amax) continue;
             if (mkz < pmk || (mkz == pmk && fabs(a) > fabs(pa))) { pmk = mkz; piv = r; pa = a; }
         }
-        if (g_fepivr > 0 && (piv < 0 || pmk > maxfill) && pivr >= 0 && pmkr <= maxfill) { piv = pivr; pmk = pmkr; pa = par; }
         if (piv < 0 || pmk > maxfill) { skip[f] = 1; continue; }
         /* record the step (row and column as they are now) */
         row_compact(&R[piv]);
@@ -620,7 +610,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
         for (int z = 0; z < nfr; z++) RECOUNT(tmp[z]);
     }
     free(hk); free(hf);
-    if (fedbg) printf("   [free-elim: elimination loop done %.2fs; %ld row updates of total length %ld; objective row %d entries]\n", wtime() - tfe0, naxpy, laxpy, R[m].n);
     int nelim = F->ns, nskip = 0;
     for (int f = 0; f < npr; f++) if (!elim[f]) nskip++;
     /* rows that became empty: dependent (dropped, dual 0) when their rhs vanished */
@@ -629,8 +618,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
     for (int r = 0; r < m; r++) if (!dead[r] && R[r].n == 0) {
         if (fabs(b[r]) <= 1e-12 * (1.0 + fabs(P->b[r]))) { dead[r] = 2; nempty++; }
     }
-    if (getenv("BRISK_FEDUMP")) { FILE *fd = fopen(getenv("BRISK_FEDUMP"), "w"); for (int r = 0; r <= m; r++) { if (r < m && dead[r]) continue; fprintf(fd, "row %d n %d b %.17g\n", r, R[r].n, r < m ? b[r] : 0.0); for (int q = 0; q < R[r].n; q++) fprintf(fd, " %llu %.17g\n", (unsigned long long)R[r].e[q].k, R[r].e[q].v); }
-      for (int s2 = 0; s2 < F->ns; s2++) { fprintf(fd, "step %d row %d a %.17g nr %d nc %d\n", s2, F->st[s2].row, F->st[s2].a, F->st[s2].nr, F->st[s2].nc); for (int q = 0; q < F->st[s2].nc; q++) fprintf(fd, "  c %d %.17g\n", F->st[s2].ce[q], F->st[s2].cv[q]); } fclose(fd); }
     for (int r = 0; r < m; r++) if (!dead[r]) fill1 += R[r].n;
     /* 4.30 auto rule, second part: the elimination is abandoned when it fills too much or
      * leaves most of the pairs behind (butcher: 3197 of 11256 eliminated, nonzeros x7,
@@ -647,8 +634,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
     double cost_ratio = 0, cost_prod = 0;
     if (automatic && !cheap) {
         const long mn_est = m - nelim - nempty;
-        double cl2 = 0;
-        for (int k = 0; k < nb; k++) { const double c = P->blk[k].ncon; if (P->blk[k].type == BLK_SDP) cl2 += c * c; }
         /* 27 October 2026: blocks that carry the same constraints counted once (fe_clique_density). FIR filter designs (the
          * independent benchmark, SDP): 602 filter coefficients shared by six groups of 601 constraints, each group on two
          * blocks; density 1/6, counted 1/3 before, so the dense estimate 0.96 accepted the elimination. Eliminated through
@@ -656,9 +641,8 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
          * 201 s at 5.4e-7, kept as free variables 80 s at 2.2e-8 (MOSEK 73 s here). The sparse estimate is 1.39: refused.
          * (Measured and not kept: an estimate from the assembly's work, the rows touching a block times its entries; on
          * the kernel forms of the occupation measures the elimination grows that work 13-35 times per row and still wins
-         * by accuracy, roa_vdp_d12_K 2.3e-9 against 1.8e-6 kept.) BRISK_FECLIQ=0: each block its own clique, as before */
-        static int fq_env = -1; if (fq_env < 0) { const char *e = getenv("BRISK_FECLIQ"); fq_env = !(e && atoi(e) == 0); }
-        const double dens0 = cl2 / ((double)m * m), dens = fq_env ? fe_clique_density(P) : dens0;
+         * by accuracy, roa_vdp_d12_K 2.3e-9 against 1.8e-6 kept.) */
+        const double dens = fe_clique_density(P);
         const double rm = (double)mn_est / m, rn = (double)fill1 / fmax(1.0, (double)fill0);
         /* 4 November 2026 (a user's Navier-Stokes moment relaxations, SDP; ISSUES 755): with a sparse Schur complement its work
          * scales with the complement's own entries, not with the data's nonzeros (rows x nonzeros until then). Counted from
@@ -666,8 +650,7 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
          * the blocks do, and the elimination removes that coupling. 2x2 grid: data nonzeros x1.50, rows x0.79, estimate 1.19
          * (refused), Schur entries x0.87, the sparse factor 1.1e11 flops with the pairs and 1.4e10 eliminated (8 times
          * fewer), the run 37.4 -> 9.9 s; the power-flow relaxations' entries grow x3-14 and stay refused, as measured
-         * before. BRISK_FESCHUR=0: rows x nonzeros, as before */
-        static int fs_env = -1; if (fs_env < 0) { const char *e = getenv("BRISK_FESCHUR"); fs_env = !(e && atoi(e) == 0); }
+         * before */
         const double se1 = schur_entries_rows(R, m, dead, P), rs = se1 / fmax(1.0, se0);
         /* (the elimination is taken when either measure of the work says it is cheaper: the split pairs also cost what
          * neither counts, the regularized Schur solves and the accuracy lost to them; copo14 (DIMACS, SDP): Schur entries
@@ -678,24 +661,21 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
          * the factorization, which does not depend on them. The k-means relaxation in SDPA's primal form (SDP, 120
          * points, 7,260 rows, 121 free variables; constraints of 1-3 entries on one block of order 120): 0.95 x 1.58 =
          * 1.50, refused, where the factorization is 1.3e11 flops an iteration and the assembly about 1e9-1e10; eliminated,
-         * 9.9 s OPTIMAL against 42.6 s. BRISK_FEASM=0: the product, as before */
-        static int fa_env = -1; if (fa_env < 0) { const char *e = getenv("BRISK_FEASM"); fa_env = !(e && atoi(e) == 0); }
+         * 9.9 s OPTIMAL against 42.6 s */
         double as1 = 0, wd0 = 0, wd1 = 0;
-        if (dens >= 0.3 && fa_env) {
+        if (dens >= 0.3) {
             as1 = asm_rows(R, m, dead, P);
             const double m0 = m, m1 = (double)mn_est, f0 = npr, f1 = npr - nelim;
             wd0 = m0 * m0 * m0 / 3.0 + as0 + 2.0 * f0 * m0 * m0 + m0 * f0 * f0;
             wd1 = m1 * m1 * m1 / 3.0 + as1 + 2.0 * f1 * m1 * m1 + m1 * f1 * f1;
         }
-        cost_ratio = dens >= 0.3 ? (fa_env ? wd1 / fmax(wd0, 1.0) : rm * rm * rm * rn) : fs_env ? fmin(rs, rm * rn) : rm * rn;
+        cost_ratio = dens >= 0.3 ? (wd1 / fmax(wd0, 1.0)) : fmin(rs, rm * rn);
         /* (the choice between the stable pivots and those within 0.1 below compares the fill of two eliminations of about
          * the same rows: it keeps the measure by entries its margin was set on, (m1/m0)^3 (nnz1/nnz0) on a dense Schur
          * complement; the sum above dilutes the difference by the factorization both share: attr_vdp_d14_K (an occupation
          * measure, SDP) 0.798 against 0.884 by the sum, 0.204 against 0.244 by entries; with the stable pivots, chosen on
          * the sum, reduced accuracy 1.0e-7 in 2.3 s against OPTIMAL in 1.5 s) */
         cost_prod = dens >= 0.3 ? rm * rm * rm * rn : cost_ratio;
-        if (fedbg && dens >= 0.3 && fa_env) printf("   [free-elim: dense estimate: factor %.3g -> %.3g, assembly %.3g -> %.3g, free %.0f -> %d; the old product %.3f]\n", (double)m * m * m / 3.0, (double)mn_est * mn_est * mn_est / 3.0, as0, as1, (double)npr, npr - nelim, rm * rm * rm * rn);
-        if (fedbg) printf("   [free-elim: cost ratio %.3f (rows %d -> %ld, nonzeros %ld -> %ld, clique density %.3f; each block its own clique %.3f); Schur entries from every source %.3g -> %.3g (ratio %.3f)]\n", cost_ratio, m, mn_est, fill0, fill1, dens, dens0, se0, se1, rs);
     }
     const int fe_refuse = automatic && !cheap && (fill1 > 8 * fill0 || 4 * nelim < 3 * npr || cost_ratio > 1.0);
     const double fe_eff = (fill1 > 8 * fill0 || 4 * nelim < 3 * npr) ? INFINITY : cost_ratio;   /* (the estimate, INFINITY when refused on fill or count) */
@@ -716,7 +696,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
         free(cl); free(cn); free(cc); free(dead); free(elim); free(skip); free(tmp); free(seen); free(buf); free(pr);
         free_elim_free(F);
         if (fe_isprobe) return NULL;
-        if (fedbg) printf("   [free-elim: the stable pivots' estimate %.3f, within 0.1 %.3f: the latter]\n", fe_eff, r_probe);
         g_fe_tol = 0.1;
         PSFreeElim *F2 = free_eliminate(P, verbose, maxfill, automatic);
         g_fe_tol = 0;
@@ -732,14 +711,11 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
          * pivot rule's margin, is the refused elimination the facial-reduction test (main.c) weighs: the stable pivots
          * fill more and combine other rows, and the face the test looks for is exposed by the sparse one (roa_acrobot_d6_K,
          * an occupation measure, SDP: 4.09 and no candidate with the stable pivots, 1.03 and the face of 1,221 rows within
-         * 0.1). BRISK_FEFRPIV=0: the stable one's, as before */
-        { static int fp = -1; if (fp < 0) { const char *e = getenv("BRISK_FEFRPIV"); fp = !(e && atoi(e) == 0); }
-          if (fp && !bycost && r_probe < INFINITY && r_probe_p < 0.9 * fe_eff_p && g_fe_probe_cand > 0) {
+         * 0.1) */
+        { if (!bycost && r_probe < INFINITY && r_probe_p < 0.9 * fe_eff_p && g_fe_probe_cand > 0) {
               g_fe_refused_cost = r_probe; g_fe_refused_cand = g_fe_probe_cand; g_fe_refused_tol = 0.1; } }
-        if (fedbg) printf("   [free-elim: %ld rows of the eliminated problem are candidates of the facial reduction]\n", g_fe_refused_cand);
         if (verbose && !bycost)
             printf("presolve: free elimination not used (%d of %d pairs eliminated, nonzeros %ld -> %ld, estimated cost ratio %.2f)\n", nelim, npr, fill0, fill1, cost_ratio);
-        if (fedbg && bycost) printf("   [free-elim: by cost rejected (%d of %d, nonzeros %ld -> %ld, cost ratio %.2f): the fill-free mode]\n", nelim, npr, fill0, fill1, cost_ratio);
         for (int r = 0; r <= m; r++) free(R[r].e);
         free(R); free(b); free(mk); free(fk); free(kf);
         for (int f = 0; f < npr; f++) free(cl[f]);
@@ -812,7 +788,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
             }
         free(cur);
     }
-    if (fedbg) printf("   [free-elim: %zu triplets written %.2fs]\n", nt, wtime() - tfe0);
     int *bsz = fx(sizeof(int) * (nb + 1));
     for (int k = 0; k < nb; k++) bsz[k] = P->blk[k].type == BLK_LP ? -P->blk[k].n : P->blk[k].n;
     /* 24 October 2026: the old blocks and the rows are not read from here on: freed before the new problem is built, so
@@ -822,81 +797,13 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
     for (int r = 0; r <= m; r++) { free(R[r].e); R[r].e = NULL; }
     double *bn = fx(sizeof(double) * (mn + 1));
     for (int r = 0; r < m; r++) if (newof[r] >= 0) bn[newof[r]] = b[r];
-    /* 4.30: rows left numerically dependent by the elimination (roa_acrobot_d6_K: 3 of 3112,
-     * against 150 exactly empty ones) make the Schur complement singular from the first
-     * iteration and put a floor of 1e-6 on the residual. They are found from the null
-     * vectors of the row-normalized Gram matrix (dense eigenvalues, so m <= 4000 only) and
-     * dropped one per null vector (the row with the largest weight), when their rhs is
-     * consistent (v'b = 0). */
-    int ndep2 = 0;
-    int *back0 = fx(sizeof(int) * (mn + 1));
-    for (int r = 0, w = 0; r < m; r++) if (newof[r] >= 0) back0[w++] = r;
-#define bn_of(r_) (b[back0[(r_)]])
-    if (mn >= 2 && mn <= 4000 && getenv("BRISK_DEPROWS")) {     /* opt-in: the eigenvalues cost O(m^3) and it did not lift roa_acrobot_d6_K's floor */
-        double *G = fx(sizeof(double) * (size_t)mn * mn), *nrm = fx(sizeof(double) * (mn + 1));
-        KQ *kq = fx(sizeof(KQ) * (nt + 1));
-        for (size_t q = 0; q < nt; q++) { kq[q].k = KEY(tb[q], ti[q] < tj[q] ? ti[q] : tj[q], ti[q] < tj[q] ? tj[q] : ti[q]); kq[q].q = q; }
-        qsort(kq, nt, sizeof(KQ), cmp_kq);
-        for (size_t q = 0; q < nt; q++) if (tc[q] >= 0) { double w = (ti[q] != tj[q] && bsz[tb[q]] > 0) ? 2.0 : 1.0; nrm[tc[q]] += w * tv[q] * tv[q]; }
-        for (int r = 0; r < mn; r++) nrm[r] = sqrt(nrm[r]) + 1e-300;
-        for (size_t a0 = 0; a0 < nt; ) {
-            size_t b0 = a0 + 1;
-            while (b0 < nt && kq[b0].k == kq[a0].k) b0++;
-            for (size_t x = a0; x < b0; x++) for (size_t y = a0; y < b0; y++) {
-                const size_t qx = kq[x].q, qy = kq[y].q;
-                if (tc[qx] < 0 || tc[qy] < 0) continue;
-                const double w = (ti[qx] != tj[qx] && bsz[tb[qx]] > 0) ? 2.0 : 1.0;
-                G[tc[qx] + (size_t)tc[qy] * mn] += w * tv[qx] * tv[qy] / (nrm[tc[qx]] * nrm[tc[qy]]);
-            }
-            a0 = b0;
-        }
-        double *ev = fx(sizeof(double) * (mn + 1)); int lwork = 3 * mn + 64, info = 0; double *work = fx(sizeof(double) * lwork);
-        BL(dsyev_)("V", "L", &mn, G, &mn, ev, work, &lwork, &info);
-        if (info == 0) {
-            /* reduced rows -> file rows, for the drop */
-            int *back = fx(sizeof(int) * (mn + 1));
-            for (int r = 0, w = 0; r < m; r++) if (newof[r] >= 0) back[w++] = r;
-            char *gone = fx(mn + 1);
-            for (int e = 0; e < mn && ev[e] < 1e-11 * ev[mn - 1]; e++) {
-                const double *v = G + (size_t)e * mn;
-                double vb = 0, vn = 0; int best = -1; double bw = 0;
-                for (int r = 0; r < mn; r++) {
-                    vb += v[r] * bn_of(r); vn += fabs(v[r]);
-                    if (!gone[r] && fabs(v[r]) > bw) { bw = fabs(v[r]); best = r; }
-                }
-                if (best < 0 || fabs(vb) > 1e-9 * (1.0 + vn)) continue;
-                gone[best] = 1; dead[back[best]] = 2; ndep2++;
-            }
-            if (ndep2) {
-                /* renumber */
-                mn = 0;
-                for (int r = 0; r < m; r++) newof[r] = dead[r] ? -1 : mn++;
-                free(F->row2file); F->row2file = fx(sizeof(int) * (mn + 1));
-                for (int r = 0; r < m; r++) if (newof[r] >= 0) F->row2file[newof[r]] = P->orig ? P->orig[r] : r;
-                F->mnew = mn;
-                /* rebuild the triplets with the new numbering */
-                size_t w = 0;
-                for (size_t q = 0; q < nt; q++) {
-                    if (tc[q] >= 0) { const int fr = back[tc[q]]; if (dead[fr]) continue; tc[w] = newof[fr]; }
-                    else tc[w] = -1;
-                    tb[w] = tb[q]; ti[w] = ti[q]; tj[w] = tj[q]; tv[w] = tv[q]; w++;
-                }
-                nt = w;
-            }
-            free(back); free(gone);
-        }
-        if (verbose && (ndep2 || getenv("BRISK_FEDBG")))
-            printf("presolve: %d row(s) numerically dependent after the elimination dropped (Gram eigenvalues %.1e .. %.1e)\n", ndep2, ev[0], ev[mn - 1 < 0 ? 0 : (mn - 1)]);
-        free(G); free(nrm); free(kq); free(ev); free(work);
-    }
-    free(back0);
     /* the rhs of the surviving rows (after the dependent-row drop, maybe) */
     for (int r = 0; r < m; r++) if (newof[r] >= 0) bn[newof[r]] = b[r];
     Problem Q;
     /* 4.30: LP slots that no surviving row or the objective touches are dropped (the dual
      * form leaves 2m empty y slots behind: 30654 dummy variables on roa_vdp_inner_d12_I,
      * each costing time and, worse, entering the average complementarity) */
-    if (!getenv("BRISK_NOCOMPACT")) {
+    {
         F->nblk = nb;
         F->lpoff = fx(sizeof(int) * (nb + 2));
         for (int k = 0; k < nb; k++) F->lpoff[k + 1] = F->lpoff[k] + (bsz[k] < 0 ? -bsz[k] : 0);
@@ -917,9 +824,7 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
         } else { free(F->lpmap); F->lpmap = NULL; }
         free(used);
     }
-    if (fedbg) printf("   [free-elim: LP slots compacted %.2fs]\n", wtime() - tfe0);
     problem_from_trips(&Q, mn, nb, bsz, bn, nt, tc, tb, ti, tj, tv);
-    if (fedbg) printf("   [free-elim: problem built from the triplets %.2fs]\n", wtime() - tfe0);
     free(P->blk); free(P->b); free(P->b0); free(P->orig);
     P->blk = Q.blk; P->b = Q.b; P->b0 = Q.b0; P->m = mn;
     P->orig = fx(sizeof(int) * (mn + 1));
@@ -928,7 +833,6 @@ PSFreeElim *free_eliminate(Problem *P, int verbose, double maxfill, int automati
     F->offset = offset;
     F->cheap = cheap; F->bycost = bycost;
     P->obj_off += offset;
-    if (fedbg) printf("   [free-elim: rebuilt %.2fs]\n", wtime() - tfe0);
     if (verbose)
         printf("presolve: %d free variable(s) (split pairs): %d eliminated%s, %d kept; %d rows removed (%d dependent); nonzeros %ld -> %ld\n",
                npr, nelim, cheap ? " (fill-free only)" : "", nskip, m - mn, nempty, fill0, fill1);
@@ -1103,19 +1007,6 @@ void free_elim_refine(const PSFreeElim *F, const PSOrig *O, double **Xo, int ver
         r[c] -= O->v[q] * x;
     }
     double r0 = 0; for (int i = 0; i < m; i++) r0 += r[i] * r[i];
-    if (getenv("BRISK_FEDBG")) {
-        char *ispiv = calloc(m + 1, 1), *hasf = calloc(m + 1, 1);
-        for (int s2 = 0; s2 < F->ns; s2++) { ispiv[F->st[s2].row] = 1; for (int q = 0; q < F->st[s2].nc; q++) hasf[F->st[s2].ce[q]] = 1; }
-        double mp = 0, mf = 0, mo = 0; int ip = -1, jf = -1, ko = -1;
-        for (int i = 0; i < m; i++) {
-            const double a = fabs(r[i]);
-            if (ispiv[i]) { if (a > mp) { mp = a; ip = i; } }
-            else if (hasf[i]) { if (a > mf) { mf = a; jf = i; } }
-            else if (a > mo) { mo = a; ko = i; }
-        }
-        printf("   [free-elim residuals on the file rows: pivot rows max %.2e (row %d), rows with free vars %.2e (row %d), others %.2e (row %d)]\n", mp, ip, mf, jf, mo, ko);
-        free(ispiv); free(hasf);
-    }
     int *off = malloc(sizeof(int) * (nf + 2)); off[0] = 0;
     for (int g = 0; g < nf; g++) off[g + 1] = off[g] + cnt[g];
     int *crow = malloc(sizeof(int) * (off[nf] + 1)); double *cval = malloc(sizeof(double) * (off[nf] + 1));

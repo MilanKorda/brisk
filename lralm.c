@@ -314,16 +314,6 @@ static int z_posdef(LS *s) {
     return schol_factor(s->Fz, 0.0) == 0;
 }
 
-/* 5.19 (research, BRISK_LRXOUT=file): the rank-one point R / R_0 (one value per index of the block as read; R_0
- * the row of the constant 1, the first index) when the method leaves rank 1, for a start of the factored
- * interior-point method (-bm 2, BRISK_BM2START) */
-static void lr_xout(const LS *s, const double *R, const char *fn) {
-    const int r = s->r; if (r < 1) return;
-    const double r0 = R[0];
-    FILE *f = fopen(fn, "w"); if (!f) return;
-    for (int i = 0; i < s->n; i++) fprintf(f, "%.17g\n", r0 != 0 ? R[(size_t)i * r] / r0 : R[(size_t)i * r]);
-    fclose(f);
-}
 /* 5.19: the smallest eigenpair of Z = ws by shift and invert on its sparse Cholesky (the network pattern,
  * analysed once in s->Fz): the smallest shift d of the ladder at which Z + d scale I factors, refined by
  * bisection to within ~7%, then inverse iteration with that factor converges to the eigenvector of
@@ -483,8 +473,7 @@ static void hess_vec(LR *L, const double *z, const double *y, const double *t, c
  * (a per-column preconditioner needed ~100 CG steps a Newton step at rank 2-3 against 1-3 at
  * rank 1). The pattern is analysed again when the rank changes. */
 static int npat_built = 0;
-static int g_shs = -1, g_local = 0, g_lroff = 1, g_zsi = 1, g_amax = 1;   /* g_lroff: BRISK_LROFF=0, the assembly by schol_add */   /* g_local: the last measured residual is in the local regime */
-static int g_lrdbg = -1;
+static int g_local = 0;   /* g_local: the last measured residual is in the local regime */
 static void nprec_build(LR *L, const double *z, const double *y, const double *t) {
     Problem *P = L->P; const double sg = L->sigma;
     for (int q = 0; q < L->ns; q++) {
@@ -526,7 +515,7 @@ static void nprec_build(LR *L, const double *z, const double *y, const double *t
             /* 5.19: the value offsets of every addition below, in the order of the assembly: one search in a
              * supernode per entry and pattern, not per entry and Newton step (case19402: the assembly by
              * schol_add was 60% of the run) */
-            if (g_lroff) {
+            {
                 size_t nS = 0, nC = 0;
                 for (int i = 0; i < n; i++) for (int p = s->sp[i]; p < s->sp[i + 1]; p++) if (s->sj[p] <= i) nS += r;
                 s->ofCp = lx(sizeof(size_t) * (s->ncon + 1));
@@ -571,9 +560,23 @@ static void nprec_build(LR *L, const double *z, const double *y, const double *t
                 /* on the threads: each constraint's contributions into its own segment, then each value entry sums
                  * its own in ascending order (the sequential code's order: the same bits at any thread count) */
                 const double s4 = 4.0 * sg;
-                #pragma omp parallel
+                /* (8 December 2026, the C library's audit, ISSUES 978) each thread's work array allocated before the region by
+                 * the thread that starts it: a failed allocation ends the solve there as before (exit), never on a thread of
+                 * the team */
+#ifdef _OPENMP
+                const int nth_ = omp_in_parallel() ? 1 : omp_get_max_threads();
+#else
+                const int nth_ = 1;
+#endif
+                double **avt_t = lz(sizeof(double *) * nth_);
+                for (int q = 0; q < nth_; q++) avt_t[q] = lz(sizeof(double) * ((size_t)n * r + 1));
+                #pragma omp parallel num_threads(nth_)
                 {
-                    double *avt = lz(sizeof(double) * ((size_t)n * r + 1));
+#ifdef _OPENMP
+                    double *avt = avt_t[omp_get_thread_num()];
+#else
+                    double *avt = avt_t[0];
+#endif
                     #pragma omp for schedule(static)
                     for (int tt = 0; tt < s->ncon; tt++) {
                         const int i0 = B->con[tt];
@@ -591,10 +594,11 @@ static void nprec_build(LR *L, const double *z, const double *y, const double *t
                             }
                         }
                     }
-                    free(avt);
                     #pragma omp for schedule(static)
                     for (size_t o = 0; o < s->ntp; o++) { double v = V[o]; for (size_t k = s->tp[o]; k < s->tp[o + 1]; k++) v += s->cv2[s->tq[k]]; V[o] = v; }
                 }
+                for (int q = 0; q < nth_; q++) free(avt_t[q]);
+                free(avt_t);
             } else
             for (int tt = 0; tt < s->ncon; tt++) {
                 const int i0 = B->con[tt];
@@ -629,17 +633,15 @@ static void nprec_build(LR *L, const double *z, const double *y, const double *t
                 if (V) { for (size_t i = 0; i < (size_t)n * r; i++) if (s->ofD[i] != SIZE_MAX) dmax = fmax(dmax, fabs(V[s->ofD[i]])); }
                 else for (size_t i = 0; i < (size_t)n * r; i++) dmax = fmax(dmax, fabs(schol_get(s->F, i, i)));
                 if (dmax == 0) dmax = 1;
-                if (g_shs == 1 || (g_shs == 2 && g_local)) {
+                if (g_local) {
                     /* 5.19: in the local regime (the last residual at most 1e-3) the shift is on the scale of the
                      * part that can be indefinite, 2 S(w) (the Gauss-Newton part is PSD): relative to the
                      * penalty-dominated diagonal (1e7 against 2e2 on case300) it over-damps the flat directions of
                      * the face, and the steps oscillate. In the global phase the large shift stays: with hundreds of
                      * inequality rows changing side a step, it acts as a trust region, and the subproblems that it
                      * solves are what raises sigma (case2869: the objective 56 -> 188 once sigma grows; with the
-                     * small shift throughout the iterate stays at 56). BRISK_LRSHS: 2 (default), 0 the diagonal's
-                     * scale throughout, 1 S(w)'s throughout */
+                     * small shift throughout the iterate stays at 56) */
                     double smax = 0; for (int i = 0; i < n; i++) if (s->dg[i] >= 0) smax = fmax(smax, fabs(2.0 * s->ws[s->dg[i]]));
-                    if (g_lrdbg) printf("      [shift scales: diagonal %.3e, 2 S(w) %.3e]\n", dmax, smax);
                     if (smax > 0) dmax = smax;
                 }
             }
@@ -712,7 +714,7 @@ static void precond(LR *L, const double *z, const double *y, const double *t, co
  * with M = H_L(w) + sigma J'J the Hessian of the augmented Lagrangian (the factor the Newton
  * steps use), J D = A(R D' + D R') the constraint Jacobian and g the gradient left by the inner
  * solve (zero for an exact one). The multipliers become w + dl (sign-clipped on the slack
- * rows), and the primal point moves by dR = M^-1 (J' dl - g - sigma J' t) when asked. K is
+ * rows). K is
  * applied by one solve with M a CG step; K ~ I / sigma where the penalty dominates, so CG
  * spends its steps on the directions the method of multipliers is slow in. K is singular where
  * more rows are active than R has entries (rank 1 and violated inequalities), so the system is
@@ -733,7 +735,7 @@ static void jt_apply(LR *L, const double *z, const double *q, double *out) {
     for (int k = 0; k < L->nv; k++) { const LV *v = &L->V[k]; double aq = 0; for (int e = 0; e < v->nc; e++) aq += v->cv[e] * q[v->ci[e]]; out[v->off] = 2.0 * z[v->off] * aq; }
 }
 typedef struct { int cg, capped; double rel, dlnorm, wnorm; } DnStat;
-static void dual_newton(LR *L, double *z, double *y, const double *t, const double *w, int cgmax, double cgtol, double kap, int primal, DnStat *st) {
+static void dual_newton(LR *L, double *z, double *y, const double *t, const double *w, int cgmax, double cgtol, double kap, DnStat *st) {
     const int m = L->m; const size_t N = L->N; const double sg = L->sigma, tau = kap * sg;
     double *g = lz(sizeof(double) * (N + 1)), *a = lz(sizeof(double) * (N + 1)), *v = lz(sizeof(double) * (N + 1)), *wk = lx(sizeof(double) * (2 * N + 2));
     double *q = lz(sizeof(double) * (m + 1)), *rhs = lz(sizeof(double) * (m + 1)), *dl = lz(sizeof(double) * (m + 1)), *rr = lx(sizeof(double) * (m + 1)), *pp = lx(sizeof(double) * (m + 1)), *kp = lx(sizeof(double) * (m + 1));
@@ -770,8 +772,6 @@ static void dual_newton(LR *L, double *z, double *y, const double *t, const doub
     const double fcap = (dq > 4.0 * wq && dq > 0) ? sqrt(4.0 * wq / dq) : 1.0;
     st->capped = fcap < 1.0;
     double dn2 = 0, wn2 = 0;
-    double *yo = primal ? lx(sizeof(double) * (m + 1)) : NULL;   /* (the multipliers M and act were built with) */
-    if (yo) memcpy(yo, y, sizeof(double) * m);
     for (int i = 0; i < m; i++) {
         double yi = w[i] + (act[i] ? fcap * dl[i] : 0.0);
         if (L->sa[i] > 0 && yi > 0) yi = 0; else if (L->sa[i] < 0 && yi < 0) yi = 0;   /* the sign of a slack row's multiplier */
@@ -779,15 +779,6 @@ static void dual_newton(LR *L, double *z, double *y, const double *t, const doub
         y[i] = yi;
     }
     st->dlnorm = sqrt(dn2); st->wnorm = sqrt(wn2);
-    if (primal) {
-        /* dR = M^-1 (J' dl - g - sigma J' t) */
-        for (int i = 0; i < m; i++) q[i] = act[i] ? fcap * dl[i] - sg * t[i] : 0.0;
-        jt_apply(L, z, q, v);
-        for (size_t i = 0; i < N; i++) v[i] -= g[i];
-        nprec_apply(L, z, yo, t, w, v, a, NULL, wk);
-        for (size_t i = 0; i < N; i++) z[i] += a[i];
-    }
-    free(yo);
     free(g); free(a); free(v); free(wk); free(q); free(rhs); free(dl); free(rr); free(pp); free(kp); free(act);
 }
 
@@ -847,12 +838,7 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
     const double sigma0 = L->sigma;
     const double tol = par->lr_tol > 0 ? par->lr_tol : 1e-6;
     const int verbose = par->verbose; L->verbose = verbose;
-    g_lrdbg = getenv("BRISK_LRDBG") != NULL;
-    g_lroff = getenv("BRISK_LROFF") ? atoi(getenv("BRISK_LROFF")) : 1;
-    g_zsi = getenv("BRISK_LRZSI") ? atoi(getenv("BRISK_LRZSI")) : 1;
-    g_amax = getenv("BRISK_LRAMAX") ? atoi(getenv("BRISK_LRAMAX")) : 1;
     g_local = 0;   /* (per solve: a library caller runs several in one process) */
-    g_shs = getenv("BRISK_LRSHS") ? atoi(getenv("BRISK_LRSHS")) : 2;   /* 5.19: the shift on the scale of 2 S(w) in the local regime (0: always on the diagonal, 1: always on S(w)) */
     if (verbose > 0 && g_log_brief) {   /* (ISSUES 725: the default log) */
         char pz[200]; brisk_log_problem(pz, sizeof pz, P); log_user("Problem:  %s\n", pz);
         brisk_log_threads(1);
@@ -881,23 +867,17 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
     const int mem = 10;
     double *hinv = lz(sizeof(double) * (N + 1));
     const int newton = par->lr_newton != 0, max_newton = par->lr_newton > 1 ? par->lr_newton : 60, cgmax = 200;
-    const double cgtol = getenv("BRISK_LRCGTOL") ? atof(getenv("BRISK_LRCGTOL")) : 1e-3, sigfac = getenv("BRISK_LRSIGFAC") ? atof(getenv("BRISK_LRSIGFAC")) : 4.0;
-    const double sredf = getenv("BRISK_LRSRED") ? atof(getenv("BRISK_LRSRED")) : 1e-3, stallsig = getenv("BRISK_LRSTALLSIG") ? atof(getenv("BRISK_LRSTALLSIG")) : 0.0;
-    const int stall_solved = getenv("BRISK_LRSTALLANY") ? 0 : 1;   /* count stalls over solved subproblems only (the version that solved case200/500) */
-    const double relstop = getenv("BRISK_LRREL") ? atof(getenv("BRISK_LRREL")) : 0.0;
+    /* the Newton steps' CG tolerance, the penalty's factor when the residual does not fall, and the gradient's
+     * reduction that counts a subproblem as solved */
+    const double cgtol = 1e-3, sigfac = 4.0;
+    const double sredf = 1e-3;
     const double trR = par->lr_trace;
-    const int bal = getenv("BRISK_LRBAL") ? atoi(getenv("BRISK_LRBAL")) : 0, bal_newton = getenv("BRISK_LRBALN") ? atoi(getenv("BRISK_LRBALN")) : 10;
-    const int sigesc = getenv("BRISK_LRSIGESC") ? atoi(getenv("BRISK_LRSIGESC")) : 0;
-    const int guard_y = getenv("BRISK_LRGUARD") ? atoi(getenv("BRISK_LRGUARD")) : 0;
-    /* 5.19: the second-order multiplier step after a solved subproblem in the local regime (BRISK_LRDN: 1 the
-     * multipliers, the default; 2 also the primal step; 0 off; BRISK_LRDNRES the regime's residual, 1e-3;
-     * BRISK_LRDNK kappa, 100) */
-    const int dnm = getenv("BRISK_LRDN") ? atoi(getenv("BRISK_LRDN")) : 1, dn_cg = getenv("BRISK_LRDNCG") ? atoi(getenv("BRISK_LRDNCG")) : 100;
-    const double dn_tol = getenv("BRISK_LRDNTOL") ? atof(getenv("BRISK_LRDNTOL")) : 1e-2, dn_gate = getenv("BRISK_LRDNGATE") ? atof(getenv("BRISK_LRDNGATE")) : 1e-3, dn_kap = getenv("BRISK_LRDNK") ? atof(getenv("BRISK_LRDNK")) : 100.0, dn_res = getenv("BRISK_LRDNRES") ? atof(getenv("BRISK_LRDNRES")) : 1e-3; int dn_off = 0;
-    const int mom = getenv("BRISK_LRMOM") ? atoi(getenv("BRISK_LRMOM")) : 0; double *wprev = NULL, un_mom = 1e300, sig_mom = 0; int mk = 1;
+    /* 5.19: the second-order multiplier step after a solved subproblem in the local regime: its CG steps and tolerance,
+     * the gate on the gradient's reduction, kappa, and the regime's residual */
+    const int dn_cg = 100;
+    const double dn_tol = 1e-2, dn_gate = 1e-3, dn_kap = 100.0, dn_res = 1e-3; int dn_off = 0;
     int ndn = 0, ndn_bad = 0, dn_pend = 0, dn_pause = 5; long ndncg = 0; double tdn = 0, dn_un = 0, *dn_z = NULL, *dn_w = NULL;
-    const int sched = getenv("BRISK_LRSCHED") ? atoi(getenv("BRISK_LRSCHED")) : 0; int nunsolved = 0, nsigstall = 0; double feas_tgt = -1, un_at_sig = 1e300;
-    long ncg = 0; int nneg = 0, nrank_dn = 0; const double drop = getenv("BRISK_LRDROP") ? atof(getenv("BRISK_LRDROP")) : 0.0; const int lmshift = getenv("BRISK_LRLM") ? atoi(getenv("BRISK_LRLM")) : 1;
+    long ncg = 0; int nneg = 0;
     double *rc = lz(sizeof(double) * (N + 1)), *zc = lz(sizeof(double) * (N + 1)), *pv = lz(sizeof(double) * (N + 1)), *Hp = lz(sizeof(double) * (N + 1)), *qb = lx(sizeof(double) * (m + 1));
     int nmax_ = 1; for (int q = 0; q < L->ns; q++) if (L->S[q].n > nmax_) nmax_ = L->S[q].n;
     int rmx_ = 1; for (int q = 0; q < L->ns; q++) if (L->S[q].rmax > rmx_) rmx_ = L->S[q].rmax;
@@ -921,19 +901,6 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
             for (int a = 0; a < r; a++) for (int b = 0; b < r; b++) { double v = 0; for (int i = 0; i < n; i++) v += R[(size_t)i * r + a] * R[(size_t)i * r + b]; G2[a + b * r] = v; }
             BL(dsyev_)("V", "L", &r, G2, &r, ev2, wk2, &lw, &info);
             if (info == 0) for (int i = 0; i < n; i++) { double row[32]; for (int b = 0; b < r; b++) { double v = 0; for (int a = 0; a < r; a++) v += R[(size_t)i * r + a] * G2[a + (r - 1 - b) * r]; row[b] = v; } memcpy(R + (size_t)i * r, row, sizeof(double) * r); }
-            /* rank reduction: columns (eigenvalues of X) below lr_drop of the largest are
-             * dropped - an excess rank makes the minimizer degenerate (the vanishing
-             * columns converge like Newton on x^4, linearly) */
-            if (info == 0 && g_lrdbg) { printf("      [eigenvalues of R'R in block %d:", s->k + 1); for (int a = r - 1; a >= 0; a--) printf(" %.3e", ev2[a]); printf("]\n"); }
-            if (info == 0 && drop > 0) {
-                int keep = r; while (keep > 1 && ev2[r - keep] < drop * ev2[r - 1]) keep--;
-                if (keep < r) {
-                    for (int i = 0; i < n; i++) for (int l = 0; l < keep; l++) R[(size_t)i * keep + l] = R[(size_t)i * r + l];
-                    memset(R + (size_t)n * keep, 0, sizeof(double) * (size_t)n * (r - keep));
-                    if (verbose > 0) printf("   (rank reduction in block %d: %d -> %d)\n", s->k + 1, r, keep);
-                    s->r = keep; nrank_dn++; dn_pend = 0;   /* (a pending undo of the multiplier step holds the old layout) */
-                }
-            }
         }
         double f = cobj + pen_sum(L, t, y, w);
         grad(L, z, w, g);
@@ -943,8 +910,8 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
         const double gstart = gnorm; const long ncg0 = ncg; const int nneg0 = nneg;
         if (newton) {
             nprec_build(L, z, y, t);
-            const int nmax_ = bal ? bal_newton : max_newton;
-            for (inner = 0; inner < nmax_ && gnorm > eta && !(relstop > 0 && gnorm <= relstop * gstart) && !(bal && gnorm <= 0.1 * gstart); inner++) {
+            const int nmax_ = max_newton;
+            for (inner = 0; inner < nmax_ && gnorm > eta; inner++) {
                 if (brisk_time_up(par)) break;
                 /* PCG on H d = -g */
                 memset(d, 0, sizeof(double) * N);
@@ -957,12 +924,12 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
                     /* the shifted (Levenberg-Marquardt) system H + delta I, delta the shift that
                      * made the preconditioner positive definite: S(w) is indefinite until the
                      * multipliers are near optimal */
-                    if (lmshift) for (int q = 0; q < L->ns; q++) { const LS *s = &L->S[q]; const double dl = s->fabs_; const size_t nn = (size_t)s->n * s->r; for (size_t i = 0; i < nn; i++) Hp[s->off + i] += dl * pv[s->off + i]; }
+                    for (int q = 0; q < L->ns; q++) { const LS *s = &L->S[q]; const double dl = s->fabs_; const size_t nn = (size_t)s->n * s->r; for (size_t i = 0; i < nn; i++) Hp[s->off + i] += dl * pv[s->off + i]; }
                     const double pHp = dotv(pv, Hp, N);
                     if (!(pHp > 0)) {
                         /* negative curvature: the direction itself (the exact line search on
                          * the quartic follows it), sign for descent */
-                        if (k == 0 || !lmshift) { const double gp = dotv(g, pv, N); for (size_t i = 0; i < N; i++) d[i] = gp > 0 ? -pv[i] : pv[i]; }
+                        if (k == 0) { const double gp = dotv(g, pv, N); for (size_t i = 0; i < N; i++) d[i] = gp > 0 ? -pv[i] : pv[i]; }
                         nneg++; break; }
                     const double al = rz / pHp;
                     for (size_t i = 0; i < N; i++) { d[i] += al * pv[i]; rc[i] -= al * Hp[i]; }
@@ -977,7 +944,7 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
                 if (!(gd < 0)) { nprec_apply(L, z, y, t, w, g, d, col, wk); for (size_t i = 0; i < N; i++) d[i] = -d[i]; gd = dotv(g, d, N); }
                 double c1, c2;
                 eval_dir(L, z, d, t1, t2, &c1, &c2);
-                const double a = lsearch(L, t, t1, t2, y, c1, c2, gd, &nev, g_amax ? 10.0 * (nrm(z, N) + 1.0) / fmax(nrm(d, N), 1e-300) : 0.0);
+                const double a = lsearch(L, t, t1, t2, y, c1, c2, gd, &nev, 10.0 * (nrm(z, N) + 1.0) / fmax(nrm(d, N), 1e-300));
                 for (size_t i = 0; i < N; i++) z[i] += a * d[i];
                 for (int i = 0; i < m; i++) t[i] += a * (t1[i] + a * t2[i]);
                 cobj += a * (c1 + a * c2);
@@ -986,12 +953,6 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
                 grad(L, z, w, g);
                 gnorm = nrm(g, N);
                 ninner++;
-                if (g_lrdbg) {
-                    static char *msk = NULL; static int mm = 0; if (!msk) { msk = calloc(m + 1, 1); mm = m; }
-                    int flips = 0, act = 0;
-                    for (int i = 0; i < mm; i++) { const char c = L->sa[i] == 0 || clip_u(t[i], y[i], L->sigma, L->sa[i]) == t[i]; if (c != msk[i]) flips++; msk[i] = c; act += c; }
-                    printf("      newton %d: step %.3e |d| %.2e gd %.2e cg %d |g| %.3e  active %d flips %d\n", inner, a, nrm(d, N), gd, k, gnorm, act, flips);
-                }
                 if (gnorm > eta) nprec_build(L, z, y, t);   /* cheap next to the CG it saves (the factor is n-sized) */
             }
         } else
@@ -1010,7 +971,7 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
             if (!(gd < 0)) { for (size_t i = 0; i < N; i++) d[i] = -g[i]; gd = -gnorm * gnorm; nm = 0; }
             double c1, c2;
             eval_dir(L, z, d, t1, t2, &c1, &c2);
-            const double a = lsearch(L, t, t1, t2, y, c1, c2, gd, &nev, g_amax ? 10.0 * (nrm(z, N) + 1.0) / fmax(nrm(d, N), 1e-300) : 0.0);
+            const double a = lsearch(L, t, t1, t2, y, c1, c2, gd, &nev, 10.0 * (nrm(z, N) + 1.0) / fmax(nrm(d, N), 1e-300));
             for (size_t i = 0; i < N; i++) z[i] += a * d[i];
             for (int i = 0; i < m; i++) t[i] += a * (t1[i] + a * t2[i]);
             cobj += a * (c1 + a * c2);
@@ -1048,54 +1009,15 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
             }
         }
         if (dn_off > 0) dn_off--;
-        int sched_sig = 0; (void)sched_sig;
-        if (sched) {
-            /* 4.40 (LANCELOT-type): the multipliers move only after a solved subproblem whose
-             * residual met the feasibility target (then the target tightens); a solved one that
-             * missed it raises sigma and keeps y; an unsolved one changes nothing (up to 3 in a
-             * row) */
-            const int solved = gnorm <= eta || nunsolved >= 3;
-            if (!solved) nunsolved++;
-            else {
-                nunsolved = 0;
-                if (feas_tgt < 0) feas_tgt = 2.0 * un;
-                if (un <= feas_tgt) { memcpy(y, w, sizeof(double) * m); feas_tgt = fmax(0.25 * un, 1e-3 * tol); eta = fmax(0.2 * eta, 0.1 * tol); }
-                else {
-                    /* the residual of a solved subproblem not falling under a larger penalty: an
-                     * infeasible stationary point of the factorized problem - escape (below) */
-                    if (un > 0.5 * un_at_sig) nsigstall++; else nsigstall = 0;
-                    un_at_sig = un;
-                    L->sigma = fmin(L->sigma * sigfac, 1e12); sched_sig = 1;
-                }
-            }
-        } else if (dnm > 0 && (gnorm <= eta || gnorm <= dn_gate * gstart) && M.pinf > 0 && M.pinf <= dn_res && !dn_off) {
+        if ((gnorm <= eta || gnorm <= dn_gate * gstart) && M.pinf > 0 && M.pinf <= dn_res && !dn_off) {
             DnStat ds; const double td = wtime();
             if (!dn_z) dn_z = lx(sizeof(double) * (N + 1)), dn_w = lx(sizeof(double) * (m + 1));
             memcpy(dn_z, z, sizeof(double) * N); memcpy(dn_w, w, sizeof(double) * m); dn_un = un; dn_pend = 1;
-            dual_newton(L, z, y, t, w, dn_cg, dn_tol, dn_kap, dnm >= 2, &ds);
+            dual_newton(L, z, y, t, w, dn_cg, dn_tol, dn_kap, &ds);
             ndn++; ndncg += ds.cg; tdn += wtime() - td;
-            if (dnm >= 2) cobj = eval_t(L, z, t);
-            if (g_lrdbg || verbose > 1) printf("      [multiplier Newton step: %d CG, residual %.1e, |dl| %.2e of |w| %.2e, %.2fs]\n", ds.cg, ds.rel, ds.dlnorm, ds.wnorm, wtime() - td);
-        } else if (!guard_y || gnorm <= eta || gnorm <= 1e-3 * gstart || un < unorm_prev) {
-            memcpy(y, w, sizeof(double) * m);   /* (guarded: not after a subproblem that is neither solved nor more feasible) */
-            if (mom && !g_local) {
-                /* 5.19 (research, BRISK_LRMOM=1): the accelerated proximal point method (Guler): the method of
-                 * multipliers is the proximal point method on the dual, and its iterates get Nesterov's momentum
-                 * y = w + beta_k (w - w_prev), beta_k = (k - 1) / (k + 2), restarted when the residual rises or the
-                 * penalty changes; sign-clipped on the slack rows */
-                if (!wprev) { wprev = lx(sizeof(double) * (m + 1)); memcpy(wprev, w, sizeof(double) * m); mk = 1; }
-                else if (un > un_mom || L->sigma != sig_mom) { mk = 1; memcpy(wprev, w, sizeof(double) * m); }
-                else {
-                    const double be = (mk - 1.0) / (mk + 2.0);
-                    for (int i = 0; i < m; i++) {
-                        double yi = w[i] + be * (w[i] - wprev[i]);
-                        if (L->sa[i] > 0 && yi > 0) yi = 0; else if (L->sa[i] < 0 && yi < 0) yi = 0;
-                        y[i] = yi;
-                    }
-                    memcpy(wprev, w, sizeof(double) * m); mk++;
-                }
-                un_mom = un; sig_mom = L->sigma;
-            }
+            if (verbose > 1) printf("      [multiplier Newton step: %d CG, residual %.1e, |dl| %.2e of |w| %.2e, %.2fs]\n", ds.cg, ds.rel, ds.dlnorm, ds.wnorm, wtime() - td);
+        } else {
+            memcpy(y, w, sizeof(double) * m);
         }
         /* ---- measures (the ladder when the cheap ones are near the target) ---- */
         measure(L, z, y, t, 0, &M);
@@ -1127,27 +1049,23 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
         /* a stall of the residual over solved subproblems at this rank: an infeasible
          * stationary point of the factorized problem (rank 1 is the nonconvex QCQP itself);
          * escape along the most negative eigenvector of Z as at a near-KKT point */
-        if (solved_ || !stall_solved) { if (un > 0.75 * un_best) nstall++; else nstall = 0; if (un < un_best) un_best = un; }
-        const int near_kkt = (solved_ && fmax(M.pinf, fmax(fabs(M.gap), fabs(M.compl))) <= 10 * tol) || (nstall >= 3 && L->sigma >= stallsig) || ((sched || sigesc) && nsigstall >= 2);
-        if ((sched || sigesc) && nsigstall >= 2) { /* Z of the current multiplier estimate: the escape direction of the stalled point */ memcpy(y, w, sizeof(double) * m); nsigstall = 0; un_at_sig = 1e300; feas_tgt = -1; }
-        const int bal_esc = bal && (gnorm <= 0.1 * gstart || gnorm <= eta);
-        if (fmax(M.pinf, fmax(fabs(M.gap), fabs(M.compl))) <= 10 * tol || outer % 10 == 0 || near_kkt || bal) {
+        if (solved_) { if (un > 0.75 * un_best) nstall++; else nstall = 0; if (un < un_best) un_best = un; }
+        const int near_kkt = (solved_ && fmax(M.pinf, fmax(fabs(M.gap), fabs(M.compl))) <= 10 * tol) || nstall >= 3;
+        if (fmax(M.pinf, fmax(fabs(M.gap), fabs(M.compl))) <= 10 * tol || outer % 10 == 0 || near_kkt) {
             /* Lanczos estimate of lambda_min(Z) per block; rank escape when clearly negative */
             for (int q = 0; q < L->ns; q++) {
                 LS *s = &L->S[q]; pat_slack(s, y);
                 double *v = lx(sizeof(double) * s->n);
                 double th = lanczos_min(s, 60, v, (unsigned)outer);
-                if (g_zsi && near_kkt && th > -tol) {
+                if (near_kkt && th > -tol) {
                     /* (Lanczos sees no negative eigenvalue: the shift-invert pair, when Z does not factor) */
                     double *v2 = lx(sizeof(double) * s->n); int ok = 0;
                     const double th2 = zmin_si(s, v2, &ok);
                     if (ok && th2 < th) { th = th2; memcpy(v, v2, sizeof(double) * s->n); }
-                    if (g_lrdbg) printf("      [shift-invert lambda_min(Z) %.3e (found %d), Lanczos's above]\n", th2, ok);
                     free(v2);
                 }
                 if (th < lz_min) lz_min = th;
-                if ((near_kkt || (bal_esc && th < -fmax(tol, 0.1 * M.pinf))) && th < -tol && s->r < s->rmax && par->lr_escape != 0) {
-                    if (s->r == 1 && getenv("BRISK_LRXOUT")) lr_xout(s, z + s->off, getenv("BRISK_LRXOUT"));
+                if (near_kkt && th < -tol && s->r < s->rmax && par->lr_escape != 0) {
                     /* grow the rank in place: X + alpha v v' with alpha from the exact line
                      * search (the residuals are linear in alpha), the new column sqrt(alpha) v */
                     const int r = s->r, n = s->n; double *R = z + s->off;
@@ -1174,31 +1092,19 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
                                 L->sigma, inner, ncg - ncg0, nneg - nneg0, L->ns ? L->S[0].fshift : 0.0, gnorm, L->ns ? L->S[0].r : 0, wtime() - t0, bound_ok_now ? "+" : " ", have_best ? best_lb : 0.0), fflush(stdout);
         if (!meas_finite(&M) || !isfinite(un)) { status = ST_NUMERIC; break; }
         if (full && fmax(fmax(M.pinf, M.dinf), fmax(fabs(M.gap), fabs(M.compl))) <= tol) { status = ST_OPTIMAL; break; }
-        if (escaped && !bal) {
+        if (escaped) {
             /* a new face: the penalty that held the old one (often 1e8) would freeze the
-             * iterate there; restart it moderate (BRISK_LRESIG: factor, 1e-3) */
-            const double f2 = getenv("BRISK_LRESIG") ? atof(getenv("BRISK_LRESIG")) : 1e-3;
-            L->sigma = fmax(sigma0, L->sigma * f2); unorm_prev = 1e300; eta = fmax(eta, 1e-3); feas_tgt = -1; un_at_sig = 1e300;
+             * iterate there; restart it moderate (by the factor f2) */
+            const double f2 = 1e-3;
+            L->sigma = fmax(sigma0, L->sigma * f2); unorm_prev = 1e300; eta = fmax(eta, 1e-3);
             cobj = eval_t(L, z, t);
             continue;
         }
         if (brisk_time_up(par)) { status = ST_TIME; break; }
-        if (bal) {
-            /* 4.40 (BRISK_LRBAL): the penalty balances the primal residual against the dual
-             * one (lambda_min(Z) from Lanczos) - up x2 when the primal side lags 3x, down /2 when
-             * the dual side does; the multipliers move every outer iteration */
-            const double pr = M.pinf, du = fmax(M.dinf, 1e-16);
-            if (pr > 3 * du) L->sigma = fmin(L->sigma * 2.0, 1e10);
-            else if (du > 3 * pr) L->sigma = fmax(L->sigma * 0.5, 1e-2);
-            eta = fmax(0.5 * eta, 0.1 * tol);
-        } else
-        if (!sched) {   /* penalty: x sigfac when |u| did not fall below 1/4 (the L-BFGS inner solver: only
+        {   /* penalty: x sigfac when |u| did not fall below 1/4 (the L-BFGS inner solver: only
              * after a solved subproblem); inner tolerance tied to the residual */
-            const int solved = gnorm <= eta || gnorm <= sredf * gstart || (relstop > 0 && gnorm <= relstop * gstart);
+            const int solved = gnorm <= eta || gnorm <= sredf * gstart;
             if (solved && un > 0.25 * unorm_prev) {
-                /* the residual of solved subproblems not halving over two penalty increases: an
-                 * infeasible stationary point of the factorized problem (BRISK_LRSIGESC) */
-                if (sigesc) { if (un > 0.5 * un_at_sig) nsigstall++; else nsigstall = 0; un_at_sig = un; }
                 L->sigma = fmin(L->sigma * sigfac, 1e12);
             }
             if (solved || un < unorm_prev) unorm_prev = un;
@@ -1255,11 +1161,6 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
         snprintf(res->cause, sizeof(res->cause), "%s", st == ST_OPTIMAL ? "" : !M.lmin_ok ? "low-rank ALM (-lralm, experimental): the smallest eigenvalue of Z could not be checked (its factorization failed)" : "low-rank ALM (-lralm, experimental): the outer iteration did not reach the target");
     }
     free(bs0);
-    if (getenv("BRISK_LRDUMP")) {
-        /* (research) per row: the residual t, the ALM's u, y and the slack coefficient, scaled back to the problem as read */
-        FILE *f = fopen(getenv("BRISK_LRDUMP"), "w");
-        if (f) { for (int i = 0; i < m; i++) { const double u = clip_u(t[i], y[i], L->sigma, L->sa[i]); fprintf(f, "%d %.6e %.6e %.6e %g\n", i + 1, t[i] * P->du[i], u * P->du[i], P->cs * P->d[i] * y[i], L->sa[i]); } fclose(f); }
-    }
     if (yfile) {
         FILE *f = brisk_out_open(yfile);
         if (f) { for (int i = 0; i < m; i++) fprintf(f, "%.17g\n", P->cs * P->d[i] * y[i]); brisk_out_close(f, yfile); }
@@ -1267,7 +1168,7 @@ int lralm_run(const char *fname, Params *par, const char *yfile, const BriskData
     for (int q = 0; q < L->ns; q++) ls_free(&L->S[q]);
     for (int q = 0; q < L->nv; q++) { free(L->V[q].ci); free(L->V[q].cv); }
     free(L->S); free(L->V); free(L->sa); free(L->sk); free(L->sj2);
-    free(dn_z); free(dn_w); free(wprev);
+    free(dn_z); free(dn_w);
     free(z); free(g); free(d); free(gn); free(y); free(w); free(t); free(t1); free(t2); free(Sm); free(Ym); free(hinv); free(ybest); free(rc); free(zc); free(pv); free(Hp); free(qb); free(col); free(wk);
     problem_free(P);
     return st == ST_OPTIMAL ? 0 : st == ST_REDUCED ? 10 : st == ST_TIME ? 15 : st == ST_NUMERIC ? 14 : 13;

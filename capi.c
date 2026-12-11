@@ -16,8 +16,16 @@
  * X in K; (D) max b'y s.t. C - sum y_i A_i = Z in K, with C = -F0, A_i = F_i, b = c. The SDPA
  * primal variable is x = -y. X and Z blocks are n x n column-major (SDP) or n (LP).
  *
- * Not reentrant: the solver has process-wide state (options, the print hook, the exit jump).
- * Callers must serialize solves (the Julia package holds a lock). */
+ * Threads: the solver has process-wide state, so one solve runs at a time in a process; every entry point that runs the
+ * solver takes a process-wide lock and a call from another thread waits (parallel solves need separate processes). The
+ * result accessors and brisk_result_delete take no lock; brisk_interrupt reaches a running solve from any thread.
+ * Failures: no call ends the host process. A solve that fails (out of memory, on any thread) returns an error code and
+ * gives back the memory and files it held; a model whose call failed refuses later calls and is freed by its destroy.
+ * What a result holds: brisk_result_primal_kind (0 none, 1 a point, 2 a ray) and brisk_result_dual_kind (0 none, 1 a
+ * dual point, 2 a Farkas certificate). The solution accessors (sx, X, y, sz, Z) give points only, NULL otherwise; a ray
+ * through brisk_result_ray_sx / ray_X, a Farkas certificate through brisk_result_farkas_y / farkas_sz / farkas_Z, each
+ * checked on the data before it is returned. brisk_result_dobj is measured from the dual point, NaN without one.
+ * Arguments: code 1 for invalid options (NULL with nopt > 0), 2 for invalid data (NULL arrays with entries, bad sizes). */
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -57,7 +65,7 @@ static int capi_print(const char *s, int is_err) {
 /* mode 0: printed output to the C stdout/stderr (flushed after each solve); 1: nothing but
  * error messages; 2: every piece of output to cb(s, is_err), called only from the thread
  * that called brisk_solve_* (output from any other thread goes to stdout/stderr) */
-BRISK_API void brisk_set_output(int mode, int (*cb)(const char *s, int is_err)) {
+BRISK_API void brisk_set_output(int mode, int (*cb)(const char *s, int is_err)) { BRISK_API_GUARD();
     g_out_mode = mode;
     g_out_cb = cb;
 }
@@ -122,20 +130,70 @@ BRISK_API int brisk_result_resolves(const BriskResult *r, double *t) { if (t) *t
 /* 4.37: the likely cause of a result that misses the tolerance ("" when none) */
 BRISK_API const char *brisk_result_cause(const BriskResult *r) { return r ? r->cause : ""; }
 
-/* a problem in SeDuMi format (brisk_solve_sedumi, brisk_solve_file on a MAT-file): n, x (n) and
- * z = c - A'y (n); y is brisk_result_y */
+/* (8 December 2026, ISSUES 978: rays and Farkas certificates went out through the solution's accessors, with have_x = 1, some
+ * of them wrong, and dobj was a copy of pobj on the LP and QP routes) What a result holds, and its accessors. The primal part
+ * (brisk_result_primal_kind): 0 nothing, 1 a point (brisk_result_sx, brisk_result_X), 2 a ray (brisk_result_ray_sx,
+ * brisk_result_ray_X): the certificate of dual infeasibility. The dual part (brisk_result_dual_kind): 0 nothing, 1 a dual point
+ * (brisk_result_y, brisk_result_sz, brisk_result_Z; brisk_result_have_dual), 2 a Farkas certificate of primal infeasibility
+ * (brisk_result_farkas_y, brisk_result_farkas_sz, brisk_result_farkas_Z). Each accessor returns NULL unless the result holds
+ * its kind. A certificate is returned only after it was checked on the data as given; a verdict whose certificate fails the
+ * check keeps its status, with no certificate. The checks: normalized as below, each violation at most 1e-6 (a row's, and a
+ * free or nonnegative entry of -A'y, relative to 1 + the size of its terms; a cone's or a semidefinite block's absolutely).
+ *
+ * A ray, in the sense of each form:
+ *   SDPA form (brisk_solve_data, an SDPA file):   X in K (each block positive semidefinite), <A_i, X> = 0, <C, X> < 0;
+ *   SeDuMi form (brisk_solve_sedumi, a MAT-file):  x in K, A x = 0, c'x < 0;
+ *   general form (brisk_solve_lp, brisk_solve_qp, brisk_solve_socp, an MPS or QPS file: min c'x + c0 (+ 1/2 x'Hx) s.t.
+ *     rl <= A x <= ru, xl <= x <= xu, the cones): c'd < 0 (> 0 for a maximized file: a direction that improves the objective),
+ *     H d = 0, (A d)_i >= 0 where rl_i is finite and <= 0 where ru_i is, d_j >= 0 where xl_j is finite and <= 0 where xu_j is,
+ *     d in the cones; normalized to |c'd| = 1.
+ *   It proves that the problem has no dual point (unbounded when it has a feasible point).
+ * A Farkas certificate y, in the sense of each form (independent of the objective's sense):
+ *   SDPA form: b'y > 0 and Z = -sum_i y_i A_i positive semidefinite (brisk_result_farkas_Z);
+ *   SeDuMi form: b'y > 0 and z = -A'y in K* (brisk_result_farkas_sz);
+ *   general form: z = -A'y (brisk_result_farkas_sz), y_i > 0 only where rl_i is finite and < 0 only where ru_i is, z_j > 0 only
+ *     where xl_j is finite and < 0 only where xu_j is (on a variable of a cone: the part of z_j that is its bounds' multiplier;
+ *     the rest, on each cone, in the dual cone), and the support value sum_i y_i (rl_i if y_i > 0, ru_i if < 0) + sum_j z_j
+ *     (xl_j if z_j > 0, xu_j if < 0) > 0; normalized to b'y = 1 or a support value of 1.
+ *   It proves that the problem has no feasible point.
+ * The SOCP model (brisk_socp_resolve) is the SeDuMi form with bounds on its columns: its Farkas z is the dual cone's part, in
+ * K*, and the bounds' multipliers are -A'y - z (column by column), whose support value added to b'y is positive.
+ *
+ * dobj: the dual objective of the dual point, measured from it (b'y in the SDPA and SeDuMi forms; in the general form
+ * c0 + sum_i y_i (rl_i or ru_i) + sum_j z_j (xl_j or xu_j) by the multiplier's sign, with z = c - A'y, less 1/2 x'Hx for a QP;
+ * a maximized file's dual point is in the file's sense: c - A'y = z, the signs reversed); NaN when the result holds no dual
+ * point. pobj stays the objective of the point (or of the iterate where the status says so). */
+BRISK_API int brisk_result_primal_kind(const BriskResult *r) { return r && r->pkind > 0 ? r->pkind : 0; }
+BRISK_API int brisk_result_dual_kind(const BriskResult *r) { return r && r->dkind > 0 ? r->dkind : 0; }
+BRISK_API int brisk_result_have_dual(const BriskResult *r) { return r && r->dkind == 1; }
+
+/* a problem in SeDuMi format (brisk_solve_sedumi, brisk_solve_file on a MAT-file) and the general forms (brisk_solve_lp,
+ * brisk_solve_qp, brisk_solve_socp): n, x (n) and z (n): c - A'y in the SeDuMi form, the bounds' multipliers in the general
+ * forms (H x + c - A'y for a QP); y is brisk_result_y. A point only (above) */
 BRISK_API int brisk_result_sn(const BriskResult *r) { return r ? r->sn : 0; }
-BRISK_API const double *brisk_result_sx(const BriskResult *r) { return r && r->have_x ? r->sx : NULL; }
-BRISK_API const double *brisk_result_sz(const BriskResult *r) { return r ? r->sz : NULL; }
+BRISK_API const double *brisk_result_sx(const BriskResult *r) { return r && r->pkind == 1 ? r->sx : NULL; }
+BRISK_API const double *brisk_result_sz(const BriskResult *r) { return r && r->dkind == 1 ? r->sz : NULL; }
+/* the certificates in these forms: the ray (n), the Farkas y (m) and its z = -A'y (n) (above) */
+BRISK_API const double *brisk_result_ray_sx(const BriskResult *r) { return r && r->pkind == 2 ? r->sx : NULL; }
+BRISK_API const double *brisk_result_farkas_y(const BriskResult *r) { return r && r->dkind == 2 ? r->y : NULL; }
+BRISK_API const double *brisk_result_farkas_sz(const BriskResult *r) { return r && r->dkind == 2 ? r->sz : NULL; }
 
 /* pointers into the result (valid until brisk_result_delete or the next solve with r):
- * y (m), X and Z block k (0-based; n*n column-major or n for LP); NULL when absent */
-BRISK_API const double *brisk_result_y(const BriskResult *r) { return r ? r->y : NULL; }
+ * y (m), X and Z block k (0-based; n*n column-major or n for LP); NULL when absent. Points only (above) */
+BRISK_API const double *brisk_result_y(const BriskResult *r) { return r && r->dkind == 1 ? r->y : NULL; }
 BRISK_API const double *brisk_result_X(const BriskResult *r, int k) {
-    return r && r->have_x && r->X && k >= 0 && k < r->nblk ? r->X[k] : NULL;
+    return r && r->pkind == 1 && r->X && k >= 0 && k < r->nblk ? r->X[k] : NULL;
 }
 BRISK_API const double *brisk_result_Z(const BriskResult *r, int k) {
-    return r && r->Z && k >= 0 && k < r->nblk ? r->Z[k] : NULL;
+    return r && r->dkind == 1 && r->Z && k >= 0 && k < r->nblk ? r->Z[k] : NULL;
+}
+/* the certificates of the SDPA form: the ray X block k, the Farkas certificate's Z = -sum_i y_i A_i block k (its y:
+ * brisk_result_farkas_y) */
+BRISK_API const double *brisk_result_ray_X(const BriskResult *r, int k) {
+    return r && r->pkind == 2 && r->X && k >= 0 && k < r->nblk ? r->X[k] : NULL;
+}
+BRISK_API const double *brisk_result_farkas_Z(const BriskResult *r, int k) {
+    return r && r->dkind == 2 && r->Z && k >= 0 && k < r->nblk ? r->Z[k] : NULL;
 }
 
 /* ---- solving ----------------------------------------------------------------------- */
@@ -149,6 +207,21 @@ static char **make_argv(const char *first, int nopt, const char *const *opts, in
     av[n] = NULL;
     *argc = n;
     return av;
+}
+
+/* (8 December 2026, the outside audit, ISSUES 978) the arguments checked at every entry point. The options: nopt >= 0,
+ * opts given when nopt > 0, no NULL among them (the code 1, bad options, as the command line's). A matrix by columns: the
+ * n + 1 column starts p given, p[0] = 0, nondecreasing, and the rows and values given when there are entries (the rows'
+ * range is checked where the matrix is read). */
+static int opts_bad(int nopt, const char *const *opts) {
+    if (nopt < 0 || (nopt > 0 && !opts)) return 1;
+    for (int i = 0; i < nopt; i++) if (!opts[i]) return 1;
+    return 0;
+}
+static int csc_bad(int n, const int *p, const int *i, const double *x) {
+    if (!p || p[0] != 0) return 1;
+    for (int j = 0; j < n; j++) if (p[j + 1] < p[j]) return 1;
+    return p[n] > 0 && (!i || !x);
 }
 
 static void finish(void) { fflush(stdout); fflush(stderr); brisk_print_hook = NULL; }
@@ -174,10 +247,11 @@ BRISK_API void brisk_set_interrupt_owner(int caller) { g_stop_owner = caller != 
  * invalid option found late): the result is then empty. */
 BRISK_API int brisk_solve_data(int m, int nblk, const int *bs, const double *c,
                                int64_t nnz, const int *mat, const int *blk, const int *i, const int *j, const double *v,
-                               int nopt, const char *const *opts, BriskResult *res) {
+                               int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
     if (!res) return -1;
     brisk_result_free(res);
-    if (nnz < 0) return 2;
+    if (opts_bad(nopt, opts)) return 1;
+    if (nnz < 0 || m < 0 || nblk < 0 || (nblk > 0 && !bs) || (m > 0 && !c) || (nnz > 0 && (!mat || !blk || !i || !j || !v))) return 2;
     BriskData d = { m, nblk, bs, c, (size_t)nnz, mat, blk, i, j, v };
     int argc;
     char **av = make_argv(NULL, nopt, opts, &argc);
@@ -188,6 +262,7 @@ BRISK_API int brisk_solve_data(int m, int nblk, const int *bs, const double *c,
     const int rc = brisk_run_data(&d, argc, av, res);
     finish();
     free(av);
+    brisk_result_kinds(res);     /* (8 December 2026: what the result holds; the semidefinite solver's certificates are checked there) */
     return rc;
 }
 
@@ -202,10 +277,11 @@ BRISK_API int brisk_solve_data(int m, int nblk, const int *bs, const double *c,
  * multipliers satisfy H x + c - A'y - z = 0, y_i > 0 at rl and < 0 at ru, z_j > 0 at xl and < 0 at xu. */
 BRISK_API int brisk_solve_qp(int n, int m, const int *Hp, const int *Hi, const double *Hx, const double *c, double c0,
                              const int *Ap, const int *Ai, const double *Ax, const double *rl, const double *ru,
-                             const double *xl, const double *xu, int nopt, const char *const *opts, BriskResult *res) {
+                             const double *xl, const double *xu, int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
     if (!res) return -1;
     brisk_result_free(res);
-    if (n < 0 || m < 0 || !Ap || !c) return 2;
+    if (opts_bad(nopt, opts)) return 1;
+    if (n < 0 || m < 0 || !Ap || !c || csc_bad(n, Ap, Ai, Ax) || (Hp && csc_bad(n, Hp, Hi, Hx))) return 2;
     QpProb P; memset(&P, 0, sizeof P);
     P.n = n; P.m = m; P.Hp = (int *)Hp; P.Hi = (int *)Hi; P.Hx = (double *)Hx; P.Ap = (int *)Ap; P.Ai = (int *)Ai; P.Ax = (double *)Ax;
     P.c = (double *)c; P.c0 = c0;
@@ -223,6 +299,7 @@ BRISK_API int brisk_solve_qp(int n, int m, const int *Hp, const int *Hi, const d
     const int rc = brisk_run_qp(&P, argc, av, res);
     finish();
     free(av); free(b);
+    brisk_result_kinds(res);     /* (8 December 2026: the QP route set them, its certificates checked: brisk_qp_result_kinds) */
     return rc;
 }
 
@@ -231,8 +308,7 @@ BRISK_API int brisk_solve_qp(int n, int m, const int *Hp, const int *Hi, const d
  * strictly upper ones transposed within 1e-14 of max(1, max |H|)), lower or upper triangular. The lower triangle is written
  * to Lp (n + 1), Li and Lx (room for Hp[n] entries each); returns its number of entries, or -1 when H is none of the three.
  * The interfaces' check in O(nnz) (Python's numpy version took 37 microseconds on a QP of 16 variables). */
-BRISK_API long brisk_qp_lower(int n, const int *Hp, const int *Hi, const double *Hx, int *Lp, int *Li, double *Lx) {
-    if (n < 0 || !Hp || !Lp) return -1;
+static long qp_lower_general(int n, const int *Hp, const int *Hi, const double *Hx, int *Lp, int *Li, double *Lx) {
     long nlo = 0, nup = 0; double hmax = 0;
     for (int j = 0; j < n; j++) for (int p = Hp[j]; p < Hp[j + 1]; p++) { const int i = Hi[p]; if (i > j) nlo++; else if (i < j) nup++; hmax = fmax(hmax, fabs(Hx[p])); }
     Lp[0] = 0;
@@ -262,6 +338,38 @@ BRISK_API long brisk_qp_lower(int n, const int *Hp, const int *Hi, const double 
     }
     return Lp[n];
 }
+BRISK_API long brisk_qp_lower(int n, const int *Hp, const int *Hi, const double *Hx, int *Lp, int *Li, double *Lx) {
+    if (n < 0 || !Hp || !Lp) return -1;
+    /* (10 December 2026) one pass for the usual inputs, symmetric or lower triangular, with the same result as the general
+     * way below: column j's entries on and below the diagonal are copied to column j of the result, and each entry (i, j)
+     * above it is matched with the next row of column i (i < j, and the columns come in increasing j, so column i's rows
+     * below the diagonal are met in order), whose value it replaces (the transposed upper triangle), the largest difference
+     * kept for the symmetry check; any other input goes the general way. The maxima by comparisons, not fmax, which is a
+     * call to the C library here (a dense QP of 32 variables: 5.3 microseconds the general way, 1.4 this one). */
+    int fs[257], *f = n <= 256 ? fs : malloc(sizeof(int) * ((size_t)n + 1));
+    if (!f) return -1;
+    double hmax = 0, dmax = 0; long nup = 0; int ok = 1;
+    Lp[0] = 0;
+    for (int j = 0; j < n && ok; j++) {
+        int q = Lp[j];
+        for (int p = Hp[j]; p < Hp[j + 1]; p++) {
+            const int i = Hi[p]; const double v = Hx[p], a = fabs(v);
+            if (a > hmax) hmax = a;
+            if (i >= j) { Li[q] = i; Lx[q] = v; q++; continue; }
+            nup++;
+            const int t = f[i];
+            if (t >= Lp[i + 1] || Li[t] != j) { ok = 0; break; }
+            const double d = fabs(v - Lx[t]); if (d > dmax) dmax = d;
+            Lx[t] = v; f[i] = t + 1;
+        }
+        Lp[j + 1] = q; f[j] = Lp[j] + (Lp[j] < q && Li[Lp[j]] == j);
+    }
+    if (ok && nup) for (int i = 0; i < n; i++) if (f[i] != Lp[i + 1]) { ok = 0; break; }
+    if (f != fs) free(f);
+    if (!ok) return qp_lower_general(n, Hp, Hi, Hx, Lp, Li, Lx);
+    if (nup && dmax > 1e-14 * fmax(1.0, hmax)) return -1;
+    return Lp[n];
+}
 
 /* (28 October 2026, the SOCP developer) a QP from the arrays of CSC matrices as an interface holds them, solved without the
  * general route, with the results written to the caller's arrays (brisk_qp_run_lean: x n, y m, z n, info 9: its 8 and
@@ -270,18 +378,49 @@ BRISK_API long brisk_qp_lower(int n, const int *Hp, const int *Hi, const double 
  * with sorted, distinct rows in each, the whole symmetric matrix or one triangle; A: m x n in the same form; l, u, lb, ub:
  * NULL for none. Returns -3 when a matrix is not in that form and -2 for an option outside the QP's (nothing done: the
  * caller takes brisk_solve_qp), else brisk_solve_qp's code. For small QPs (the interfaces' wrappers, whose own work and the
- * general route cost more than the solve) */
+ * general route cost more than the solve). On status 1 and 2 the arrays hold the certificates checked on the data, or zeros
+ * (qp_lean_certs, 8 December 2026) */
 int brisk_qp_run_lean(const QpProb *P, int nopt, const char *const *opts, double *x, double *y, double *z, double *info);
+void brisk_qp_result_kinds(BriskResult *res, const QpProb *P);
+/* (8 December 2026, ISSUES 978) the lean routes' arrays on an infeasible verdict, where they hold no point: status 1, y and z
+ * the Farkas certificate (z = -A'y) when it passes the check on P (brisk_qp_result_kinds), else zeros, and x zeros; status 2,
+ * x the ray when it passes, else zeros, and y and z zeros. A certificate is never zero: zeros say that none was returned.
+ * (The arrays had held whatever the method left, unchecked: a point, a certificate or neither.) */
+static void qp_lean_certs(const QpProb *P, int st, double *x, double *y, double *z) {
+    if (st != 1 && st != 2) return;
+    const int n = P->n, m = P->m;
+    BriskResult t; memset(&t, 0, sizeof t);
+    t.status = st; t.sn = n; t.m = m;
+    t.sx = malloc(sizeof(double) * ((size_t)n + 1)); t.y = calloc((size_t)m + 1, sizeof(double)); t.sz = malloc(sizeof(double) * ((size_t)n + 1));
+    int ok = 0;
+    if (t.sx && t.y && t.sz) {
+        memcpy(t.sx, x, sizeof(double) * (size_t)n); if (y) memcpy(t.y, y, sizeof(double) * (size_t)m); memcpy(t.sz, z, sizeof(double) * (size_t)n);
+        brisk_qp_result_kinds(&t, P);
+        ok = st == 1 ? t.dkind == 2 : t.pkind == 2;
+    }
+    memset(x, 0, sizeof(double) * (size_t)n); memset(z, 0, sizeof(double) * (size_t)n); if (y) memset(y, 0, sizeof(double) * (size_t)m);
+    if (ok && st == 2) memcpy(x, t.sx, sizeof(double) * (size_t)n);
+    if (ok && st == 1) { if (y) memcpy(y, t.y, sizeof(double) * (size_t)m); memcpy(z, t.sz, sizeof(double) * (size_t)n); }
+    free(t.sx); free(t.y); free(t.sz);
+}
+/* (10 December 2026) rows strictly increasing in each column and in range: the first and the last row of a column against
+ * the range, the order without a branch an entry (a dense QP of 32 variables: 0.8 against 0.25 microseconds) */
 static int csc_canonical(int n, const int *p, const int *i, int nr) {
     if (p[0] != 0) return 0;
-    for (int j = 0; j < n; j++) { if (p[j + 1] < p[j]) return 0; for (int k = p[j]; k < p[j + 1]; k++) if (i[k] < 0 || i[k] >= nr || (k > p[j] && i[k] <= i[k - 1])) return 0; }
-    return 1;
+    int bad = 0;
+    for (int j = 0; j < n && !bad; j++) {
+        const int k0 = p[j], k1 = p[j + 1]; if (k1 < k0) return 0;
+        if (k1 > k0) bad |= (i[k0] < 0) | (i[k1 - 1] >= nr);
+        for (int k = k0 + 1; k < k1; k++) bad |= i[k] <= i[k - 1];
+    }
+    return !bad;
 }
 BRISK_API int brisk_solve_qp_lean(int n, int m, const int *Pp, const int *Pi, const double *Px, const double *c, double c0,
                                   const int *Ap, const int *Ai, const double *Ax, const double *rl, const double *ru,
                                   const double *xl, const double *xu, int nopt, const char *const *opts,
-                                  double *x, double *y, double *z, double *info) {
-    if (n < 0 || m < 0 || !Ap || !c || !x || !info || (m > 0 && !y) || !z) return 2;
+                                  double *x, double *y, double *z, double *info) { BRISK_API_GUARD();
+    if (opts_bad(nopt, opts)) return 1;
+    if (n < 0 || m < 0 || !Ap || !c || !x || !info || (m > 0 && !y) || !z || csc_bad(n, Ap, Ai, Ax) || (Pp && csc_bad(n, Pp, Pi, Px))) return 2;
     if ((Pp && !csc_canonical(n, Pp, Pi, n)) || !csc_canonical(n, Ap, Ai, m)) return -3;
     const long hz = Pp ? Pp[n] : 0;
     char *mem = malloc(sizeof(int) * ((size_t)n + 1 + (size_t)hz + 1) + sizeof(double) * ((size_t)hz + 1 + 2 * (size_t)m + 2 * (size_t)n + 1));
@@ -299,6 +438,7 @@ BRISK_API int brisk_solve_qp_lean(int n, int m, const int *Pp, const int *Pi, co
     g_out_mode = 1;
     brisk_print_hook = capi_print;
     const int rc = brisk_qp_run_lean(&P, nopt, opts, x, y, z, info);
+    if (rc >= 0) qp_lean_certs(&P, (int)info[0], x, y, z);
     info[8] = brisk_stop_flag != 0;
     brisk_print_hook = NULL;
     g_out_mode = mode0; g_out_cb = cb0;
@@ -314,18 +454,69 @@ BRISK_API int brisk_solve_qp_lean(int n, int m, const int *Pp, const int *Pi, co
  * equality rows leaves a problem that a stream of solves pays for, else the interior-point method; used by JuMP and by
  * Python's QpModel), -tol, -maxit, -timelimit, -q, -v, -vv. NULL on bad data or an unknown option. */
 void brisk_qp_fill_result(BriskResult *res, int n, int m, QpRes *R, double t);
-typedef struct { QpSolver *S; int n, m, brief, nsolve; } BriskQp;   /* brief: the default log, one line a solve (2 November 2026) */
+void brisk_qp_result_kinds(BriskResult *res, const QpProb *P);
+typedef struct QpMpc QpMpc;
+QpMpc *qpmpc_detect(const QpProb *P, const QpOpts *o, int ipm);
+int qpmpc_solve(QpMpc *W, const QpProb *P, const QpOpts *o, QpRes *R);
+void qpmpc_free(QpMpc *W);
+int qp_model_auto_as(QpSolver *Q);                         /* (qpas.c) */
+typedef struct { QpSolver *S; int n, m, brief, nsolve, bad; double *kx, *ky, *kz;
+                 QpOpts o; QpMpc *mpc; int mst, mfail, mroute; } BriskQp;   /* (10 December 2026) o: the options; mpc: the route through the MPC
+    model (qpmpc.c), mst 0 not yet tried, 1 in use, -1 not used; mfail: the solves in a row it did not end; mroute: the MPC model's method
+    of the last solve (0: the general method) */   /* brief: the default log, one line a solve (2 November 2026);
+    kx, ky, kz: the lean re-solve's result arrays, kept from one call to the next (9 December 2026: they were allocated and
+    freed at every call) */
+/* (8 December 2026, the outside audit, ISSUES 978) the models' calls that can abort (an allocation that fails) run under a jump
+ * point of their own (brisk_guarded, main.c): an abort returned through no jump point and ended the host process. A model
+ * whose re-solve aborted is left in an unknown state: it is marked bad, every later call on it is refused (-1, 1 or NULL),
+ * and its destroy frees the handle only (the solver's memory is not reclaimed). */
+typedef struct { const QpProb *P; const QpOpts *o; QpSolver *S; QpSolver *Sx; QpRes *R; BriskQp *h; } QpCall;
+static int qp_create_fn(void *a) { QpCall *c = a; c->S = qp_create(c->P, c->o); return 0; }
+/* (10 December 2026, the QP developer; plan items 8 and 9) a QP in the form of a linear MPC problem (the initial state fixed by
+ * rows of one entry, the dynamics as equality rows, the cost and the inequality rows stage by stage; qpmpc.c) is solved through
+ * the MPC model: its methods for that form (the condensed active-set method and the stage-wise interior-point method of the
+ * Riccati recursion, chosen by their work) and its warm start, no presolve and no symbolic analysis at a re-solve. Under the
+ * model's own choice of method (-qpauto) and the interior-point method (-qpipm: the stage-wise one); -qpmpc 0: never. A solve
+ * it does not end within the tolerance goes to the general method; after three in a row, or a failure, the route is left */
+static int qp_mpc_step(BriskQp *h, QpRes *R) {
+    const QpProb *P = qp_problem(h->S);
+    h->mroute = 0;
+    /* (10 December 2026) under the model's own choice of method, a model whose choice is the active-set method on the QP as
+     * given keeps it: the route would run the same active-set iterations on the condensed problem plus the condensing and
+     * the read-out (310 MPC QPs of the owner's benchmark, the route in every case: 128 slower by over 5 %, 4-34 % a step on
+     * those of 14-397 variables; with this rule none; bench/qp_r11/route_price) */
+    if (h->mst == 0 && h->o.method == QP_METHOD_AUTO && !(getenv("BRISK_QPMPCAS") && atoi(getenv("BRISK_QPMPCAS")) == 1) && qp_model_auto_as(h->S)) { h->mst = -1; return 0; }   /* (test: BRISK_QPMPCAS=1, the route also under the active-set choice) */
+    if (h->mst == 0) { h->mpc = qpmpc_detect(P, &h->o, h->o.method == QP_METHOD_IPM); h->mst = h->mpc ? 1 : -1;
+                       if (h->o.verbose > 1 && h->mpc) qp_printf("  [the QP has the form of a linear MPC problem: solved through the MPC model]\n"); }
+    if (h->mst <= 0) return 0;
+    /* (the MPC model's own calls set the printer, the output mode and the interrupt flag: given back) */
+    int (*hook0)(const char *, int) = brisk_print_hook; const int mode0 = g_out_mode; int (*cb0)(const char *, int) = g_out_cb;
+    const sig_atomic_t stop0 = brisk_stop_flag;
+    const double t0 = wtime();
+    const int r = qpmpc_solve(h->mpc, P, &h->o, R);
+    brisk_print_hook = hook0; g_out_mode = mode0; g_out_cb = cb0; if (stop0) brisk_stop_flag = stop0;
+    if (r > 0) { h->mfail = 0; h->mroute = r; R->time = wtime() - t0; return 1; }
+    if (r < 0 || ++h->mfail >= 3) { qpmpc_free(h->mpc); h->mpc = NULL; h->mst = -1; }
+    if (h->o.verbose > 1) qp_printf("  [MPC model: this solve %s; the general method solves it%s]\n", r < 0 ? "failed" : "did not end within the tolerance", h->mst < 0 ? ", and the model from here on" : "");
+    double *x = R->x, *y = R->y, *z = R->z; memset(R, 0, sizeof *R); R->x = x; R->y = y; R->z = z;
+    return 0;
+}
+static int qp_resolve_fn(void *a) { QpCall *c = a; if (c->h && c->h->mst >= 0 && qp_mpc_step(c->h, c->R)) return 0; qp_resolve(c->Sx, c->R); return 0; }
 static double qp_bnd(const double v, const int lo) { return lo ? (v <= -QP_INF ? -QP_INF : v) : (v >= QP_INF ? QP_INF : v); }
 BRISK_API void *brisk_qp_create(int n, int m, const int *Hp, const int *Hi, const double *Hx, const double *c, double c0,
                                 const int *Ap, const int *Ai, const double *Ax, const double *rl, const double *ru,
-                                const double *xl, const double *xu, int nopt, const char *const *opts) {
-    if (n < 0 || m < 0) return NULL;
+                                const double *xl, const double *xu, int nopt, const char *const *opts) { BRISK_API_GUARD();
+    if (n < 0 || m < 0 || opts_bad(nopt, opts)) return NULL;
+    if (n > 0 && (!Ap || !c || csc_bad(n, Ap, Ai, Ax) || (Hp && csc_bad(n, Hp, Hi, Hx)))) return NULL;
     QpOpts o; qp_default_opts(&o); o.method = QP_METHOD_ACTIVESET; o.verbose = 1;
+    int mpcon = 1;
     for (int i = 0; i < nopt; i++) {
         const char *a = opts[i];
         if (!strcmp(a, "-qpas")) o.method = QP_METHOD_ACTIVESET;
         else if (!strcmp(a, "-qpipm")) o.method = QP_METHOD_IPM;
         else if (!strcmp(a, "-qpauto")) o.method = QP_METHOD_AUTO;
+        else if (!strcmp(a, "-qpmpc") && i + 1 < nopt) mpcon = atoi(opts[++i]);       /* (10 December 2026) the route through the MPC model: 0 never, 1 where the QP has its form (default) */
+        else if (!strcmp(a, "-qpmodelpresolve") && i + 1 < nopt) o.modelpresolve = atoi(opts[++i]);   /* (9 December 2026) the presolve on the model's re-solves: 0 off, 1 automatic, 2 always */
         else if (!strcmp(a, "-caller") && i + 1 < nopt) i++;    /* (the interfaces' tag, as every entry point takes it; the model gives no advice) */
         else if (!strcmp(a, "-tol") && i + 1 < nopt) o.tol = atof(opts[++i]);
         else if (!strcmp(a, "-maxit") && i + 1 < nopt) o.maxit = atoi(opts[++i]);
@@ -353,19 +544,24 @@ BRISK_API void *brisk_qp_create(int n, int m, const int *Hp, const int *Hi, cons
     /* 2 November 2026: by default (no -v, no -q) the solver's own lines are the diagnosis; each re-solve prints one line
      * (brisk_qp_resolve), as a model solved many times (MPC) wants */
     h->brief = o.verbose == 1; if (h->brief) o.verbose = 0; h->nsolve = 0;
-    h->S = qp_create(&P, &o); h->n = n; h->m = m;           /* (the data copied) */
+    { QpCall call = { &P, &o, NULL, NULL, NULL, NULL }; int ab = 0; brisk_guarded(qp_create_fn, &call, &ab, 1); h->S = ab ? NULL : call.S; }
+    h->n = n; h->m = m; h->bad = 0; h->kx = h->ky = h->kz = NULL;          /* (the data copied) */
+    h->o = o; h->mpc = NULL; h->mfail = h->mroute = 0;
+    {   const char *e = getenv("BRISK_QPMPC"); if (e) mpcon = atoi(e); }
+    h->mst = mpcon && (o.method == QP_METHOD_AUTO || o.method == QP_METHOD_IPM) ? 0 : -1;
     free(b);
     if (!h->S) { free(h); return NULL; }
     return h;
 }
-BRISK_API int brisk_qp_set_var_bounds(void *h, int j, double lo, double hi) { return h ? qp_set_var_bounds(((BriskQp *)h)->S, j, qp_bnd(lo, 1), qp_bnd(hi, 0)) : 1; }
-BRISK_API int brisk_qp_set_row_bounds(void *h, int i, double lo, double hi) { return h ? qp_set_row_bounds(((BriskQp *)h)->S, i, qp_bnd(lo, 1), qp_bnd(hi, 0)) : 1; }
-BRISK_API int brisk_qp_set_cost(void *h, const double *c) { return h && c ? qp_set_cost(((BriskQp *)h)->S, c) : 1; }
+BRISK_API int brisk_qp_set_var_bounds(void *h, int j, double lo, double hi) { BRISK_API_GUARD(); return h && !((BriskQp *)h)->bad ? qp_set_var_bounds(((BriskQp *)h)->S, j, qp_bnd(lo, 1), qp_bnd(hi, 0)) : 1; }
+BRISK_API int brisk_qp_set_row_bounds(void *h, int i, double lo, double hi) { BRISK_API_GUARD(); return h && !((BriskQp *)h)->bad ? qp_set_row_bounds(((BriskQp *)h)->S, i, qp_bnd(lo, 1), qp_bnd(hi, 0)) : 1; }
+BRISK_API int brisk_qp_set_cost(void *h, const double *c) { BRISK_API_GUARD(); return h && !((BriskQp *)h)->bad && c ? qp_set_cost(((BriskQp *)h)->S, c) : 1; }
 /* the re-solve: the result as brisk_solve_qp's (the status code returned as well) */
-BRISK_API int brisk_qp_resolve(void *hv, BriskResult *res) {
+BRISK_API int brisk_qp_resolve(void *hv, BriskResult *res) { BRISK_API_GUARD();
     if (!hv || !res) return -1;
     BriskQp *h = hv;
     brisk_result_free(res);
+    if (h->bad) return -1;
     g_caller = pthread_self();
     STOP_RESET();
     brisk_print_hook = capi_print;
@@ -385,9 +581,11 @@ int brisk_printf(const char *fmt, ...);
     if (full) QP_LOG("Problem:  %d row%s, %d variables (convex QP, minimized)\n", h->m, h->m == 1 ? "" : "s", h->n);
     extern int g_stab;
     const int itab0 = g_itab, stab0 = g_stab; g_itab = full; g_stab = full;
-    qp_resolve(h->S, &R);
+    { QpCall call = { NULL, NULL, NULL, h->S, &R, h }; int ab = 0; brisk_guarded(qp_resolve_fn, &call, &ab, 0);
+      if (ab) { g_itab = itab0; g_stab = stab0; h->bad = 1; finish(); return -1; } }    /* (R's memory not reclaimed) */
     g_itab = itab0; g_stab = stab0;
-    const char *mname = R.method == QP_METHOD_IPM ? "QP interior-point method" : "QP active-set method (the dual method of Goldfarb and Idnani)";
+    const char *mname = h->mroute == 5 ? "the MPC form's stage-wise interior-point method (Riccati recursion)" : h->mroute == 1 ? "the MPC form's active-set method on the condensed problem"
+                      : h->mroute ? "the MPC form's interior-point method" : R.method == QP_METHOD_IPM ? "QP interior-point method" : "QP active-set method (the dual method of Goldfarb and Idnani)";
     if (full) {
         QP_LOG("------------------------------------------------------------------------------------------\n");
         QP_LOG("Summary\n  Problem as read:   %d row%s, %d variables (convex QP)\n", h->m, h->m == 1 ? "" : "s", h->n);
@@ -397,10 +595,12 @@ int brisk_printf(const char *fmt, ...);
         QP_LOG("  Objective:         %.10e\n", R.obj);
     } else if (h->brief)
         QP_LOG("QP solve %d: %s, objective %.10e, %d iterations of the %s, %.3f s\n", h->nsolve + 1, qp_status_name(R.status), R.obj, R.iter,
-              R.method == QP_METHOD_IPM ? "interior-point method" : "active-set method", wtime() - t0);
+              h->mroute == 5 ? "MPC form's stage-wise interior-point method" : h->mroute == 1 ? "MPC form's condensed active-set method" : R.method == QP_METHOD_IPM ? "interior-point method" : "active-set method", wtime() - t0);
 #undef QP_LOG
     h->nsolve++;
     brisk_qp_fill_result(res, h->n, h->m, &R, wtime() - t0);
+    brisk_qp_result_kinds(res, qp_problem(h->S));     /* (8 December 2026, ISSUES 978: certificates checked, dobj measured) */
+    brisk_result_kinds(res);
     qp_res_free(&R);
     finish();
     return res->status;
@@ -408,7 +608,7 @@ int brisk_printf(const char *fmt, ...);
 /* (28 October 2026, the SOCP developer) every bound at once (NULL: that kind unchanged): one call where a re-solve of a
  * receding-horizon controller changed hundreds of bounds, each one a call through the per-bound setters (Python: 2.5 ms
  * of a 4 ms step of a condensed MPC QP of the owner's independent benchmark, 120 variables) */
-BRISK_API int brisk_qp_set_bounds(void *hv, const double *xl, const double *xu, const double *rl, const double *ru) {
+BRISK_API int brisk_qp_set_bounds(void *hv, const double *xl, const double *xu, const double *rl, const double *ru) { BRISK_API_GUARD();
     if (!hv) return 1;
     BriskQp *h = hv; int rc = 0;
     const QpProb *P = qp_problem(h->S);
@@ -425,10 +625,11 @@ BRISK_API int brisk_qp_set_bounds(void *hv, const double *xl, const double *xu, 
 /* (28 October 2026, the SOCP developer) the re-solve with its results written to the caller's arrays, without the result
  * object, in one call: no output but error messages, the interrupt flag cleared first; x n, y m, z n, info 9: as
  * brisk_solve_qp_lean's 8 (status code, iterations, objective, the primal and dual residuals, the gap, the time, the method:
- * 1 active-set, 2 interior-point) and info[8] = 1 when the solve was interrupted; returns 0 solved, 1 not, < 0 failure.
+ * 1 active-set, 2 interior-point, 5 the stage-wise interior-point method of a QP in the form of an MPC problem) and info[8] = 1
+ * when the solve was interrupted; returns 0 solved, 1 not, < 0 failure.
  * (Python's five calls around brisk_qp_resolve cost 10 us of a 21 us re-solve of a QP of 20 variables) */
-BRISK_API int brisk_qp_resolve_lean(void *hv, double *x, double *y, double *z, double *info) {
-    if (!hv || !x || !z || !info) return -1;
+BRISK_API int brisk_qp_resolve_lean(void *hv, double *x, double *y, double *z, double *info) { BRISK_API_GUARD();
+    if (!hv || !x || !z || !info || ((BriskQp *)hv)->bad) return -1;
     BriskQp *h = hv;
     g_caller = pthread_self();
     brisk_stop_flag = 0;
@@ -440,21 +641,47 @@ BRISK_API int brisk_qp_resolve_lean(void *hv, double *x, double *y, double *z, d
 #endif
     const double t0 = wtime();
     QpRes R; memset(&R, 0, sizeof R);
-    qp_resolve(h->S, &R);
+    R.x = h->kx; R.y = h->ky; R.z = h->kz; h->kx = h->ky = h->kz = NULL;       /* (the solve owns them while it runs) */
+    { QpCall call = { NULL, NULL, NULL, h->S, &R, h }; int ab = 0; brisk_guarded(qp_resolve_fn, &call, &ab, 0);
+      if (ab) { h->bad = 1; finish(); g_out_mode = mode0; g_out_cb = cb0; return -1; } }
     const int st = R.status;
     info[0] = st == QP_OPTIMAL ? 0 : st == QP_PRIMAL_INFEASIBLE ? 1 : st == QP_DUAL_INFEASIBLE ? 2 : st == QP_MAXIT ? 3 : st == QP_REDUCED ? 5 : st == QP_TIME ? 6 : st == QP_INPUT ? -1 : 4;
     info[1] = R.iter; info[2] = R.obj; info[3] = R.pres; info[4] = R.dres; info[5] = R.gap; info[6] = wtime() - t0;
-    info[7] = R.method == QP_METHOD_IPM ? 2 : 1;
+    info[7] = h->mroute == 5 ? 5 : R.method == QP_METHOD_IPM ? 2 : 1;     /* (5: the stage-wise interior-point method of a QP in MPC form, qpmpc.c) */
     if (R.x) memcpy(x, R.x, sizeof(double) * (size_t)h->n); else memset(x, 0, sizeof(double) * (size_t)h->n);
     if (y) { if (R.y) memcpy(y, R.y, sizeof(double) * (size_t)h->m); else memset(y, 0, sizeof(double) * (size_t)h->m); }
     if (R.z) memcpy(z, R.z, sizeof(double) * (size_t)h->n); else memset(z, 0, sizeof(double) * (size_t)h->n);
+    qp_lean_certs(qp_problem(h->S), (int)info[0], x, y, z);
     info[8] = brisk_stop_flag != 0;
+    /* the arrays kept for the next call when the active-set method made them (its sizes n + 1, m + 1, n + 1; the
+     * interior-point method's are its own and are freed) */
+    if (R.method != QP_METHOD_IPM && R.x && R.y && R.z) { h->kx = R.x; h->ky = R.y; h->kz = R.z; R.x = R.y = R.z = NULL; }
     qp_res_free(&R);
     finish();
     g_out_mode = mode0; g_out_cb = cb0;
     return st == QP_OPTIMAL || st == QP_REDUCED ? 0 : 1;
 }
-BRISK_API void brisk_qp_destroy(void *h) { if (h) { qp_destroy(((BriskQp *)h)->S); free(h); } }
+/* (9 December 2026, the QP developer; plan item 2) the new vectors of a step in one call: the cost c (n) and the bounds xl,
+ * xu (n) and rl, ru (m), each NULL when unchanged; as brisk_qp_set_cost and brisk_qp_set_bounds together. Returns 0, or
+ * nonzero when a vector was refused (a cost that is not finite, a lower bound above an upper one) */
+BRISK_API int brisk_qp_update(void *hv, const double *c, const double *xl, const double *xu, const double *rl, const double *ru) {
+    int rc = 0;
+    if (c) rc |= brisk_qp_set_cost(hv, c);
+    if (xl || xu || rl || ru) rc |= brisk_qp_set_bounds(hv, xl, xu, rl, ru);
+    return rc;
+}
+/* (9 December 2026, the QP developer; plan item 2) a step of a receding-horizon controller in one call: brisk_qp_update with
+ * the vectors given (NULL: unchanged), then brisk_qp_resolve_lean into x, y, z, info; returns as brisk_qp_resolve_lean, and
+ * -2 when a vector was refused (nothing solved). One call from an interpreted language in place of three */
+/* (10 December 2026) internal, for the MPC model's condensed route (mpc.c): the iteration limit of the next re-solves */
+int brisk_qp_set_maxit(void *hv, int maxit) { BriskQp *b = hv; if (!b || b->bad) return -1; qp_set_maxit(b->S, maxit); return 0; }
+BRISK_API int brisk_qp_update_resolve(void *hv, const double *c, const double *xl, const double *xu, const double *rl, const double *ru,
+                                      double *x, double *y, double *z, double *info) {
+    if (!hv) return -1;
+    if (brisk_qp_update(hv, c, xl, xu, rl, ru)) return -2;
+    return brisk_qp_resolve_lean(hv, x, y, z, info);
+}
+BRISK_API void brisk_qp_destroy(void *h) { BRISK_API_GUARD(); if (h) { BriskQp *b = h; if (!b->bad) { qp_destroy(b->S); qpmpc_free(b->mpc); } free(b->kx); free(b->ky); free(b->kz); free(h); } }
 
 /* (23 October 2026, the SOCP developer) the SOCP model for warm starts (mixed-integer SOCPs by branch and bound): SeDuMi's
  * primal form min c'x, A x = b, x in K (nf free, nl nonnegative, second-order cones q, rotated cones r, in this order), kept
@@ -469,16 +696,21 @@ static void socp_fill_result(BriskResult *res, int n, int m, SocpRes *R, double 
     for (int k = 0; k < 4 && k + 1 < 7; k++) res->err[k + 1] = R->err[k];
     res->sn = n; res->have_x = R->x != NULL; res->sx = R->x; R->x = NULL; res->y = R->y; R->y = NULL; res->sz = R->z; R->z = NULL;
 }
-typedef struct { SocpModel *M; int n, m; } BriskSocp;
+typedef struct { SocpModel *M; int n, m, bad; } BriskSocp;     /* (bad: as BriskQp's, 8 December 2026) */
+typedef struct { const SocpProb *P; const SocpOpts *o; SocpModel *M; SocpRes *R; } SocpCall;
+static int socp_create_fn(void *a) { SocpCall *c = a; c->M = socpm_create(c->P, c->o); return 0; }
+static int socp_solve_fn(void *a) { SocpCall *c = a; socpm_solve(c->M, c->R); return 0; }
+#define SOCP_OK(h) ((h) && !((BriskSocp *)(h))->bad)
 BRISK_API void *brisk_socp_create(int m, int n, const int *Ap, const int *Ai, const double *Ax, const double *b, const double *c,
-                                  int nf, int nl, int nq, const int *q, int nr, const int *r, int nopt, const char *const *opts) {
-    if (m < 0 || n < 1 || !Ap || !c || nf < 0 || nl < 0 || nq < 0 || nr < 0) return NULL;
+                                  int nf, int nl, int nq, const int *q, int nr, const int *r, int nopt, const char *const *opts) { BRISK_API_GUARD();
+    if (m < 0 || n < 1 || !Ap || !c || nf < 0 || nl < 0 || nq < 0 || nr < 0 || opts_bad(nopt, opts) || (m > 0 && !b) ||
+        (nq > 0 && !q) || (nr > 0 && !r) || csc_bad(n, Ap, Ai, Ax)) return NULL;
     long tot = (long)nf + nl; for (int k = 0; k < nq; k++) tot += q[k]; for (int k = 0; k < nr; k++) tot += r[k];
     if (tot != n) return NULL;
     SocpOpts o; socp_default_opts(&o); o.verbose = 0;
     for (int i = 0; i < nopt; i++) {
         const char *a = opts[i];
-        if (!strcmp(a, "-tol") && i + 1 < nopt) o.tol = atof(opts[++i]);
+        if (!strcmp(a, "-tol") && i + 1 < nopt) { o.tol = atof(opts[++i]); o.ddrelax = 1.0; }     /* (a tolerance given is reached as given) */
         else if (!strcmp(a, "-maxit") && i + 1 < nopt) o.maxit = atoi(opts[++i]);
         else if (!strcmp(a, "-timelimit") && i + 1 < nopt) o.timelimit = atof(opts[++i]);
         else if (!strcmp(a, "-q")) o.verbose = 0;
@@ -489,37 +721,43 @@ BRISK_API void *brisk_socp_create(int m, int n, const int *Ap, const int *Ai, co
     P.m = m; P.n = n; P.Ap = Ap; P.Ai = Ai; P.Ax = Ax; P.b = b; P.c = c; P.nf = nf; P.nl = nl; P.nq = nq; P.q = q; P.nr = nr; P.r = r;
     BriskSocp *h = malloc(sizeof *h);
     if (!h) return NULL;
-    h->M = socpm_create(&P, &o); h->n = n; h->m = m;          /* (the data copied) */
+    { SocpCall call = { &P, &o, NULL, NULL }; int ab = 0; brisk_guarded(socp_create_fn, &call, &ab, 1); h->M = ab ? NULL : call.M; }
+    h->n = n; h->m = m; h->bad = 0;                          /* (the data copied) */
     if (!h->M) { free(h); return NULL; }
     return h;
 }
-BRISK_API int brisk_socp_set_var_bounds(void *h, int j, double lo, double hi) { return h ? socpm_set_var_bounds(((BriskSocp *)h)->M, j, lo, hi) : 1; }
-BRISK_API int brisk_socp_set_cost(void *h, const double *c) { return h && c ? socpm_set_cost(((BriskSocp *)h)->M, c) : 1; }
-BRISK_API void brisk_socp_set_cutoff(void *h, double v) { if (h) socpm_set_cutoff(((BriskSocp *)h)->M, v); }
-BRISK_API int brisk_socp_resolve(void *hv, BriskResult *res) {
+BRISK_API int brisk_socp_set_var_bounds(void *h, int j, double lo, double hi) { BRISK_API_GUARD(); return SOCP_OK(h) ? socpm_set_var_bounds(((BriskSocp *)h)->M, j, lo, hi) : 1; }
+BRISK_API int brisk_socp_set_cost(void *h, const double *c) { BRISK_API_GUARD(); return SOCP_OK(h) && c ? socpm_set_cost(((BriskSocp *)h)->M, c) : 1; }
+BRISK_API void brisk_socp_set_cutoff(void *h, double v) { BRISK_API_GUARD(); if (SOCP_OK(h)) socpm_set_cutoff(((BriskSocp *)h)->M, v); }
+BRISK_API int brisk_socp_resolve(void *hv, BriskResult *res) { BRISK_API_GUARD();
     if (!hv || !res) return -1;
     BriskSocp *h = hv;
     brisk_result_free(res);
+    if (h->bad) return -1;
     g_caller = pthread_self();
     STOP_RESET();
     brisk_print_hook = capi_print;
     const double t0 = wtime();
     SocpRes R; memset(&R, 0, sizeof R);
-    socpm_solve(h->M, &R);
+    { SocpCall call = { NULL, NULL, h->M, &R }; int ab = 0; brisk_guarded(socp_solve_fn, &call, &ab, 0);
+      if (ab) { h->bad = 1; finish(); return -1; } }        /* (R's memory not reclaimed) */
     socp_fill_result(res, h->n, h->m, &R, wtime() - t0);
+    brisk_result_kinds(res);     /* (8 December 2026: the model returns a certificate only when it passed its check, socpm_solve) */
     socp_result_free(&R);
     finish();
     return res->status;
 }
-BRISK_API void brisk_socp_destroy(void *h) { if (h) { socpm_destroy(((BriskSocp *)h)->M); free(h); } }
+BRISK_API void brisk_socp_destroy(void *h) { BRISK_API_GUARD(); if (h) { if (!((BriskSocp *)h)->bad) socpm_destroy(((BriskSocp *)h)->M); free(h); } }
 /* the model's warm-start point saved and put back (for example the parent's before each child; NULL: none kept yet) */
-BRISK_API void *brisk_socp_save_point(void *h) { return h ? (void *)socpm_save_point(((BriskSocp *)h)->M) : NULL; }
-BRISK_API int brisk_socp_restore_point(void *h, void *p) { return h && p ? socpm_restore_point(((BriskSocp *)h)->M, (SocpmPoint *)p) : 1; }   /* (0 restored, 1 refused: another model's point) */
-BRISK_API void brisk_socp_point_free(void *p) { socpm_point_free((SocpmPoint *)p); }
+BRISK_API void *brisk_socp_save_point(void *h) { BRISK_API_GUARD(); return SOCP_OK(h) ? (void *)socpm_save_point(((BriskSocp *)h)->M) : NULL; }
+BRISK_API int brisk_socp_restore_point(void *h, void *p) { BRISK_API_GUARD(); return SOCP_OK(h) && p ? socpm_restore_point(((BriskSocp *)h)->M, (SocpmPoint *)p) : 1; }   /* (0 restored, 1 refused: another model's point) */
+BRISK_API void brisk_socp_point_free(void *p) { BRISK_API_GUARD(); socpm_point_free((SocpmPoint *)p); }
 
-BRISK_API int brisk_solve_file(const char *fname, int nopt, const char *const *opts, BriskResult *res) {
-    if (!res || !fname) return -1;
+BRISK_API int brisk_solve_file(const char *fname, int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
+    if (!res) return -1;
     brisk_result_free(res);
+    if (!fname) return 2;
+    if (opts_bad(nopt, opts)) return 1;
     int argc;
     char **av = make_argv(fname, nopt, opts, &argc);
     if (!av) return -1;
@@ -529,6 +767,7 @@ BRISK_API int brisk_solve_file(const char *fname, int nopt, const char *const *o
     const int rc = brisk_run(argc, av, res);
     finish();
     free(av);
+    brisk_result_kinds(res);     /* (8 December 2026: what the result holds; each file route checks its certificates) */
     return rc;
 }
 
@@ -541,10 +780,12 @@ BRISK_API int brisk_solve_file(const char *fname, int nopt, const char *const *o
  * (z), status, values (pobj = c'x, dobj = b'y) and errors as for the other calls. */
 BRISK_API int brisk_solve_sedumi(int m, int n, const int *Ap, const int *Ai, const double *Ax, const double *b, const double *c,
                                  int nf, int nl, int nq, const int *q, int nr, const int *r, int ns, const int *s,
-                                 int nopt, const char *const *opts, BriskResult *res) {
+                                 int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
     if (!res) return -1;
     brisk_result_free(res);
-    if (m < 0 || n < 0 || nf < 0 || nl < 0 || nq < 0 || nr < 0 || ns < 0) return 2;
+    if (opts_bad(nopt, opts)) return 1;
+    if (m < 0 || n < 0 || nf < 0 || nl < 0 || nq < 0 || nr < 0 || ns < 0 || (nq > 0 && !q) || (nr > 0 && !r) || (ns > 0 && !s) ||
+        (m > 0 && !b) || (n > 0 && !c) || csc_bad(n, Ap, Ai, Ax)) return 2;
     long tot = (long)nf + nl;
     for (int k = 0; k < nq; k++) { if (q[k] < 1) return 2; tot += q[k]; }
     for (int k = 0; k < nr; k++) { if (r[k] < 2) return 2; tot += r[k]; }
@@ -564,8 +805,11 @@ BRISK_API int brisk_solve_sedumi(int m, int n, const int *Ap, const int *Ai, con
         for (int i = 0; i < 6; i++) res->err[i + 1] = R.err[i];
         res->y = R.y; res->sn = n; res->sx = R.x; res->sz = R.z; res->have_x = ns == 0 || R.have_x;
         R.x = R.y = R.z = NULL;
+        /* (8 December 2026, ISSUES 978) what the arrays hold, a certificate checked on the data as given (z then -A'y) */
+        sedumi_kinds(&P, res->status, res->have_x, res->sx, res->y, res->sz, &res->pkind, &res->dkind);
     }
     sedumi_result_free(&R);
+    brisk_result_kinds(res);
     return rc;
 }
 
@@ -587,9 +831,10 @@ BRISK_API int brisk_solve_sedumi(int m, int n, const int *Ap, const int *Ai, con
 static int lpg_inf(double v) { return !(fabs(v) < 1e20); }
 BRISK_API int brisk_solve_lp(int n, int m, const int *Ap, const int *Ai, const double *Ax, const double *c, double c0,
                              const double *rl, const double *ru, const double *xl, const double *xu,
-                             int nopt, const char *const *opts, BriskResult *res) {
+                             int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
     if (!res) return -1;
     brisk_result_free(res);
+    if (opts_bad(nopt, opts)) return 1;
     if (n < 1 || m < 0 || !Ap || !c || (Ap[n] > 0 && (!Ai || !Ax))) return 2;
     if (Ap[0] != 0) return 2;
     for (int j = 0; j < n; j++) { if (Ap[j + 1] < Ap[j]) return 2; if (!isfinite(c[j])) return 2; }
@@ -620,6 +865,7 @@ BRISK_API int brisk_solve_lp(int n, int m, const int *Ap, const int *Ai, const d
     const int rc = brisk_run_lp(&L, argc, av, res);
     finish();
     free(av); free(b);
+    brisk_result_kinds(res);     /* (8 December 2026: the LP route set them, its certificates checked on L: lp_result_kinds) */
     return rc;
 }
 
@@ -641,10 +887,11 @@ static int socpg_inf(double v) { return !(fabs(v) < 1e20); }
 BRISK_API int brisk_solve_socp(int n, int m, const int *Ap, const int *Ai, const double *Ax, const double *c, double c0,
                                const double *rl, const double *ru, const double *xl, const double *xu,
                                int nq, const int *qp, const int *qi, int nr, const int *rp, const int *ri,
-                               int nopt, const char *const *opts, BriskResult *res) {
+                               int nopt, const char *const *opts, BriskResult *res) { BRISK_API_GUARD();
     if (!res) return -1;
     brisk_result_free(res);
-    if (n < 1 || m < 0 || nq < 0 || nr < 0 || !Ap || !c || (m > 0 && (!Ai || !Ax)) || (nq > 0 && (!qp || !qi)) || (nr > 0 && (!rp || !ri))) return 2;
+    if (opts_bad(nopt, opts)) return 1;
+    if (n < 1 || m < 0 || nq < 0 || nr < 0 || !c || csc_bad(n, Ap, Ai, Ax) || (nq > 0 && (!qp || !qi)) || (nr > 0 && (!rp || !ri))) return 2;
     if (Ap[0] != 0) return 2;
     for (int j = 0; j < n; j++) { if (Ap[j + 1] < Ap[j]) return 2; if (!isfinite(c[j])) return 2; }
     for (int p = 0; p < Ap[n]; p++) if (Ai[p] < 0 || Ai[p] >= m || !isfinite(Ax[p])) return 2;
@@ -728,7 +975,9 @@ BRISK_API int brisk_solve_socp(int n, int m, const int *Ap, const int *Ai, const
         E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = xc++; ne++;
         bb[xr++] = XU(j) - XL(j);
     }
-    int *slk = (int *)malloc(sizeof(int) * (size_t)(m + 1)); for (int i = 0; i < m; i++) slk[i] = -1;
+    int *slk = (int *)malloc(sizeof(int) * (size_t)(m + 1)), *pos = (int *)malloc(sizeof(int) * (size_t)(Nn + 1));
+    if (!slk || !pos) { free(slk); free(pos); free(E); free(ecol); free(cone); free(kind); free(col); free(rowof); free(shift); free(q); free(r); free(Bp); free(Bi); free(Bx); free(bb); free(cc); free(map); return -1; }
+    for (int i = 0; i < m; i++) slk[i] = -1;
     for (int i = 0; i < m; i++) {
         if (rowof[i] < 0) continue;
         const double a = RL(i), b = RU(i);
@@ -742,39 +991,68 @@ BRISK_API int brisk_solve_socp(int n, int m, const int *Ap, const int *Ai, const
         E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = xc++; ne++;
         bb[xr++] = RU(i) - RL(i);
     }
+    /* (8 December 2026) cbr: a cone variable's bound rows, [2 j] its lower (or fixing) row, [2 j + 1] its upper row (-1: none),
+     * whose multipliers are its bounds' part of a Farkas certificate (below) */
+    int *cbr = (int *)malloc(sizeof(int) * (2 * (size_t)n + 1));
+    if (!cbr) { free(slk); free(E); free(ecol); free(cone); free(kind); free(col); free(rowof); free(shift); free(q); free(r); free(Bp); free(Bi); free(Bx); free(bb); free(cc); free(map); return -1; }
+    for (int j = 0; j < 2 * n; j++) cbr[j] = -1;
     for (int j = 0; j < n; j++) {                                          /* a cone variable's bounds: x - s = l, x + t = u, x = l */
         if (kind[j] != 4) continue;
         const double l = XL(j), u = XU(j);
-        if (!socpg_inf(l) && !socpg_inf(u) && l == u) { E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; bb[xr++] = l; continue; }
-        if (!socpg_inf(l)) { E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; E[ne].row = xr; E[ne].v = -1.0; ecol[ne] = xc++; ne++; bb[xr++] = l; }
-        if (!socpg_inf(u)) { E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = xc++; ne++; bb[xr++] = u; }
+        if (!socpg_inf(l) && !socpg_inf(u) && l == u) { cbr[2 * j] = xr; E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; bb[xr++] = l; continue; }
+        if (!socpg_inf(l)) { cbr[2 * j] = xr; E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; E[ne].row = xr; E[ne].v = -1.0; ecol[ne] = xc++; ne++; bb[xr++] = l; }
+        if (!socpg_inf(u)) { cbr[2 * j + 1] = xr; E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = map[j]; ne++; E[ne].row = xr; E[ne].v = 1.0; ecol[ne] = xc++; ne++; bb[xr++] = u; }
     }
     /* by columns (counting sort; within a column the entries keep their order: A's rows, then the extra rows in increasing order) */
     for (long e = 0; e < ne; e++) Bp[ecol[e] + 1]++;
     for (int j = 0; j < Nn; j++) Bp[j + 1] += Bp[j];
-    { int *pos = (int *)malloc(sizeof(int) * (size_t)(Nn + 1)); memcpy(pos, Bp, sizeof(int) * (size_t)(Nn + 1));
-      for (long e = 0; e < ne; e++) { const int k = pos[ecol[e]]++; Bi[k] = E[e].row; Bx[k] = E[e].v; }
-      free(pos); }
+    memcpy(pos, Bp, sizeof(int) * (size_t)(Nn + 1));
+    for (long e = 0; e < ne; e++) { const int k = pos[ecol[e]]++; Bi[k] = E[e].row; Bx[k] = E[e].v; }
+    free(pos);
     free(E); free(ecol);
     const int rc = brisk_solve_sedumi(Mm, Nn, Bp, Bi, Bx, bb, cc, nfree, Nl, nq, q, nr, r, 0, NULL, nopt, opts, res);
-    /* back to the problem as given */
-    if (res->status >= 0 && res->sx) {
-        const int ray = res->status == 2;      /* (a direction: no shifts) */
-        double *x = (double *)malloc(sizeof(double) * (size_t)n), *y = (double *)calloc((size_t)m + 1, sizeof(double)), *z = (double *)malloc(sizeof(double) * (size_t)n);
-        for (int j = 0; j < n; j++) {
+    /* back to the problem as given. (8 December 2026, ISSUES 978) By what the result holds (brisk_solve_sedumi checked its
+     * certificates on the SeDuMi form): a point with the shifts, a ray without them (the shift vector had been returned as x
+     * of a primal infeasible problem); the rows' multipliers, z = c - A'y for a dual point and -A'y for a Farkas certificate
+     * (c had been returned as z of a dual infeasible problem); each certificate checked again on the problem as given, the
+     * multipliers of the boxes' and ranges' rows folded into z and y (a box's or a range's two rows give one multiplier whose
+     * support value is at least theirs: the certificate stays one), those of a cone variable's bound rows kept apart as its
+     * bounds' part w */
+    if (res->status >= 0) {
+        const int pk = res->pkind, dk = res->dkind;
+        double *x = pk > 0 && res->sx ? (double *)malloc(sizeof(double) * (size_t)n) : NULL;
+        double *y = dk > 0 && res->y ? (double *)calloc((size_t)m + 1, sizeof(double)) : NULL;
+        double *z = dk > 0 && res->y ? (double *)malloc(sizeof(double) * (size_t)n) : NULL;
+        double *w = dk == 2 && res->y && nq + nr > 0 ? (double *)calloc((size_t)n + 1, sizeof(double)) : NULL;
+        if (x) for (int j = 0; j < n; j++) {
+            const int ray = pk == 2;      /* (a direction: no shifts) */
             const double v = map[j] >= 0 ? res->sx[map[j]] : 0.0;
             x[j] = kind[j] == 1 ? (ray ? 0.0 : shift[j]) + v : kind[j] == 2 ? (ray ? 0.0 : shift[j]) - v : kind[j] == 3 ? (ray ? 0.0 : shift[j]) : v;
         }
-        if (res->y) for (int i = 0; i < m; i++) y[i] = rowof[i] >= 0 ? res->y[rowof[i]] : 0.0;
-        for (int j = 0; j < n; j++) { double v = res->status == 1 ? 0.0 : c[j]; for (int p = Ap[j]; p < Ap[j + 1]; p++) v -= Ax[p] * y[Ai[p]]; z[j] = v; }
+        if (y && z) {
+            for (int i = 0; i < m; i++) y[i] = rowof[i] >= 0 ? res->y[rowof[i]] : 0.0;
+            for (int j = 0; j < n; j++) { double v = dk == 2 ? 0.0 : c[j]; for (int p = Ap[j]; p < Ap[j + 1]; p++) v -= Ax[p] * y[Ai[p]]; z[j] = v; }
+            if (w) for (int j = 0; j < n; j++) w[j] = (cbr[2 * j] >= 0 ? res->y[cbr[2 * j]] : 0.0) + (cbr[2 * j + 1] >= 0 ? res->y[cbr[2 * j + 1]] : 0.0);
+        } else { free(y); free(z); y = z = NULL; }
+        int npk = x ? pk : 0, ndk = y ? dk : 0;
+        if (npk == 2 || ndk == 2) {
+            LpgForm F; memset(&F, 0, sizeof F);
+            F.n = n; F.m = m; F.Ap = Ap; F.Ai = Ai; F.Ax = Ax; F.c = c; F.rl = rl; F.ru = ru; F.xl = xl; F.xu = xu; F.sg = 1; F.binf = 1e20;
+            F.nq = nq; F.qp = qp; F.qi = qi; F.nr = nr; F.rp = rp; F.ri = ri;
+            if (npk == 2 && !lpg_ray_check(&F, x, NULL)) npk = 0;
+            if (ndk == 2 && !lpg_farkas_check(&F, y, w, NULL, NULL)) ndk = 0;
+        }
+        free(w);
         free(res->sx); free(res->sz); free(res->y);
         res->sx = x; res->sz = z; res->y = y; res->sn = n; res->m = m;
+        res->pkind = npk; res->dkind = ndk; res->have_x = npk == 1;
         if (res->status != 1 && res->status != 2) { res->pobj += off; res->dobj += off; }
+        brisk_result_kinds(res);
     }
     #undef RL
     #undef RU
     #undef XL
     #undef XU
-    free(slk); free(cone); free(kind); free(col); free(rowof); free(shift); free(q); free(r); free(Bp); free(Bi); free(Bx); free(bb); free(cc); free(map);
+    free(slk); free(cbr); free(cone); free(kind); free(col); free(rowof); free(shift); free(q); free(r); free(Bp); free(Bi); free(Bx); free(bb); free(cc); free(map);
     return rc;
 }
