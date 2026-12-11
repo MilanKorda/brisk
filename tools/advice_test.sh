@@ -51,10 +51,12 @@ out=$($B $D/control1.dat-s -threads 1 -tol 1e-13 -blkscale -2 2>&1); chk "-blksc
 # (11 November 2026: with the SOCP solver's facial reduction off, a failed solve that shows the problem has no strictly feasible point says
 #  so and gives -socpfr 1; examples/socp_touch.cbf: two balls touching in one point, bench/socp_gen/gen_socp6.py. 23 November 2026, the
 #  owner: -socpfr 2 the default, the face read after a failed solve solved again by default: OPTIMAL on the face, no advice to use it;
-#  the advice is checked with -socpfr 0)
+#  the advice is checked with -socpfr 0. 11 December 2026: with -tol 1e-8, as when the test was written: without facial reduction
+#  the solve stalls at a gap of about 1.3e-7, and under the default rule (an SOCP solution within 1e-7 counts as optimal) the
+#  status then depended on the CPU's rounding, OPTIMAL on the public CI's Linux runner)
 F="No strictly feasible point."
 out=$($B $D/socp_touch.cbf -threads 1 2>&1);               chk "no strictly feasible point, the default: OPTIMAL on the face, no advice" "Status:            OPTIMAL|on a face of the feasible set" "$F|  -socpfr 1 "
-out=$($B $D/socp_touch.cbf -threads 1 -socpfr 0 2>&1);     chk "no strictly feasible point, -socpfr 0: the face and -socpfr 1" "$F|  -socpfr 1 " "Status:            OPTIMAL"
+out=$($B $D/socp_touch.cbf -threads 1 -socpfr 0 -tol 1e-8 2>&1); chk "no strictly feasible point, -socpfr 0: the face and -socpfr 1" "$F|  -socpfr 1 " "Status:            OPTIMAL"
 out=$($B $D/socp_touch.cbf -threads 1 -socpfr 1 2>&1);     chk "-socpfr 1: OPTIMAL on the face, not advised again" "Status:            OPTIMAL|on a face of the feasible set" "$F|  -socpfr 1 "
 # (26 November 2026, the owner: the depth rule undid a facial reduction and the result missed the tolerance: the advice names
 #  -fr; with -fr given it does not. roa_acrobot_d6_K, SDP, about 5 s; skipped where the benchmark tree is not unpacked)
